@@ -1,11 +1,14 @@
 import type { Metadata } from 'next';
 import { DownloadContent } from '@/components/download/DownloadContent';
+import { buildPageMetadata } from '@/lib/seo';
 
-export const metadata: Metadata = {
+export const metadata: Metadata = buildPageMetadata({
   title: 'Unduh LAJU Messenger | Resmi di Google Play & App Store',
   description:
     'Download aplikasi LAJU Messenger versi terbaru resmi dari Google Play Store dan Apple App Store. Nikmati obrolan aman, bebas iklan, dan privasi terjaga tanpa nomor telepon.',
-};
+  path: '/download',
+  keywords: ['download LAJU Messenger', 'unduh LAJU Android', 'LAJU iOS App Store', 'com.laju.mobile'],
+});
 
 export const dynamic = 'force-dynamic';
 

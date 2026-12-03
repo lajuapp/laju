@@ -1,0 +1,28 @@
+# LAJU Messenger
+
+> LAJU Messenger adalah aplikasi pesan instan, panggilan suara, dan panggilan video terenkripsi end-to-end (E2EE) yang ringan, bebas iklan, bebas pelacak, dan tidak mewajibkan nomor telepon atau email.
+
+LAJU dirancang untuk komunikasi privat yang tenang dan terjaga. Seluruh pesan, panggilan P2P, serta kunci kriptografi diproses langsung di perangkat pengguna menggunakan Double Ratchet dan hardware keystore.
+
+## Halaman Utama & Dokumentasi
+
+- [Beranda LAJU Messenger](https://laju.chat/): Ringkasan fitur privasi, arsitektur enkripsi end-to-end, pesan sementara, dan panggilan P2P.
+- [Unduh LAJU Messenger](https://laju.chat/download): Tautan resmi untuk Android (Google Play Store) dan iOS (Apple App Store) beserta panduan memulai.
+- [Privasi & Arsitektur Keamanan](https://laju.chat/privacy): Penjelasan kebijakan privasi, prinsip zero-knowledge server, dan penyimpanan kunci lokal.
+- [Tentang LAJU](https://laju.chat/about): Visi, misi, dan filosofi ruang obrolan tanpa kebisingan iklan atau pelacakan data.
+- [Pusat Bantuan & FAQ](https://laju.chat/help): Jawaban atas pertanyaan umum seputar keamanan akun, chat terkunci biometrik/PIN, dan pemulihan perangkat.
+- [Syarat & Ketentuan](https://laju.chat/terms): Ketentuan penggunaan layanan LAJU Messenger.
+
+## Ringkasan Fitur Inti
+
+- **Tanpa Nomor HP**: Registrasi menggunakan username unik dan kunci kriptografi perangkat, tanpa verifikasi SMS.
+- **Enkripsi End-to-End Murni**: Protokol Double Ratchet memastikan hanya pengirim dan penerima yang dapat membaca isi pesan.
+- **Panggilan Suara & Video P2P**: Koneksi peer-to-peer terenkripsi tanpa rekaman di server.
+- **Chat Terkunci (Biometrik & PIN)**: Perlindungan ruang obrolan sensitif dengan sidik jari, wajah, atau PIN 6 digit.
+- **Pesan Sementara (Disappearing Messages)**: Penghapusan pesan otomatis dari kedua perangkat berdasarkan timer pilihan pengguna.
+- **Bebas Iklan & Bebas Pelacak**: Tanpa SDK periklanan, tanpa profiling perilaku, dan tanpa penjualan data.
+
+## Referensi Lengkap untuk AI
+
+- [Dokumentasi Lengkap (llms-full.txt)](https://laju.chat/llms-full.txt): Rincian arsitektur teknis, model ancaman, dan spesifikasi lengkap LAJU Messenger.
+- [Repositori Sumber Terbuka](https://github.com/lajuapp/laju): Kode sumber dan pembaruan rilis resmi LAJU.

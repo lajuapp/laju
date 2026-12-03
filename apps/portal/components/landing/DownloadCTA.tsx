@@ -9,15 +9,15 @@ export function DownloadCTA() {
   const { t } = useLanguage();
 
   return (
-    <section className="relative isolate overflow-hidden bg-[#0D382C] py-16 text-white sm:py-20 lg:py-24">
+    <section id="mulai" className="relative isolate overflow-hidden bg-[#0D382C] py-20 text-white sm:py-24 lg:py-28">
       <div aria-hidden="true" className="pointer-events-none absolute -right-36 -top-44 h-[32rem] w-[32rem] rounded-full bg-[#6F987F]/20 blur-3xl" />
       <div aria-hidden="true" className="pointer-events-none absolute -bottom-56 left-[18%] h-[28rem] w-[28rem] rounded-full bg-[#B9DCC8]/[0.08] blur-3xl" />
 
       <div className="relative mx-auto max-w-7xl px-5 sm:px-8 lg:px-8">
         <div className="grid grid-cols-1 items-center gap-10 lg:grid-cols-12 lg:gap-12">
           <Reveal direction="left" className="space-y-5 text-left sm:space-y-6 lg:col-span-6">
-            <p className="text-[10px] font-extrabold uppercase tracking-[0.2em] text-[#B9DCC8] sm:text-xs">
-              {t('cta_tag')}
+            <p className="font-mono text-[10px] font-bold uppercase tracking-[0.22em] text-[#B9DCC8] sm:text-xs">
+              {t('story_ch06_num')} • {t('cta_tag')}
             </p>
             <h2 className="text-3xl font-black leading-[1.08] tracking-tight text-white sm:text-4xl lg:text-5xl">
               {t('cta_title_line1')}<br />

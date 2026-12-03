@@ -1,0 +1,35 @@
+# LAJU Messenger — Technical & Product Reference (Full)
+
+> LAJU Messenger (`com.laju.mobile`) is a privacy-first instant messaging and peer-to-peer (P2P) voice/video calling application built with end-to-end encryption (E2EE), zero-phone-number identity, and zero ad-tech trackers.
+
+## 1. Core Philosophy
+LAJU is built around **quiet, deliberate privacy**:
+- No phone number or email address is required to create an account or start chatting.
+- No advertisements, behavioral profiling, or third-party analytics trackers are embedded in the app.
+- Cryptographic keys are generated and stored on the user's device hardware keystore / secure enclave.
+
+## 2. Cryptographic & Security Architecture
+- **End-to-End Encryption (E2EE)**: Messages and media attachments are encrypted client-side before leaving the device using the **Double Ratchet** algorithm so each message uses a unique ephemeral key.
+- **Zero-Knowledge Relay**: Servers only route encrypted payloads and never hold plaintext messages or user private keys.
+- **Locked Chats**: Users can lock sensitive conversations behind device biometrics (fingerprint / Face ID) or a 6-digit PIN protected by local hardware keystore encryption.
+- **Disappearing Messages**: Ephemeral timers allow messages to be automatically purged from both sender and receiver devices.
+- **P2P Encrypted Calls**: Voice and video calls use WebRTC peer-to-peer encrypted streams with no server-side call recording.
+
+## 3. Platform Availability & Routes
+- **Website**: https://laju.chat
+- **Android**: Google Play Store (`com.laju.mobile`, Android 8.0+)
+- **iOS**: Apple App Store (iOS 15.0+, iPhone & iPad)
+- **Open Source Repository**: https://github.com/lajuapp/laju
+
+### Canonical Web Pages
+- `https://laju.chat/` — Main landing page (Indonesian default, supports EN, JA, RU, ZH via client switcher).
+- `https://laju.chat/download` — Official Android & iOS download page and 3-step onboarding guide.
+- `https://laju.chat/privacy` — Privacy policy and zero-knowledge data handling overview.
+- `https://laju.chat/about` (alias `/tentang`) — Mission, architecture philosophy, and open-source transparency.
+- `https://laju.chat/help` (alias `/bantuan`) — Frequently asked questions and user support guide.
+- `https://laju.chat/terms` — Terms of service.
+
+## 4. Onboarding Flow (3 Steps)
+1. Install LAJU Messenger from Google Play Store or Apple App Store.
+2. Open the app without entering a phone number or waiting for SMS OTP.
+3. Choose a unique `@username` and set a 6-digit backup PIN to activate encrypted messaging immediately.

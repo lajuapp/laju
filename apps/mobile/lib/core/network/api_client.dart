@@ -155,8 +155,17 @@ class ApiClient {
     Map<String, String>? queryParams,
     T Function(dynamic json)? fromJson,
     Duration? timeout,
+    bool skipUnauthorized = false,
   }) async {
-    return _sendRequest<T>('POST', path, body: body, queryParams: queryParams, fromJson: fromJson, timeoutOverride: timeout);
+    return _sendRequest<T>(
+      'POST',
+      path,
+      body: body,
+      queryParams: queryParams,
+      fromJson: fromJson,
+      timeoutOverride: timeout,
+      skipUnauthorized: skipUnauthorized,
+    );
   }
 
   Future<ApiResponse<T>> patch<T>(
@@ -186,6 +195,7 @@ class ApiClient {
     Map<String, String>? queryParams,
     T Function(dynamic json)? fromJson,
     Duration? timeoutOverride,
+    bool skipUnauthorized = false,
   }) async {
     final uri = _buildUri(path, queryParams);
     final timeout = timeoutOverride ?? EnvConfig.instance.apiTimeout;
@@ -240,7 +250,7 @@ class ApiClient {
         }
         return ApiResponse.success(statusCode, parsedData, parsedJson);
       } else {
-        if (statusCode == 401) {
+        if (statusCode == 401 && !skipUnauthorized) {
           onUnauthorized?.call();
         }
         String errorMsg = 'HTTP error $statusCode';

@@ -629,16 +629,25 @@ export class AuthenticationService {
 
   async restoreIdentity(dto: RestoreIdentityDto) {
     const raw = dto.identitySecret.trim();
-    const identityPub = dto.identityPublicKey?.trim();
+    const compact = raw.replace(/\s+/g, '');
+    const normalizedSecret = /^[0-9a-fA-F]{64}$/.test(compact) ? compact.toLowerCase() : raw;
+    const identityPubRaw = dto.identityPublicKey?.trim();
+    const identityPub = identityPubRaw && /^[0-9a-fA-F]{64}$/.test(identityPubRaw)
+      ? identityPubRaw.toLowerCase()
+      : identityPubRaw;
     const sha256Secret = crypto.createHash('sha256').update(raw).digest('hex');
+    const sha256Normalized = crypto.createHash('sha256').update(normalizedSecret).digest('hex');
 
-    // Look for existing user by deterministic sha256, identityPublicKey, secret, or username
+    // Look for existing user by deterministic sha256, normalized hex, identityPublicKey, secret, or username
     const user = await this.prisma.user.findFirst({
       where: {
         OR: [
-          { identityPublicKey: sha256Secret },
+          { identityPublicKey: sha256Normalized },
+          ...(sha256Secret !== sha256Normalized ? [{ identityPublicKey: sha256Secret }] : []),
           ...(identityPub ? [{ identityPublicKey: identityPub }] : []),
-          { identityPublicKey: raw },
+          ...(identityPubRaw && identityPubRaw !== identityPub ? [{ identityPublicKey: identityPubRaw }] : []),
+          { identityPublicKey: normalizedSecret },
+          ...(raw !== normalizedSecret ? [{ identityPublicKey: raw }] : []),
           { username: raw }
         ]
       }
@@ -714,8 +723,10 @@ export class AuthenticationService {
       orderBy: { lastSeenAt: 'desc' }
     });
 
-    // Skenario 1: Ada perangkat aktif dan BUKAN fallback darurat
-    if (activeDevice && !dto.emergencyOverride) {
+    const isPlayStoreDemo = user.username === 'playstore_reviewer';
+
+    // Skenario 1: Ada perangkat aktif dan BUKAN fallback darurat (akun demo Play Store selalu bypass approval)
+    if (activeDevice && !dto.emergencyOverride && !isPlayStoreDemo) {
       const expiresAt = new Date(Date.now() + 3 * 60 * 1000); // 3 menit
       const transferRequest = await (this.prisma as any).deviceTransferRequest.create({
         data: {
@@ -772,15 +783,22 @@ export class AuthenticationService {
       };
     }
 
-    // Skenario 2: Tidak ada perangkat aktif ATAU user memilih Fallback Darurat
-    if (activeDevice && dto.emergencyOverride) {
+    // Skenario 2: Tidak ada perangkat aktif ATAU user memilih Fallback Darurat / akun demo Play Store
+    if (activeDevice && (dto.emergencyOverride || isPlayStoreDemo)) {
       const now = new Date();
-      await this.prisma.device.update({
-        where: { id: activeDevice.id },
+      await this.prisma.device.updateMany({
+        where: {
+          userId: user.id,
+          status: 'ACTIVE',
+          deviceUuid: { not: dto.deviceUuid }
+        },
         data: { status: 'INACTIVE', revokedAt: now }
       });
       await this.prisma.session.deleteMany({
-        where: { deviceId: activeDevice.id }
+        where: {
+          userId: user.id,
+          device: { deviceUuid: { not: dto.deviceUuid } }
+        }
       });
 
       if (this.redisService) {
@@ -1244,7 +1262,7 @@ export class AuthenticationService {
     }
     // ─────────────────────────────────────────────────────────────────────────
 
-    const payload = { sub: userId, deviceId };
+    const payload = { sub: userId, deviceId, jti: crypto.randomUUID() };
     const accessToken = this.jwtService.sign(payload, { secret, expiresIn });
 
     // Store session record for the NEW device (365 days lifetime unless revoked/logged out)

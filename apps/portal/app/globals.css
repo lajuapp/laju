@@ -9,13 +9,41 @@
   --warm-200: #EAE8DE;
   --pine-800: #0D382C;
   --pine-700: #134E3E;
+  --dur-fast: 0.18s;
+  --dur-base: 0.42s;
+  --dur-slow: 0.85s;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-snap: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+html {
+  background-color: var(--warm-100);
 }
 
 body {
   color: var(--foreground);
   background: var(--warm-100);
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  font-family: var(--font-sans), -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
   overflow-x: hidden;
+  text-rendering: optimizeLegibility;
+}
+
+.editorial-grain {
+  background-image: radial-gradient(rgba(13, 56, 44, 0.035) 1px, transparent 0);
+  background-size: 24px 24px;
+}
+
+.tactile-btn {
+  transition: transform var(--dur-fast) var(--ease-snap),
+    background-color var(--dur-fast) ease,
+    box-shadow var(--dur-base) var(--ease-out),
+    border-color var(--dur-fast) ease;
+}
+.tactile-btn:hover {
+  transform: translate3d(0, -2px, 0);
+}
+.tactile-btn:active {
+  transform: translate3d(0, 0, 0) scale(0.985);
 }
 
 .soft-shadow {

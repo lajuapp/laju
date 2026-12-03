@@ -13,8 +13,11 @@ export function SecuritySection() {
       <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 relative z-10">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-12 lg:gap-16 items-center">
           
-          {/* Left Column: Copy & Link (No chip badge) */}
+          {/* Left Column: Copy & Link */}
           <Reveal direction="left" className="lg:col-span-5 space-y-6 text-left">
+            <p className="font-mono text-[10px] font-bold uppercase tracking-[0.22em] text-[#6EE7B7] sm:text-xs">
+              {t('story_ch04_num')}
+            </p>
             <h2 className="text-3xl sm:text-4xl md:text-5xl font-black text-white tracking-tight leading-[1.1]">
               {t('sec_title_line1')}<br />
               <span className="text-laju-400">{t('sec_title_line2')}</span>

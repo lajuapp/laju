@@ -49,11 +49,20 @@ class _LoginScreenState extends State<LoginScreen>
     super.dispose();
   }
 
+  String _normalizeRecoveryInput(String raw) {
+    final trimmed = raw.trim();
+    final compact = trimmed.replaceAll(RegExp(r'\s+'), '');
+    if (RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(compact)) {
+      return compact.toLowerCase();
+    }
+    return trimmed;
+  }
+
   Future<void> _pasteFromClipboard() async {
     try {
       final data = await Clipboard.getData(Clipboard.kTextPlain);
       if (data?.text != null && data!.text!.trim().isNotEmpty) {
-        _recoveryKeyController.text = data.text!.trim();
+        _recoveryKeyController.text = _normalizeRecoveryInput(data.text!);
         HapticFeedback.lightImpact();
         if (mounted) {
           LajuToast.info(context, 'Kunci berhasil ditempel dari papan klip');
@@ -448,7 +457,7 @@ class _LoginScreenState extends State<LoginScreen>
   /// Flow 3: Restore with Identity Secret / Seed Phrase
   Future<void> _handleRestoreSecret() async {
     HapticFeedback.lightImpact();
-    final secret = _recoveryKeyController.text.trim();
+    final secret = _normalizeRecoveryInput(_recoveryKeyController.text);
     if (secret.isEmpty) {
       LajuToast.error(context, context.tr('fillAllRequired'));
       return;
@@ -1527,6 +1536,10 @@ class _LoginScreenState extends State<LoginScreen>
                 TextField(
                   controller: _recoveryKeyController,
                   maxLines: 3,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  textInputAction: TextInputAction.done,
+                  onSubmitted: (_) => _handleRestoreSecret(),
                   style: TextStyle(
                     color: textPrimary,
                     fontSize: 13.5,

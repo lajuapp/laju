@@ -807,6 +807,15 @@ class AuthController extends ChangeNotifier {
     return false;
   }
 
+  String _normalizeRecoverySecret(String input) {
+    final trimmed = input.trim();
+    final compact = trimmed.replaceAll(RegExp(r'\s+'), '');
+    if (RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(compact)) {
+      return compact.toLowerCase();
+    }
+    return trimmed;
+  }
+
   /// Restore identity using portable 32-byte identity secret or seed
   Future<RestoreIdentityResult> restoreWithIdentitySecretAsync(
     String secretOrSeed, {
@@ -818,14 +827,16 @@ class AuthController extends ChangeNotifier {
     notifyListeners();
 
     try {
+      final normalizedSecret = _normalizeRecoverySecret(secretOrSeed);
       final deviceUuid = await getOrCreateLocalDeviceUuid();
       final deviceKey = await getOrCreateLocalDeviceKey();
-      final identityPub = sha256.convert(utf8.encode(secretOrSeed.trim())).toString();
+      final identityPub = sha256.convert(utf8.encode(normalizedSecret)).toString();
 
       final response = await ApiClient.instance.post(
         ApiEndpoints.identityRestore,
+        skipUnauthorized: true,
         body: {
-          'identitySecret': secretOrSeed.trim(),
+          'identitySecret': normalizedSecret,
           'identityPublicKey': identityPub,
           'deviceUuid': deviceUuid,
           'devicePublicKey': deviceKey,
@@ -869,7 +880,7 @@ class AuthController extends ChangeNotifier {
         }
         
         final prefs = await SharedPreferences.getInstance();
-        await prefs.setString('laju_identity_secret', secretOrSeed.trim());
+        await prefs.setString('laju_identity_secret', normalizedSecret);
 
         _lastAuthError = null;
         _isAuthenticated = true;
