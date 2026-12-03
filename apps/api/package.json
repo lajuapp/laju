@@ -13,7 +13,7 @@
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",
     "prisma:seed": "ts-node prisma/seed.ts",
-    "seed:playstore": "ts-node prisma/seed-playstore-demo.ts",
+    "seed:playstore": "node prisma/seed-playstore-demo.cjs",
     "test": "jest"
   },
   "dependencies": {
