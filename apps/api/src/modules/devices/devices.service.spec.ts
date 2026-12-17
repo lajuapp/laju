@@ -108,6 +108,79 @@ describe('DevicesService', () => {
         })
       ).rejects.toThrow(UnauthorizedException);
     });
+
+    it('should reject challenge replay even when Redis is available', async () => {
+      const store = new Map<string, string>();
+      redisService.getClient.mockReturnValue({
+        status: 'ready',
+        set: jest.fn(async (k: string, v: string) => {
+          store.set(k, v);
+          return 'OK';
+        }),
+        eval: jest.fn(async (_script: string, _numKeys: number, k: string) => {
+          const val = store.get(k) ?? null;
+          store.delete(k);
+          return val;
+        }),
+        get: jest.fn(async (k: string) => store.get(k) ?? null),
+        del: jest.fn(async (k: string) => (store.delete(k) ? 1 : 0))
+      });
+
+      const challengeRes = await service.createChallenge({ deviceUuid: 'dev-1' });
+      prisma.device.findUnique.mockResolvedValue({
+        id: 'd-1',
+        deviceUuid: 'dev-1',
+        devicePublicKey: 'mock_pub_key',
+        status: 'ACTIVE',
+        userId: 'u-1',
+        user: { id: 'u-1', username: 'satria', status: 'ACTIVE' },
+        deviceKeys: []
+      });
+
+      const sig = crypto.createHmac('sha256', 'mock_pub_key').update(challengeRes.challenge).digest('base64');
+      await service.verifyChallenge({ deviceUuid: 'dev-1', challenge: challengeRes.challenge, signature: sig });
+
+      // Second replay must fail
+      await expect(
+        service.verifyChallenge({ deviceUuid: 'dev-1', challenge: challengeRes.challenge, signature: sig })
+      ).rejects.toThrow(UnauthorizedException);
+    });
+
+    it('should reject challenge bound to a different deviceUuid', async () => {
+      const challengeRes = await service.createChallenge({ deviceUuid: 'dev-1' });
+      await expect(
+        service.verifyChallenge({
+          deviceUuid: 'dev-2',
+          challenge: challengeRes.challenge,
+          signature: 'sig'
+        })
+      ).rejects.toThrow(UnauthorizedException);
+    });
+
+    it('should lock out after 5 consecutive failed PIN attempts', async () => {
+      prisma.device.findUnique.mockResolvedValue({
+        id: 'd-1',
+        deviceUuid: 'dev-lock',
+        devicePublicKey: 'mock_pub_key',
+        status: 'INACTIVE',
+        userId: 'u-1',
+        user: { id: 'u-1', username: 'satria', status: 'ACTIVE', twoFactorPin: '654321' },
+        deviceKeys: []
+      });
+
+      for (let i = 0; i < 5; i++) {
+        const c = await service.createChallenge({ deviceUuid: 'dev-lock' });
+        await expect(
+          service.verifyChallenge({ deviceUuid: 'dev-lock', challenge: c.challenge, pin: '000000' })
+        ).rejects.toThrow('PIN Keamanan salah');
+      }
+
+      // 6th attempt even with correct PIN must be locked out
+      const c6 = await service.createChallenge({ deviceUuid: 'dev-lock' });
+      await expect(
+        service.verifyChallenge({ deviceUuid: 'dev-lock', challenge: c6.challenge, pin: '654321' })
+      ).rejects.toThrow('Terlalu banyak percobaan PIN gagal');
+    });
   });
 
   describe('revokeDevice', () => {

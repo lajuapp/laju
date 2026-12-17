@@ -50,14 +50,24 @@ export function createRateLimitMiddleware() {
     if (
       path.startsWith('/auth/send-otp') ||
       path.startsWith('/auth/verify-otp') ||
+      path.startsWith('/auth/verify-2fa') ||
       path.startsWith('/auth/login') ||
       path.startsWith('/auth/register') ||
+      path.startsWith('/admin/auth/login') ||
+      path.startsWith('/identity/register') ||
       path.startsWith('/identity/restore') ||
+      path.startsWith('/identity/transfer-status/') ||
+      path.startsWith('/migration/') ||
       path.startsWith('/devices/challenge') ||
       path.startsWith('/devices/verify')
     ) {
       tier = 'auth';
       limit = 30;
+    } else if (path.startsWith('/v1/gateway/')) {
+      // External OTP Gateway enforces per-app & per-(app, user) Redis rate limits in ExternalAppGuard/GatewayService;
+      // keep a high IP safety cap so high-volume partner NAT servers aren't prematurely capped at 300/min.
+      tier = 'gateway';
+      limit = 2000;
     } else if (
       method === 'POST' &&
       (path.startsWith('/attachments/media') ||

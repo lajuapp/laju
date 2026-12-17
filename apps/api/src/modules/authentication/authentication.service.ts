@@ -27,6 +27,11 @@ import {
 
 @Injectable()
 export class AuthenticationService {
+  private static readonly PIN_MAX_ATTEMPTS = 5;
+  private static readonly PIN_LOCKOUT_SECONDS = 15 * 60; // 15 minutes
+  private static readonly MAX_MEMORY_PIN_ENTRIES = 5_000;
+  private readonly memoryPinAttempts = new Map<string, { count: number; expiresAt: number }>();
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly jwtService: JwtService,
@@ -35,15 +40,75 @@ export class AuthenticationService {
     @Optional() private readonly redisService?: RedisService
   ) {}
 
+  private async getPinFailedAttempts(scopeKey: string): Promise<number> {
+    const key = `auth_pin_fail:${scopeKey}`;
+    try {
+      const redisClient = this.redisService?.getClient?.();
+      if (redisClient && redisClient.status === 'ready') {
+        const val = await redisClient.get(key);
+        return val ? parseInt(val, 10) || 0 : 0;
+      }
+    } catch {}
+    const mem = this.memoryPinAttempts.get(scopeKey);
+    if (!mem || mem.expiresAt <= Date.now()) {
+      this.memoryPinAttempts.delete(scopeKey);
+      return 0;
+    }
+    return mem.count;
+  }
+
+  private async recordPinFailedAttempt(scopeKey: string): Promise<number> {
+    const key = `auth_pin_fail:${scopeKey}`;
+    try {
+      const redisClient = this.redisService?.getClient?.();
+      if (redisClient && redisClient.status === 'ready') {
+        const count = await redisClient.incr(key);
+        if (count === 1) {
+          await redisClient.expire(key, AuthenticationService.PIN_LOCKOUT_SECONDS);
+        }
+        return count;
+      }
+    } catch {}
+    const now = Date.now();
+    if (this.memoryPinAttempts.size >= AuthenticationService.MAX_MEMORY_PIN_ENTRIES) {
+      const oldestKey = this.memoryPinAttempts.keys().next().value;
+      if (oldestKey) this.memoryPinAttempts.delete(oldestKey);
+    }
+    const cur = this.memoryPinAttempts.get(scopeKey);
+    const nextCount = cur && cur.expiresAt > now ? cur.count + 1 : 1;
+    this.memoryPinAttempts.set(scopeKey, {
+      count: nextCount,
+      expiresAt: now + AuthenticationService.PIN_LOCKOUT_SECONDS * 1000
+    });
+    return nextCount;
+  }
+
+  private async clearPinFailedAttempts(scopeKey: string): Promise<void> {
+    this.memoryPinAttempts.delete(scopeKey);
+    try {
+      const redisClient = this.redisService?.getClient?.();
+      if (redisClient && redisClient.status === 'ready') {
+        await redisClient.del(`auth_pin_fail:${scopeKey}`);
+      }
+    } catch {}
+  }
+
+  private async invalidateAuthCache(userId: string, deviceIds: string[]): Promise<void> {
+    if (!this.redisService || typeof this.redisService.del !== 'function') return;
+    const keys = new Set<string>(deviceIds.map((id) => `auth:ok:${userId}:${id}`));
+    if (keys.size === 0) return;
+    await Promise.allSettled(Array.from(keys).map((k) => this.redisService!.del(k)));
+  }
+
   async sendOtp(dto: SendOtpDto) {
     const identifier = dto.identifier.trim();
     if (!identifier) {
       throw new BadRequestException('Identifier (phone or email) is required');
     }
 
-    // Generate 6-digit OTP (123456 in dev, random in production)
+    // Generate cryptographically secure 6-digit OTP (123456 in dev, CSPRNG in production)
     const isDev = this.configService.get<string>('NODE_ENV') !== 'production';
-    const code = isDev ? '123456' : Math.floor(100000 + Math.random() * 900000).toString();
+    const code = isDev ? '123456' : crypto.randomInt(100000, 1000000).toString();
 
     const expiresAt = new Date();
     expiresAt.setMinutes(expiresAt.getMinutes() + 5);
@@ -76,13 +141,14 @@ export class AuthenticationService {
   async verifyOtp(dto: VerifyOtpDto) {
     const identifier = dto.identifier.trim();
     const code = dto.code.trim();
+    const now = new Date();
 
     const otp = await this.prisma.otpCode.findFirst({
       where: {
         identifier,
         code,
         verified: false,
-        expiresAt: { gt: new Date() }
+        expiresAt: { gt: now }
       },
       orderBy: { createdAt: 'desc' }
     });
@@ -91,10 +157,19 @@ export class AuthenticationService {
       throw new UnauthorizedException('Invalid or expired verification code');
     }
 
-    await this.prisma.otpCode.update({
-      where: { id: otp.id },
+    // Atomic single-use claim prevents concurrent double-verification race
+    const claimed = await this.prisma.otpCode.updateMany({
+      where: {
+        id: otp.id,
+        verified: false,
+        expiresAt: { gt: now }
+      },
       data: { verified: true }
     });
+
+    if (claimed.count !== 1) {
+      throw new UnauthorizedException('Invalid or expired verification code');
+    }
 
     return {
       success: true,
@@ -327,6 +402,18 @@ export class AuthenticationService {
       throw new UnauthorizedException('Invalid 2FA session token');
     }
 
+    if (payload.deviceUuid && dto.deviceUuid && payload.deviceUuid !== dto.deviceUuid) {
+      throw new UnauthorizedException('2FA session does not match requesting device');
+    }
+
+    const pinScope = `2fa:${payload.sub}`;
+    const failedAttempts = await this.getPinFailedAttempts(pinScope);
+    if (failedAttempts >= AuthenticationService.PIN_MAX_ATTEMPTS) {
+      throw new UnauthorizedException(
+        'Terlalu banyak percobaan PIN gagal. Silakan coba lagi dalam 15 menit.'
+      );
+    }
+
     const user = await this.prisma.user.findUnique({
       where: { id: payload.sub }
     });
@@ -348,8 +435,12 @@ export class AuthenticationService {
       throw new UnauthorizedException('Akun tidak aktif');
     }
 
+    if (!user.twoFactorPin || !user.twoFactorPin.trim()) {
+      throw new UnauthorizedException('PIN Keamanan belum diatur untuk akun ini');
+    }
+
     // Check PIN: verify with bcrypt or plaintext fallback with auto-migration
-    const storedPin = (user.twoFactorPin || '123456').trim();
+    const storedPin = user.twoFactorPin.trim();
     const inputPin = dto.pin.trim();
     let isPinMatch = false;
 
@@ -374,8 +465,10 @@ export class AuthenticationService {
     }
 
     if (!isPinMatch) {
+      await this.recordPinFailedAttempt(pinScope);
       throw new UnauthorizedException('Invalid security PIN');
     }
+    await this.clearPinFailedAttempts(pinScope);
 
     let device = await this.prisma.device.findUnique({
       where: { deviceUuid: dto.deviceUuid }
@@ -392,9 +485,17 @@ export class AuthenticationService {
         }
       });
     } else {
+      if (device.status === 'REVOKED' || device.status === 'CONTAINED' || device.status === 'DECOMMISSIONED') {
+        throw new UnauthorizedException(`Device is ${device.status}`);
+      }
+      if (device.userId !== user.id) {
+        await this.prisma.session.deleteMany({ where: { deviceId: device.id } });
+        await this.invalidateAuthCache(device.userId, [device.id]);
+      }
       await this.prisma.device.update({
         where: { id: device.id },
         data: {
+          userId: user.id,
           lastSeenAt: new Date(),
           ...(device.status === 'INACTIVE' ? { status: 'ACTIVE' } : {})
         }
@@ -661,7 +762,8 @@ export class AuthenticationService {
     const sha256Secret = crypto.createHash('sha256').update(raw).digest('hex');
     const sha256Normalized = crypto.createHash('sha256').update(normalizedSecret).digest('hex');
 
-    // Look for existing user by deterministic sha256, normalized hex, identityPublicKey, secret, or username
+    // Look for existing user by deterministic sha256, normalized hex, or identityPublicKey
+    // (Never match arbitrary public usernames as recovery secrets; keep dedicated Play Store demo exception only)
     const user = await this.prisma.user.findFirst({
       where: {
         OR: [
@@ -671,13 +773,13 @@ export class AuthenticationService {
           ...(identityPubRaw && identityPubRaw !== identityPub ? [{ identityPublicKey: identityPubRaw }] : []),
           { identityPublicKey: normalizedSecret },
           ...(raw !== normalizedSecret ? [{ identityPublicKey: raw }] : []),
-          { username: raw }
+          ...(raw === 'playstore_reviewer' ? [{ username: 'playstore_reviewer' }] : [])
         ]
       }
     });
 
     if (!user) {
-      throw new NotFoundException('Kunci rahasia atau akun tidak ditemukan. Pastikan kunci pemulihan atau username sesuai.');
+      throw new NotFoundException('Kunci rahasia tidak ditemukan. Pastikan kunci pemulihan Anda sesuai.');
     }
 
     if (user.status === 'SUSPENDED') {
@@ -693,8 +795,16 @@ export class AuthenticationService {
       throw new UnauthorizedException(`Akun tidak aktif (status: ${user.status})`);
     }
 
-    // Verify security PIN if set on the account
+    // Verify security PIN if set on the account (with brute-force lockout)
+    const restorePinScope = `restore:${user.id}`;
     if (user.twoFactorPin) {
+      const failedAttempts = await this.getPinFailedAttempts(restorePinScope);
+      if (failedAttempts >= AuthenticationService.PIN_MAX_ATTEMPTS) {
+        throw new UnauthorizedException(
+          'Terlalu banyak percobaan PIN gagal. Silakan coba lagi dalam 15 menit.'
+        );
+      }
+
       if (!dto.pin || dto.pin.trim().length === 0) {
         throw new BadRequestException('PIN Keamanan 6-digit diperlukan untuk memulihkan akun');
       }
@@ -723,8 +833,10 @@ export class AuthenticationService {
       }
 
       if (!isPinMatch) {
+        await this.recordPinFailedAttempt(restorePinScope);
         throw new UnauthorizedException('PIN Keamanan salah');
       }
+      await this.clearPinFailedAttempts(restorePinScope);
     } else if (dto.pin && dto.pin.trim().length > 0) {
       // Legacy user who hadn't set twoFactorPin yet: save this PIN as their account PIN
       const salt = await bcrypt.genSalt(10);
@@ -809,6 +921,15 @@ export class AuthenticationService {
     // Skenario 2: Tidak ada perangkat aktif ATAU user memilih Fallback Darurat / akun demo Play Store
     if (activeDevice && (dto.emergencyOverride || isPlayStoreDemo)) {
       const now = new Date();
+      const displacedList = await this.prisma.device.findMany({
+        where: {
+          userId: user.id,
+          status: 'ACTIVE',
+          deviceUuid: { not: dto.deviceUuid }
+        },
+        select: { id: true }
+      });
+
       await this.prisma.device.updateMany({
         where: {
           userId: user.id,
@@ -823,6 +944,10 @@ export class AuthenticationService {
           device: { deviceUuid: { not: dto.deviceUuid } }
         }
       });
+      await this.invalidateAuthCache(
+        user.id,
+        ['nodev', ...displacedList.map((d) => d.id)]
+      );
 
       if (this.redisService) {
         try {
@@ -940,6 +1065,34 @@ export class AuthenticationService {
     }
 
     if (request.status === 'APPROVED') {
+      // Enforce short claim window (5 min from approval or expiry) and atomic single-use consumption
+      // so a public GET /identity/transfer-status/:requestId can NEVER be replayed to mint tokens again.
+      const claimCutoff = new Date(
+        (request.approvedAt ? new Date(request.approvedAt).getTime() : new Date(request.expiresAt).getTime()) +
+          5 * 60 * 1000
+      );
+      if (new Date() > claimCutoff) {
+        await (this.prisma as any).deviceTransferRequest.updateMany({
+          where: { id: requestId, status: 'APPROVED' },
+          data: { status: 'EXPIRED' }
+        });
+        return {
+          status: 'EXPIRED',
+          message: 'Tiket pemindahan sudah kedaluwarsa.'
+        };
+      }
+
+      const claimed = await (this.prisma as any).deviceTransferRequest.updateMany({
+        where: { id: requestId, status: 'APPROVED' },
+        data: { status: 'COMPLETED' }
+      });
+      if (claimed.count !== 1) {
+        return {
+          status: 'COMPLETED',
+          message: 'Tiket pemindahan sudah digunakan sebelumnya.'
+        };
+      }
+
       let targetDevice = await this.prisma.device.findUnique({
         where: { deviceUuid: request.targetDeviceUuid }
       });
@@ -957,6 +1110,10 @@ export class AuthenticationService {
           }
         });
       } else {
+        if (targetDevice.userId !== request.userId) {
+          await this.prisma.session.deleteMany({ where: { deviceId: targetDevice.id } });
+          await this.invalidateAuthCache(targetDevice.userId, [targetDevice.id]);
+        }
         targetDevice = await this.prisma.device.update({
           where: { id: targetDevice.id },
           data: {
@@ -1013,70 +1170,85 @@ export class AuthenticationService {
       throw new BadRequestException('Permintaan pemindahan telah kedaluwarsa');
     }
 
-    if (dto.action === 'APPROVE') {
-      const now = new Date();
+    const now = new Date();
 
-      await (this.prisma as any).deviceTransferRequest.update({
-        where: { id: dto.requestId },
-        data: {
-          status: 'APPROVED',
-          approvedAt: now
+    if (dto.action === 'APPROVE') {
+      await this.prisma.$transaction(async (tx) => {
+        // Atomic conditional state transition prevents concurrent double-approve / approve+reject races
+        const updated = await (tx as any).deviceTransferRequest.updateMany({
+          where: {
+            id: dto.requestId,
+            userId,
+            status: 'PENDING',
+            expiresAt: { gt: now }
+          },
+          data: {
+            status: 'APPROVED',
+            approvedAt: now
+          }
+        });
+        if (updated.count !== 1) {
+          throw new BadRequestException('Permintaan pemindahan sudah diproses atau kedaluwarsa');
         }
+
+        if (currentDeviceId) {
+          await tx.device.update({
+            where: { id: currentDeviceId },
+            data: {
+              status: 'INACTIVE',
+              revokedAt: now
+            }
+          });
+          await tx.session.deleteMany({
+            where: { deviceId: currentDeviceId }
+          });
+        }
+
+        const targetDevice = await tx.device.findUnique({
+          where: { deviceUuid: request.targetDeviceUuid }
+        });
+
+        if (!targetDevice) {
+          await tx.device.create({
+            data: {
+              userId,
+              deviceUuid: request.targetDeviceUuid,
+              name: request.targetDeviceName || 'Restored Device',
+              platform: request.targetPlatform || 'android',
+              devicePublicKey: request.targetPublicKey || `dev_pub_${Date.now()}`,
+              status: 'ACTIVE',
+              lastSeenAt: now
+            }
+          });
+        } else {
+          await tx.device.update({
+            where: { id: targetDevice.id },
+            data: {
+              userId,
+              status: 'ACTIVE',
+              lastSeenAt: now
+            }
+          });
+        }
+
+        await tx.securityEvent.create({
+          data: {
+            userId,
+            deviceId: currentDeviceId,
+            eventType: 'DEVICE_TRANSFER_APPROVED',
+            severity: 'MEDIUM',
+            details: JSON.stringify({
+              requestId: dto.requestId,
+              displacedDeviceId: currentDeviceId,
+              targetDeviceUuid: request.targetDeviceUuid
+            })
+          }
+        });
       });
 
       if (currentDeviceId) {
-        await this.prisma.device.update({
-          where: { id: currentDeviceId },
-          data: {
-            status: 'INACTIVE',
-            revokedAt: now
-          }
-        });
-        await this.prisma.session.deleteMany({
-          where: { deviceId: currentDeviceId }
-        });
+        await this.invalidateAuthCache(userId, [currentDeviceId, 'nodev']);
       }
-
-      let targetDevice = await this.prisma.device.findUnique({
-        where: { deviceUuid: request.targetDeviceUuid }
-      });
-
-      if (!targetDevice) {
-        await this.prisma.device.create({
-          data: {
-            userId,
-            deviceUuid: request.targetDeviceUuid,
-            name: request.targetDeviceName || 'Restored Device',
-            platform: request.targetPlatform || 'android',
-            devicePublicKey: request.targetPublicKey || `dev_pub_${Date.now()}`,
-            status: 'ACTIVE',
-            lastSeenAt: now
-          }
-        });
-      } else {
-        await this.prisma.device.update({
-          where: { id: targetDevice.id },
-          data: {
-            userId,
-            status: 'ACTIVE',
-            lastSeenAt: now
-          }
-        });
-      }
-
-      await this.prisma.securityEvent.create({
-        data: {
-          userId,
-          deviceId: currentDeviceId,
-          eventType: 'DEVICE_TRANSFER_APPROVED',
-          severity: 'MEDIUM',
-          details: JSON.stringify({
-            requestId: dto.requestId,
-            displacedDeviceId: currentDeviceId,
-            targetDeviceUuid: request.targetDeviceUuid
-          })
-        }
-      });
 
       if (this.redisService) {
         try {
@@ -1098,14 +1270,21 @@ export class AuthenticationService {
         message: 'Pemindahan akun berhasil disetujui. Sesi perangkat ini dinonaktifkan.'
       };
     } else {
-      const now = new Date();
-      await (this.prisma as any).deviceTransferRequest.update({
-        where: { id: dto.requestId },
+      const updated = await (this.prisma as any).deviceTransferRequest.updateMany({
+        where: {
+          id: dto.requestId,
+          userId,
+          status: 'PENDING',
+          expiresAt: { gt: now }
+        },
         data: {
           status: 'REJECTED',
           rejectedAt: now
         }
       });
+      if (updated.count !== 1) {
+        throw new BadRequestException('Permintaan pemindahan sudah diproses atau kedaluwarsa');
+      }
 
       await this.prisma.securityEvent.create({
         data: {
@@ -1250,6 +1429,9 @@ export class AuthenticationService {
         data: { status: 'INACTIVE' }
       });
 
+      // 3b. Immediately evict displaced devices from JwtAuthGuard Redis auth cache
+      await this.invalidateAuthCache(userId, oldDeviceIds);
+
       // 4. Audit trail for each displaced device
       for (const d of displacedDevices) {
         await prismaClient.securityEvent.create({
@@ -1319,7 +1501,7 @@ export class AuthenticationService {
       throw new UnauthorizedException('User not found or not active');
     }
 
-    // Upsert device by deviceUuid
+    // Upsert device by deviceUuid (enforce ownership & revocation checks BEFORE modifying DB)
     let device = await this.prisma.device.findUnique({ where: { deviceUuid } });
     if (!device) {
       device = await this.prisma.device.create({
@@ -1332,20 +1514,20 @@ export class AuthenticationService {
         }
       });
     } else {
-      // Re-activate device and bind to the current active user
+      if (device.userId !== userId) {
+        throw new ForbiddenException('Device belongs to another user');
+      }
+      if (device.status === 'REVOKED' || device.status === 'CONTAINED' || device.status === 'DECOMMISSIONED') {
+        throw new UnauthorizedException('Device has been permanently revoked');
+      }
       const canReactivate = device.status === 'ACTIVE' || device.status === 'PENDING' || device.status === 'MIGRATING';
       device = await this.prisma.device.update({
         where: { id: device.id },
         data: {
-          userId,
           lastSeenAt: new Date(),
           ...(canReactivate ? { status: 'ACTIVE' } : {})
         }
       });
-    }
-
-    if (device.status === 'REVOKED' || device.status === 'CONTAINED' || device.status === 'DECOMMISSIONED') {
-      throw new UnauthorizedException('Device has been permanently revoked');
     }
 
     const tokens = await this.generateTokens(userId, device.id);

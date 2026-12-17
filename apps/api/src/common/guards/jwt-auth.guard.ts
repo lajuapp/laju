@@ -58,6 +58,10 @@ export class JwtAuthGuard implements CanActivate {
         }
       }
 
+      if (!payload?.sub || payload.is2FaPending) {
+        throw new UnauthorizedException('Invalid or incomplete authentication token');
+      }
+
       const authCacheKey = `auth:ok:${payload.sub}:${payload.deviceId || 'nodev'}`;
       let cachedOk = false;
       if (this.redis) {
@@ -67,27 +71,29 @@ export class JwtAuthGuard implements CanActivate {
       }
 
       if (!cachedOk) {
-        // Run minimal-column user, device, and session checks in parallel (1 roundtrip instead of 3 serial)
+        const now = new Date();
+        // Run minimal-column user, device, and session checks in parallel (1 roundtrip instead of 3 serial).
+        // Never fail-open on DB errors so revoked/suspended sessions can never be cached as valid.
         const [user, device, session] = await Promise.all([
           this.prisma.user.findUnique({
             where: { id: payload.sub },
             select: { id: true, status: true, suspendedReason: true },
           }),
           payload.deviceId
-            ? this.prisma.device
-                .findUnique({
-                  where: { id: payload.deviceId },
-                  select: { id: true, status: true },
-                })
-                .catch(() => null)
+            ? this.prisma.device.findUnique({
+                where: { id: payload.deviceId },
+                select: { id: true, userId: true, status: true },
+              })
             : Promise.resolve(null),
           payload.deviceId
-            ? this.prisma.session
-                .findFirst({
-                  where: { userId: payload.sub, deviceId: payload.deviceId },
-                  select: { id: true },
-                })
-                .catch(() => ({ id: 'db-fallback' }))
+            ? this.prisma.session.findFirst({
+                where: {
+                  userId: payload.sub,
+                  deviceId: payload.deviceId,
+                  expiresAt: { gt: now },
+                },
+                select: { id: true },
+              })
             : Promise.resolve({ id: 'no-device' }),
         ]);
 
@@ -109,7 +115,8 @@ export class JwtAuthGuard implements CanActivate {
         if (payload.deviceId) {
           if (
             device &&
-            (device.status === 'REVOKED' ||
+            (device.userId !== payload.sub ||
+              device.status === 'REVOKED' ||
               device.status === 'CONTAINED' ||
               device.status === 'DECOMMISSIONED' ||
               device.status === 'INACTIVE')

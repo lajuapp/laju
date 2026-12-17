@@ -21,6 +21,7 @@ import '../../../conversations/presentation/screens/locked_chats_screen.dart';
 import '../../../conversations/presentation/screens/archived_chats_screen.dart';
 import '../../../calls/presentation/screens/new_call_contact_picker_screen.dart';
 import '../../../calls/domain/call_session_controller.dart';
+import '../../../gateway/presentation/screens/laju_verify_screen.dart';
 import '../../../settings/domain/account_controller.dart';
 
 class HomeScreen extends StatefulWidget {
@@ -92,6 +93,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
     if (AppLockController.instance.isCurrentlyLocked) {
       _pendingOpenConversationId = conversationId;
+      return;
+    }
+
+    if (conversationId == 'laju_verify') {
+      PushNotificationService.cancelMessageNotification('laju_verify');
+      Navigator.push(
+        context,
+        MaterialPageRoute(builder: (_) => const LajuVerifyScreen()),
+      );
       return;
     }
 

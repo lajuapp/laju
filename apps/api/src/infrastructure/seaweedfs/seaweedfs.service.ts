@@ -8,6 +8,17 @@ const UPLOAD_TIMEOUT_MS = 60_000;
 const STREAM_HEADERS_TIMEOUT_MS = 30_000;
 const META_TIMEOUT_MS = 10_000;
 
+const UNSAFE_INLINE_MIME_PREFIXES = [
+  'text/html',
+  'application/xhtml',
+  'image/svg',
+  'text/javascript',
+  'application/javascript',
+  'application/x-javascript',
+  'text/xml',
+  'application/xml',
+];
+
 @Injectable()
 export class SeaweedFsService {
   private readonly logger = new Logger(SeaweedFsService.name);
@@ -17,12 +28,28 @@ export class SeaweedFsService {
     this.filerUrl = (this.configService.get<string>('SEAWEEDFS_FILER_URL') || 'http://localhost:8888').replace(/\/+$/, '');
   }
 
+  private sanitizeBlobPath(blobPath: string): string | null {
+    const clean = (blobPath || '').replace(/^\/+/, '').trim();
+    if (!clean || clean.includes('..') || clean.includes('\\') || /[\x00-\x1f]/.test(clean)) {
+      return null;
+    }
+    return clean;
+  }
+
+  private isUnsafeInlineMime(mime: string): boolean {
+    const lower = (mime || '').toLowerCase().split(';')[0].trim();
+    return UNSAFE_INLINE_MIME_PREFIXES.some((prefix) => lower.startsWith(prefix));
+  }
+
   /**
    * Uploads a binary buffer to SeaweedFS Filer under /blobs/:blobPath.
    * Tries HTTP PUT first (standard SeaweedFS streaming upload), with fallback to multipart POST.
    */
   async uploadBlob(blobPath: string, buffer: Buffer, contentType: string = 'application/octet-stream'): Promise<boolean> {
-    const cleanPath = blobPath.replace(/^\/+/, '');
+    const cleanPath = this.sanitizeBlobPath(blobPath);
+    if (!cleanPath) {
+      throw new Error('Invalid SeaweedFS blob path');
+    }
     const targetUrl = `${this.filerUrl}/blobs/${cleanPath}`;
 
     try {
@@ -75,7 +102,10 @@ export class SeaweedFsService {
     contentType: string = 'application/octet-stream',
     contentLength?: number
   ): Promise<boolean> {
-    const cleanPath = blobPath.replace(/^\/+/, '');
+    const cleanPath = this.sanitizeBlobPath(blobPath);
+    if (!cleanPath) {
+      throw new Error('Invalid SeaweedFS blob path');
+    }
     const targetUrl = `${this.filerUrl}/blobs/${cleanPath}`;
 
     try {
@@ -112,7 +142,8 @@ export class SeaweedFsService {
    */
   async getBlob(blobPath: string): Promise<ArrayBuffer | null> {
     try {
-      const cleanPath = blobPath.replace(/^\/+/, '');
+      const cleanPath = this.sanitizeBlobPath(blobPath);
+      if (!cleanPath) return null;
       const targetUrl = `${this.filerUrl}/blobs/${cleanPath}`;
       const res = await fetch(targetUrl, {
         signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
@@ -137,7 +168,10 @@ export class SeaweedFsService {
     fallbackMime: string = 'application/octet-stream'
   ): Promise<boolean> {
     try {
-      const cleanPath = blobPath.replace(/^\/+/, '');
+      const cleanPath = this.sanitizeBlobPath(blobPath);
+      if (!cleanPath) {
+        return false;
+      }
       const targetUrl = `${this.filerUrl}/blobs/${cleanPath}`;
 
       const forwardHeaders: Record<string, string> = {};
@@ -157,7 +191,7 @@ export class SeaweedFsService {
       // Set response status (200 OK or 206 Partial Content)
       res.status(upstream.status);
 
-      // Forward relevant headers from SeaweedFS
+      // Forward relevant headers from SeaweedFS (neutralizing unsafe active browser MIME types)
       const headerKeys = [
         'content-type',
         'content-length',
@@ -167,18 +201,36 @@ export class SeaweedFsService {
         'last-modified',
       ];
       for (const [key, value] of upstream.headers.entries()) {
-        if (headerKeys.includes(key.toLowerCase())) {
-          res.setHeader(key, value);
+        const lowerKey = key.toLowerCase();
+        if (headerKeys.includes(lowerKey)) {
+          if (lowerKey === 'content-type' && this.isUnsafeInlineMime(value)) {
+            res.setHeader('Content-Type', 'application/octet-stream');
+            if (!res.getHeader('content-disposition')) {
+              res.setHeader('Content-Disposition', 'attachment');
+            }
+          } else {
+            res.setHeader(key, value);
+          }
         }
       }
 
       if (!res.getHeader('content-type')) {
-        res.setHeader('Content-Type', fallbackMime);
+        const safeFallback = this.isUnsafeInlineMime(fallbackMime)
+          ? 'application/octet-stream'
+          : fallbackMime;
+        res.setHeader('Content-Type', safeFallback);
+        if (safeFallback === 'application/octet-stream' && this.isUnsafeInlineMime(fallbackMime)) {
+          if (!res.getHeader('content-disposition')) {
+            res.setHeader('Content-Disposition', 'attachment');
+          }
+        }
       }
       if (!res.getHeader('accept-ranges')) {
         res.setHeader('Accept-Ranges', 'bytes');
       }
 
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
       res.setHeader('Cache-Control', 'public, max-age=86400');
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
@@ -201,7 +253,8 @@ export class SeaweedFsService {
    */
   async deleteBlob(blobPath: string): Promise<boolean> {
     try {
-      const cleanPath = blobPath.replace(/^\/+/, '');
+      const cleanPath = this.sanitizeBlobPath(blobPath);
+      if (!cleanPath) return false;
       const targetUrl = `${this.filerUrl}/blobs/${cleanPath}`;
       const res = await fetch(targetUrl, {
         method: 'DELETE',
@@ -219,7 +272,8 @@ export class SeaweedFsService {
    */
   async hasBlob(blobPath: string): Promise<boolean> {
     try {
-      const cleanPath = blobPath.replace(/^\/+/, '');
+      const cleanPath = this.sanitizeBlobPath(blobPath);
+      if (!cleanPath) return false;
       const targetUrl = `${this.filerUrl}/blobs/${cleanPath}`;
       const res = await fetch(targetUrl, {
         method: 'HEAD',

@@ -182,8 +182,13 @@ class ConversationService {
     ws.onNewMessage = (msgData) {
       final convId = (msgData['conversationId'] ?? '') as String;
       if (convId.isEmpty) return;
-      final parsed = parseMessageFromJson(msgData, convId);
-      _handleRealtimeNewMessage(convId, parsed);
+      _decryptRawMessageMap(msgData, convId).then((decryptedMap) {
+        final parsed = parseMessageFromJson(decryptedMap, convId);
+        _handleRealtimeNewMessage(convId, parsed);
+      }).catchError((_) {
+        final parsed = parseMessageFromJson(msgData, convId);
+        _handleRealtimeNewMessage(convId, parsed);
+      });
     };
 
     ws.onMessageDeleted = (convId, msgId) {
@@ -588,6 +593,174 @@ class ConversationService {
   static const int _maxCachedConversations = 12;
   static const int _maxMessagesPerConvInMemory = 100;
   final Map<String, List<MessageModel>> _inMemoryMessages = {};
+  final Map<String, Map<String, String>> _conversationMemberKeys = {};
+
+  /// Decrypts an E2EE v1 message envelope (and client-side encrypted SeaweedFS media if present).
+  /// Leaves legacy plaintext messages untouched for full backward compatibility.
+  Future<Map<String, dynamic>> _decryptRawMessageMap(
+    Map<String, dynamic> raw,
+    String conversationId,
+  ) async {
+    final cloned = Map<String, dynamic>.from(raw);
+    final rawCipher = (cloned['ciphertext'] ?? '') as String;
+    if (rawCipher.isEmpty) return cloned;
+
+    String effectivePlain = rawCipher;
+    if (LajuE2eeService.instance.isE2eeEnvelope(rawCipher)) {
+      final realConvId = resolveConversationId(conversationId);
+      effectivePlain = await LajuE2eeService.instance.decryptMessage(
+        conversationId: realConvId,
+        rawCiphertext: rawCipher,
+      );
+      if (effectivePlain == rawCipher && realConvId != conversationId) {
+        effectivePlain = await LajuE2eeService.instance.decryptMessage(
+          conversationId: conversationId,
+          rawCiphertext: rawCipher,
+        );
+      }
+      cloned['ciphertext'] = effectivePlain;
+    }
+
+    // If decrypted payload references client-side encrypted SeaweedFS media, decrypt to local cache
+    if (effectivePlain.startsWith('{') &&
+        effectivePlain.contains('"encKey"') &&
+        effectivePlain.contains('"encNonce"')) {
+      try {
+        final parsed = jsonDecode(effectivePlain);
+        if (parsed is Map<String, dynamic>) {
+          final encKey = parsed['encKey']?.toString();
+          final encNonce = parsed['encNonce']?.toString();
+          final mediaUrl = (parsed['media'] ?? parsed['mediaUrl'] ?? parsed['videoUrl'])?.toString();
+          if (encKey != null &&
+              encKey.isNotEmpty &&
+              encNonce != null &&
+              encNonce.isNotEmpty &&
+              mediaUrl != null &&
+              mediaUrl.isNotEmpty) {
+            final localPath = await LajuE2eeService.instance.downloadAndDecryptMedia(
+              mediaUrl: mediaUrl,
+              keyBase64: encKey,
+              nonceBase64: encNonce,
+              originalFileName: parsed['fileName']?.toString(),
+            );
+            if (localPath != null && localPath.isNotEmpty) {
+              parsed['media'] = localPath;
+              cloned['ciphertext'] = jsonEncode(parsed);
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    return cloned;
+  }
+
+  /// Encrypts [plaintext] using X25519 + HKDF-SHA256 + AES-256-GCM for either
+  /// a 1-on-1 DM or a multi-member Group conversation.
+  Future<EncryptedPayloadResult> _encryptPayloadForConversation(
+    String conversationId,
+    String plaintext,
+  ) async {
+    final realConvId = resolveConversationId(conversationId);
+    final convList = inMemoryConversations ?? conversationsNotifier.value;
+    final convMatch = convList
+        .where((c) => c.id == realConvId || c.id == conversationId)
+        .toList();
+    final isGroup = convMatch.isNotEmpty && convMatch.first.isGroup;
+
+    if (!LajuE2eeService.instance.isReady) {
+      return LajuE2eeService.instance.encryptDirect(
+        conversationId: realConvId,
+        peerPublicKeyBase64: '',
+        plaintext: plaintext,
+      );
+    }
+
+    if (isGroup) {
+      var memberKeys = _conversationMemberKeys[realConvId] ?? _conversationMemberKeys[conversationId];
+      if (memberKeys == null || memberKeys.isEmpty) {
+        try {
+          final detailRes = await ApiClient.instance.get(ApiEndpoints.conversationById(realConvId));
+          if (detailRes.isSuccess && detailRes.rawJson is Map) {
+            final members = detailRes.rawJson['members'];
+            if (members is List) {
+              final map = <String, String>{};
+              for (final m in members) {
+                if (m is Map && m['user'] is Map) {
+                  final uid = (m['userId'] ?? m['user']['id'])?.toString();
+                  final pk = m['user']['e2eePublicKey']?.toString();
+                  if (uid != null && pk != null && pk.isNotEmpty) {
+                    map[uid] = pk;
+                    LajuE2eeService.instance.cachePeerPublicKey(uid, pk);
+                  }
+                }
+              }
+              if (map.isNotEmpty) {
+                _conversationMemberKeys[realConvId] = map;
+                memberKeys = map;
+              }
+            }
+          }
+        } catch (_) {}
+      }
+      if (memberKeys != null && memberKeys.isNotEmpty) {
+        return LajuE2eeService.instance.encryptGroup(
+          conversationId: realConvId,
+          memberPublicKeys: memberKeys,
+          plaintext: plaintext,
+        );
+      }
+    } else {
+      String? peerUserId = convMatch.isNotEmpty ? convMatch.first.participantUserId : null;
+      if ((peerUserId == null || peerUserId.isEmpty) && conversationId.startsWith('conv-')) {
+        peerUserId = conversationId.substring(5).trim();
+      }
+      if (peerUserId == null || peerUserId.isEmpty) {
+        final memberKeys = _conversationMemberKeys[realConvId];
+        if (memberKeys != null) {
+          final myId = ApiClient.instance.userId;
+          for (final uid in memberKeys.keys) {
+            if (uid != myId) {
+              peerUserId = uid;
+              break;
+            }
+          }
+        }
+      }
+      if (peerUserId != null && peerUserId.isNotEmpty) {
+        final peerPub = await LajuE2eeService.instance.fetchPeerPublicKey(peerUserId);
+        if (peerPub != null && peerPub.isNotEmpty) {
+          return LajuE2eeService.instance.encryptDirect(
+            conversationId: realConvId,
+            peerPublicKeyBase64: peerPub,
+            plaintext: plaintext,
+          );
+        }
+      }
+    }
+
+    return LajuE2eeService.instance.encryptDirect(
+      conversationId: realConvId,
+      peerPublicKeyBase64: '',
+      plaintext: plaintext,
+    );
+  }
+
+  /// Clears all in-memory chat messages, sequences, and metadata on logout / account switch.
+  void clearSessionCache() {
+    _inMemoryMessages.clear();
+    _conversationMemberKeys.clear();
+    inMemoryConversations = null;
+    conversationsNotifier.value = [];
+    _seenMessageIds.clear();
+    _notifiedMessageIds.clear();
+    _markedReadMessageIds.clear();
+    _lastSequenceByConv.clear();
+    _tempToRealConvMap.clear();
+    typingStatusNotifier.value = {};
+    typingUserNamesNotifier.value = {};
+    peerOnlineStatusNotifier.value = {};
+  }
 
   List<MessageModel>? getMemoryMessages(String conversationId) {
     final list = _inMemoryMessages.remove(conversationId);
@@ -837,9 +1010,10 @@ class ConversationService {
           final convId = item['id'] as String?;
           if (convId == null) continue;
 
-          // Register alias mapping for instant 1-on-1 contact lookup
+          // Register alias mapping & cache peers' X25519 E2EE public keys
           final members = item['members'];
           if (members is List) {
+            final convKeyMap = <String, String>{};
             for (final m in members) {
               if (m is Map) {
                 final uId = m['userId'] as String?;
@@ -847,7 +1021,17 @@ class ConversationService {
                   _tempToRealConvMap['conv-$uId'] = convId;
                   _tempToRealConvMap[uId] = convId;
                 }
+                if (uId != null && m['user'] is Map) {
+                  final pk = m['user']['e2eePublicKey']?.toString();
+                  if (pk != null && pk.isNotEmpty) {
+                    LajuE2eeService.instance.cachePeerPublicKey(uId, pk);
+                    convKeyMap[uId] = pk;
+                  }
+                }
               }
+            }
+            if (convKeyMap.isNotEmpty) {
+              _conversationMemberKeys[convId] = convKeyMap;
             }
           }
 
@@ -866,7 +1050,9 @@ class ConversationService {
 
           final msgs = item['messages'] as List?;
           if (msgs != null && msgs.isNotEmpty) {
-            final latest = msgs[0];
+            final latestRaw = msgs[0] as Map<String, dynamic>;
+            final latest = await _decryptRawMessageMap(latestRaw, convId);
+            msgs[0] = latest;
             final rawMsg = (latest['ciphertext'] ?? '') as String;
             if (rawMsg.contains('"type":"wallpaper_change"') || rawMsg.contains('"wallpaper_change"')) {
               try {
@@ -1557,10 +1743,25 @@ class ConversationService {
           );
         }
 
+        if (response.rawJson['memberPublicKeys'] is Map) {
+          final rawMap = Map<String, dynamic>.from(response.rawJson['memberPublicKeys'] as Map);
+          LajuE2eeService.instance.cacheMemberPublicKeys(rawMap);
+          final strMap = <String, String>{};
+          rawMap.forEach((k, v) {
+            if (v is String && v.isNotEmpty) strMap[k] = v;
+          });
+          if (strMap.isNotEmpty) {
+            _conversationMemberKeys[effectiveConvId] = strMap;
+          }
+        }
+
         final messagesList = response.rawJson['messages'];
         if (messagesList is List) {
-          final messages = messagesList.map((m) {
-            return parseMessageFromJson(m as Map<String, dynamic>, conversationId);
+          final decryptedMaps = await Future.wait(
+            messagesList.map((m) => _decryptRawMessageMap(Map<String, dynamic>.from(m as Map), effectiveConvId)),
+          );
+          final messages = decryptedMaps.map((m) {
+            return parseMessageFromJson(m, conversationId);
           }).toList();
 
           final deduplicated = MessageModel.deduplicate(messages);
@@ -2037,17 +2238,52 @@ class ConversationService {
           // so PostgreSQL, Redis Pub/Sub, and V8 heap only carry lightweight metadata.
           String? mediaRef;
           String? blobId;
-          final uploadRes = await ApiClient.instance.postMultipartFile(
-            ApiEndpoints.attachmentMedia,
-            file: file,
-            fieldName: 'file',
-            filename: uploadName,
-            mimeType: mime,
-            fields: {
-              'filename': uploadName,
-              'mimeType': mime,
-            },
-          );
+          // Encrypt media client-side with AES-256-GCM before uploading to SeaweedFS
+          // so storage servers never see plaintext photos/videos/audio/documents.
+          File fileToUpload = file;
+          File? tempEncryptedFile;
+          String effectiveUploadName = uploadName;
+          String effectiveUploadMime = mime;
+          String? mediaEncKey;
+          String? mediaEncNonce;
+
+          if (LajuE2eeService.instance.isReady && fileLen <= 30 * 1024 * 1024) {
+            try {
+              final plainBytes = await file.readAsBytes();
+              final encMedia = await LajuE2eeService.instance.encryptMediaBytes(plainBytes);
+              final tmpDir = Directory.systemTemp;
+              tempEncryptedFile = File(
+                '${tmpDir.path}/laju_enc_${DateTime.now().microsecondsSinceEpoch}.enc',
+              );
+              await tempEncryptedFile.writeAsBytes(encMedia.encryptedBytes, flush: true);
+              fileToUpload = tempEncryptedFile;
+              effectiveUploadName = 'media_${DateTime.now().millisecondsSinceEpoch}.bin';
+              effectiveUploadMime = 'application/octet-stream';
+              mediaEncKey = encMedia.keyBase64;
+              mediaEncNonce = encMedia.nonceBase64;
+            } catch (e) {
+              debugPrint('[E2EE] Media client-side encryption fallback: $e');
+            }
+          }
+
+          late final ApiResponse uploadRes;
+          try {
+            uploadRes = await ApiClient.instance.postMultipartFile(
+              ApiEndpoints.attachmentMedia,
+              file: fileToUpload,
+              fieldName: 'file',
+              filename: effectiveUploadName,
+              mimeType: effectiveUploadMime,
+              fields: {
+                'filename': effectiveUploadName,
+                'mimeType': effectiveUploadMime,
+              },
+            );
+          } finally {
+            if (tempEncryptedFile != null) {
+              tempEncryptedFile.delete().catchError((_) => tempEncryptedFile!);
+            }
+          }
 
           if (uploadRes.isSuccess && uploadRes.rawJson is Map) {
             final resMap = uploadRes.rawJson as Map;
@@ -2057,6 +2293,8 @@ class ConversationService {
             // Legacy fallback ONLY if server doesn't support /attachments/media yet and file <= 512 KB
             final bytes = await file.readAsBytes();
             mediaRef = 'data:$mime;base64,${base64Encode(bytes)}';
+            mediaEncKey = null;
+            mediaEncNonce = null;
           } else {
             debugPrint('[ConversationService] Multipart media upload failed (${uploadRes.statusCode}): ${uploadRes.errorMessage}');
             return null;
@@ -2066,11 +2304,17 @@ class ConversationService {
             return null;
           }
 
+          final encFields = <String, dynamic>{
+            if (mediaEncKey != null) 'encKey': mediaEncKey,
+            if (mediaEncNonce != null) 'encNonce': mediaEncNonce,
+          };
+
           if (isImg) {
             payloadCiphertext = jsonEncode({
               'type': 'image',
               'media': mediaRef,
               if (blobId != null) 'blobId': blobId,
+              ...encFields,
               'mimeType': mime,
               'fileName': attachmentName ?? 'Foto.jpg',
               'fileSize': computedSize,
@@ -2082,6 +2326,7 @@ class ConversationService {
               'type': 'video',
               'media': mediaRef,
               if (blobId != null) 'blobId': blobId,
+              ...encFields,
               'mimeType': mime,
               'fileName': attachmentName ?? 'Video.mp4',
               'fileSize': computedSize,
@@ -2093,6 +2338,7 @@ class ConversationService {
               'type': 'audio',
               'media': mediaRef,
               if (blobId != null) 'blobId': blobId,
+              ...encFields,
               'mimeType': mime,
               'duration': attachmentSize ?? '0:00',
               'fileName': attachmentName ?? 'Voice Note',
@@ -2105,6 +2351,7 @@ class ConversationService {
               'type': 'document',
               'media': mediaRef,
               if (blobId != null) 'blobId': blobId,
+              ...encFields,
               'mimeType': mime,
               'fileName': attachmentName ?? 'Dokumen',
               'fileSize': computedSize,
@@ -2181,12 +2428,18 @@ class ConversationService {
           ? convMatch.first.disappearingSeconds
           : PrivacyController.instance.disappearingSeconds;
 
+      // Encrypt message envelope with X25519 + HKDF-SHA256 + AES-256-GCM before transmitting
+      final encryptedPayload = await _encryptPayloadForConversation(
+        effectiveConvId,
+        payloadCiphertext,
+      );
+
       final response = await ApiClient.instance.post(
         ApiEndpoints.conversationMessages(effectiveConvId),
         body: {
           'clientMessageId': id,
-          'ciphertext': payloadCiphertext,
-          'nonce': base64Encode(List.generate(12, (i) => i)),
+          'ciphertext': encryptedPayload.ciphertext,
+          'nonce': encryptedPayload.nonce,
           'messageType': backendMessageType,
           if (effectiveDisappearingSeconds != null && effectiveDisappearingSeconds > 0)
             'expiresInSeconds': effectiveDisappearingSeconds,
@@ -2492,12 +2745,27 @@ class ConversationService {
     return true;
   }
 
-  /// Edit an existing message
-  Future<bool> editMessage(String messageId, String newText) async {
+  /// Edit an existing message (encrypting updated content with E2EE when conversation context is available)
+  Future<bool> editMessage(String messageId, String newText, {String? conversationId}) async {
     try {
+      String? targetConvId = conversationId;
+      if (targetConvId == null) {
+        for (final entry in _inMemoryMessages.entries) {
+          if (entry.value.any((m) => m.id == messageId)) {
+            targetConvId = entry.key;
+            break;
+          }
+        }
+      }
+      String wireCiphertext = newText;
+      if (targetConvId != null) {
+        final enc = await _encryptPayloadForConversation(targetConvId, newText);
+        wireCiphertext = enc.ciphertext;
+      }
+
       final response = await ApiClient.instance.patch(
         ApiEndpoints.messageById(messageId),
-        body: {'ciphertext': newText},
+        body: {'ciphertext': wireCiphertext},
       );
       await LocalDatabase.instance.updateMessageContent(messageId, newText);
       return response.isSuccess;

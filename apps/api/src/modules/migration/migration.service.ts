@@ -3,10 +3,12 @@ import {
   NotFoundException,
   BadRequestException,
   ForbiddenException,
+  Optional,
   Logger
 } from '@nestjs/common';
 import * as crypto from 'crypto';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service';
+import { RedisService } from '../../infrastructure/redis/redis.service';
 import { AuthenticationService } from '../authentication/authentication.service';
 import {
   StartMigrationDto,
@@ -21,7 +23,8 @@ export class MigrationService {
 
   constructor(
     private readonly prisma: PrismaService,
-    private readonly authService: AuthenticationService
+    private readonly authService: AuthenticationService,
+    @Optional() private readonly redis?: RedisService
   ) {}
 
   /**
@@ -128,6 +131,12 @@ export class MigrationService {
         }
       });
     } else {
+      if (targetDevice.userId !== migration.identityId) {
+        await this.prisma.session.deleteMany({ where: { deviceId: targetDevice.id } });
+        if (this.redis && typeof this.redis.del === 'function') {
+          await this.redis.del(`auth:ok:${targetDevice.userId}:${targetDevice.id}`).catch(() => {});
+        }
+      }
       targetDevice = await this.prisma.device.update({
         where: { id: targetDevice.id },
         data: {
@@ -216,19 +225,32 @@ export class MigrationService {
 
     const cleanInput = dto.sasCode.replace(/\s+/g, '');
     const cleanStored = (migration.sasCode || '').replace(/\s+/g, '');
+    const inputBuf = Buffer.from(cleanInput, 'utf8');
+    const storedBuf = Buffer.from(cleanStored, 'utf8');
+    const isSasMatch =
+      cleanStored.length > 0 &&
+      inputBuf.length === storedBuf.length &&
+      crypto.timingSafeEqual(inputBuf, storedBuf);
 
-    if (cleanInput !== cleanStored) {
-      await this.prisma.deviceMigration.update({
-        where: { id: migrationId },
+    if (!isSasMatch) {
+      await this.prisma.deviceMigration.updateMany({
+        where: { id: migrationId, status: { in: ['VERIFYING', 'TRANSFERRING'] } },
         data: { status: 'FAILED', failureReason: 'SAS mismatch' }
       });
       throw new BadRequestException('SAS mutual verification code does not match');
     }
 
-    const updated = await this.prisma.deviceMigration.update({
-      where: { id: migrationId },
+    const claimedVerify = await this.prisma.deviceMigration.updateMany({
+      where: {
+        id: migrationId,
+        status: { in: ['VERIFYING', 'TRANSFERRING'] },
+        expiresAt: { gt: new Date() }
+      },
       data: { status: 'COMMITTING' }
     });
+    if (claimedVerify.count !== 1) {
+      throw new BadRequestException('Migration already verified, expired, or no longer verifiable');
+    }
 
     await this.prisma.securityEvent.create({
       data: {
@@ -242,7 +264,7 @@ export class MigrationService {
 
     return {
       success: true,
-      status: updated.status
+      status: 'COMMITTING'
     };
   }
 
@@ -260,12 +282,9 @@ export class MigrationService {
       throw new NotFoundException('Migration session not found');
     }
 
-    if (
-      migration.status !== 'COMMITTING' &&
-      migration.status !== 'VERIFYING' &&
-      migration.status !== 'TRANSFERRING'
-    ) {
-      throw new BadRequestException(`Migration cannot be committed in state: ${migration.status}`);
+    // Strictly require SAS verification to have completed (status === 'COMMITTING') before 2PC commit
+    if (migration.status !== 'COMMITTING') {
+      throw new BadRequestException(`Migration must complete SAS verification before commit (current: ${migration.status})`);
     }
 
     if (!migration.targetDeviceId) {
@@ -282,8 +301,23 @@ export class MigrationService {
 
     const now = new Date();
 
-    // Execute atomic 2PC Transaction
+    // Execute atomic 2PC Transaction with conditional state claim (prevents double-commit race)
     await this.prisma.$transaction(async (tx) => {
+      const claimed = await tx.deviceMigration.updateMany({
+        where: {
+          id: migrationId,
+          status: 'COMMITTING'
+        },
+        data: {
+          status: 'COMMITTED',
+          committedAt: now
+        }
+      });
+
+      if (claimed.count !== 1) {
+        throw new BadRequestException('Migration already committed or no longer in committable state');
+      }
+
       // 1. Target device becomes ACTIVE
       await tx.device.update({
         where: { id: migration.targetDeviceId! },
@@ -307,16 +341,7 @@ export class MigrationService {
         where: { deviceId: migration.sourceDeviceId }
       });
 
-      // 4. Update migration record to COMMITTED
-      await tx.deviceMigration.update({
-        where: { id: migrationId },
-        data: {
-          status: 'COMMITTED',
-          committedAt: now
-        }
-      });
-
-      // 5. Audit logs
+      // 4. Audit logs
       await tx.securityEvent.create({
         data: {
           userId: migration.identityId,
@@ -344,6 +369,25 @@ export class MigrationService {
         }
       });
     });
+
+    // 5. Immediately invalidate cached JWT auth for old device & kick old device via Redis pub/sub
+    if (this.redis) {
+      await Promise.all([
+        this.redis.del(`auth:ok:${migration.identityId}:${migration.sourceDeviceId}`).catch(() => {}),
+        this.redis.del(`auth:ok:${migration.identityId}:nodev`).catch(() => {}),
+      ]);
+      try {
+        await this.redis.publish(
+          `user:${migration.identityId}`,
+          JSON.stringify({
+            type: 'DEVICE_REVOKED',
+            deviceId: migration.sourceDeviceId,
+            reason: 'Akun telah dipindahkan ke perangkat baru via QR Migrasi.',
+            timestamp: Date.now()
+          })
+        );
+      } catch (_) {}
+    }
 
     // 6. Issue new session token for the new Target Device
     const tokens = await this.authService.generateTokens(

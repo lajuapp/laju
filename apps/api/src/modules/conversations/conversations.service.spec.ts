@@ -273,4 +273,43 @@ describe('ConversationsService', () => {
       expect(result[1].avatarUrl).toBe('/attachments/avatar/grp.jpg');
     });
   });
+
+  describe('group RBAC security hardening', () => {
+    it('prevents group ADMIN from promoting themselves or anyone to OWNER', async () => {
+      prisma.conversationMember.findFirst.mockResolvedValueOnce({
+        id: 'm-admin',
+        userId: 'admin-1',
+        role: ConversationRole.ADMIN,
+        leftAt: null,
+      });
+
+      await expect(
+        service.changeMemberRole('admin-1', 'grp-1', 'admin-1', ConversationRole.OWNER)
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('prevents group ADMIN from modifying killPin or authorizedWipeUserIds', async () => {
+      prisma.conversationMember.findFirst.mockResolvedValueOnce({
+        id: 'm-admin',
+        userId: 'admin-1',
+        role: ConversationRole.ADMIN,
+        leftAt: null,
+      });
+
+      await expect(
+        service.updateConversation('admin-1', 'grp-1', { killPin: '9999' } as any)
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('prevents adding members to a PERSONAL 1-on-1 conversation', async () => {
+      prisma.conversation.findUnique.mockResolvedValueOnce({
+        id: 'dm-1',
+        type: ConversationType.PERSONAL,
+      });
+
+      await expect(
+        service.addMember('user-1', 'dm-1', { userId: 'user-3' } as any)
+      ).rejects.toThrow(BadRequestException);
+    });
+  });
 });

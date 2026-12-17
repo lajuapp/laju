@@ -1,7 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { AdminService } from './admin.service';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service';
-import { ForbiddenException } from '@nestjs/common';
+import { ForbiddenException, BadRequestException } from '@nestjs/common';
 
 describe('AdminService Controlled Access', () => {
   let service: AdminService;
@@ -14,7 +14,15 @@ describe('AdminService Controlled Access', () => {
         create: jest.fn(),
         findUnique: jest.fn(),
         findFirst: jest.fn(),
+        update: jest.fn(),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 })
+      },
+      adminUser: {
+        findUnique: jest.fn(),
         update: jest.fn()
+      },
+      adminSession: {
+        deleteMany: jest.fn()
       },
       conversationAccessApproval: { create: jest.fn() },
       message: { findMany: jest.fn() },
@@ -70,5 +78,34 @@ describe('AdminService Controlled Access', () => {
     await expect(
       service.readAuthorizedConversationMessages('admin-alice', 'conv-123')
     ).rejects.toThrow(ForbiddenException);
+  });
+
+  it('should reject approving an expired access grant', async () => {
+    prisma.conversationAccessGrant.findUnique.mockResolvedValue({
+      id: 'grant-exp',
+      requestedById: 'admin-alice',
+      status: 'PENDING',
+      expiresAt: new Date(Date.now() - 10_000)
+    });
+
+    await expect(
+      service.approveConversationAccess('admin-bob', 'grant-exp')
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('should revoke all admin sessions when roleId or isActive is changed in updateAdmin', async () => {
+    prisma.adminUser.findUnique.mockResolvedValue({
+      id: 'adm-2',
+      roleId: 'role-super',
+      isActive: true
+    });
+    prisma.adminUser.update.mockResolvedValue({
+      id: 'adm-2',
+      role: { id: 'role-viewer', name: 'Viewer' },
+      isActive: true
+    });
+
+    await service.updateAdmin('adm-2', { roleId: 'role-viewer' } as any);
+    expect(prisma.adminSession.deleteMany).toHaveBeenCalledWith({ where: { adminId: 'adm-2' } });
   });
 });

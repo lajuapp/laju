@@ -44,6 +44,7 @@ class ApiEndpoints {
   // Calls
   static const String calls = '/calls';
   static const String callGroup = '/calls/group';
+  static const String callIceServers = '/calls/ice-servers';
   static const String callIncoming = '/calls/incoming';
   static const String callHistory = '/calls/history';
   static String callById(String id) => '/calls/$id';
@@ -112,6 +113,17 @@ class ApiEndpoints {
 
   // App System Config & Update
   static const String publicAppConfig = '/admin/app-config/public';
+
+  // LAJU Verify (External OTP Gateway & Connected Apps)
+  static const String gatewayVerifyInbox = '/gateway/verify-inbox';
+  static String gatewayOtpAck(String requestId) => '/gateway/otp/$requestId/ack';
+  static String gatewayConnectPreview(String token) => '/gateway/connect/preview/$token';
+  static const String gatewayConnectConfirm = '/gateway/connect/confirm';
+  static String gatewayChallengeRespond(String requestId) => '/gateway/challenge/$requestId/respond';
+  static const String gatewayConnectedApps = '/gateway/connected-apps';
+  static String gatewayBlockApp(String appId) => '/gateway/connected-apps/$appId/block';
+  static String gatewayUnblockApp(String appId) => '/gateway/connected-apps/$appId/unblock';
+  static String gatewayRevokeApp(String appId) => '/gateway/connected-apps/$appId';
 }
 
 

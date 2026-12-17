@@ -631,38 +631,6 @@ export class AdminService {
     };
   }
 
-  async createAdminSession(roleName: string, adminId: string) {
-
-    const role = await this.prisma.adminRole.findUnique({
-      where: { name: roleName },
-      include: { permissions: { include: { permission: true } } }
-    });
-
-    if (!role) {
-      throw new NotFoundException(`Role ${roleName} does not exist`);
-    }
-
-    const sessionToken = crypto.randomBytes(32).toString('hex');
-    const expiresAt = new Date(Date.now() + 8 * 60 * 60 * 1000); // 8 hours
-
-    await this.prisma.adminSession.create({
-      data: {
-        adminId,
-        roleId: role.id,
-        tokenHash: sessionToken,
-        expiresAt
-      }
-    });
-
-    return {
-      sessionToken,
-      role: role.name,
-      adminId,
-      permissions: role.permissions.map((p) => p.permission.slug),
-      expiresAt
-    };
-  }
-
   private async countDistinctActiveUsers(since: Date): Promise<number> {
     try {
       if (typeof (this.prisma as any).$queryRaw === 'function') {
@@ -902,13 +870,35 @@ export class AdminService {
       throw new BadRequestException(`Grant is already ${grant.status}`);
     }
 
+    if (grant.expiresAt && new Date() > new Date(grant.expiresAt)) {
+      throw new BadRequestException('Access grant request has expired');
+    }
+
     return this.prisma.$transaction(async (tx) => {
+      if (typeof (tx.conversationAccessGrant as any).updateMany === 'function') {
+        const claimed = await (tx.conversationAccessGrant as any).updateMany({
+          where: {
+            id: grantId,
+            status: 'PENDING',
+            expiresAt: { gt: new Date() }
+          },
+          data: { status: 'APPROVED' }
+        });
+        if (claimed.count !== 1) {
+          throw new BadRequestException('Access grant is already processed or expired');
+        }
+      }
+
       await tx.conversationAccessApproval.create({
         data: {
           grantId,
           approvedById: approverAdminId
         }
       });
+
+      if (typeof (tx.conversationAccessGrant as any).updateMany === 'function') {
+        return { ...grant, status: 'APPROVED' };
+      }
 
       return tx.conversationAccessGrant.update({
         where: { id: grantId },
@@ -1092,19 +1082,36 @@ export class AdminService {
       data.passwordHash = await bcrypt.hash(dto.password, salt);
     }
 
-    return this.prisma.adminUser.update({
-      where: { id },
-      data,
-      select: {
-        id: true,
-        name: true,
-        username: true,
-        email: true,
-        isActive: true,
-        role: { select: { id: true, name: true } },
-        updatedAt: true
+    const shouldRevokeSessions =
+      (dto.roleId !== undefined && dto.roleId !== admin.roleId) ||
+      dto.isActive === false ||
+      Boolean(dto.password);
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const res = await tx.adminUser.update({
+        where: { id },
+        data,
+        select: {
+          id: true,
+          name: true,
+          username: true,
+          email: true,
+          isActive: true,
+          role: { select: { id: true, name: true } },
+          updatedAt: true
+        }
+      });
+
+      if (shouldRevokeSessions) {
+        await tx.adminSession.deleteMany({
+          where: { adminId: id }
+        });
       }
+
+      return res;
     });
+
+    return updated;
   }
 
   async resetAdminPassword(targetAdminId: string, dto: ResetAdminPasswordDto, performerAdminId: string, ipAddress?: string) {
@@ -2364,8 +2371,8 @@ export class AdminService {
 
     const results: Record<string, any> = {};
 
-    // Akun Play Store Review & kontak demo pendukung yang selalu dilindungi saat Wipe Users
-    const PROTECTED_REVIEW_USERNAMES = ['playstore_reviewer', 'laju_support'];
+    // Akun Play Store Review & akun sistem bawaan yang selalu dilindungi saat Wipe Users
+    const PROTECTED_REVIEW_USERNAMES = ['playstore_reviewer', 'laju_support', 'laju_verify'];
     let protectedUsers: Array<{ id: string; username: string }> = [];
     let protectedUserIds: string[] = [];
     let protectedConvIds: string[] = [];
@@ -2553,7 +2560,7 @@ export class AdminService {
 
       const targetDevices = await this.prisma.device.findMany({
         where: protectedUserIds.length > 0 ? { userId: { notIn: protectedUserIds } } : {},
-        select: { id: true }
+        select: { id: true, userId: true }
       });
       const targetDeviceIds = targetDevices.map((d) => d.id);
 
@@ -2691,13 +2698,15 @@ export class AdminService {
 
         // Bersihkan cache Redis auth & presence milik user yang dihapus agar token lama langsung ditolak
         if (targetUserIds.length > 0 && typeof this.redisService?.del === 'function') {
-          await Promise.allSettled(
-            targetUserIds.flatMap((uid) => [
-              this.redisService!.del(`auth:ok:${uid}`),
-              this.redisService!.del(`user:${uid}:online`),
-              this.redisService!.del(`user:${uid}:avatar`)
-            ])
-          );
+          const redisKeys = [
+            ...targetUserIds.flatMap((uid) => [
+              `auth:ok:${uid}:nodev`,
+              `user:${uid}:online`,
+              `user:${uid}:avatar`
+            ]),
+            ...targetDevices.map((d) => `auth:ok:${d.userId}:${d.id}`)
+          ];
+          await Promise.allSettled(redisKeys.map((k) => this.redisService!.del(k)));
         }
       }
 

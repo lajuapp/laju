@@ -32,6 +32,9 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
         this.logger.error(`Error in periodic status cleanup: ${err.message}`);
       });
     }, 15 * 60 * 1000); // Check every 15 minutes
+    if (typeof (this.cleanupInterval as any).unref === 'function') {
+      (this.cleanupInterval as any).unref();
+    }
   }
 
   onModuleDestroy() {
@@ -101,6 +104,78 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  private async fileExistsAsync(filePath: string): Promise<boolean> {
+    try {
+      await fs.promises.access(filePath, fs.constants.F_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async assertCanAccessStory(viewerId: string, ownerId: string): Promise<void> {
+    if (viewerId === ownerId) return;
+    const shared = await this.prisma.conversationMember.findFirst({
+      where: {
+        userId: viewerId,
+        leftAt: null,
+        conversation: {
+          members: {
+            some: { userId: ownerId, leftAt: null }
+          }
+        }
+      },
+      select: { id: true }
+    });
+    if (!shared) {
+      throw new ForbiddenException('You do not have permission to interact with this status');
+    }
+  }
+
+  private async broadcastStatusUpdate(ownerId: string, payloadObj: Record<string, any>) {
+    try {
+      const myConversations = await this.prisma.conversationMember.findMany({
+        where: { userId: ownerId, leftAt: null },
+        select: { conversationId: true },
+        take: 200
+      });
+      const convIds = myConversations.map((c) => c.conversationId);
+      const contactMembers = convIds.length > 0
+        ? await this.prisma.conversationMember.findMany({
+            where: {
+              conversationId: { in: convIds },
+              userId: { not: ownerId },
+              leftAt: null
+            },
+            select: { userId: true },
+            distinct: ['userId'],
+            take: 500
+          })
+        : [];
+
+      const publisher = this.redis.getClient();
+      if (!publisher) return;
+
+      const payload = JSON.stringify(payloadObj);
+      const targetIds = [ownerId, ...contactMembers.map((m) => m.userId)];
+
+      if (typeof publisher.pipeline === 'function') {
+        const CHUNK = 100;
+        for (let i = 0; i < targetIds.length; i += CHUNK) {
+          const pipe = publisher.pipeline();
+          for (const uid of targetIds.slice(i, i + CHUNK)) {
+            pipe.publish(`user:${uid}`, payload);
+          }
+          await pipe.exec().catch(() => {});
+        }
+      } else {
+        await Promise.allSettled(
+          targetIds.map((uid) => publisher.publish(`user:${uid}`, payload))
+        );
+      }
+    } catch (_) {}
+  }
+
   async createStatus(userId: string, dto: CreateStatusDto) {
     const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000); // 24 hours expiry
     const created = await this.prisma.userStatusStory.create({
@@ -124,39 +199,15 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
       }
     });
 
-    // Broadcast STATUS_UPDATE in real-time to active contacts & sender's devices
-    try {
-      const myConversations = await this.prisma.conversationMember.findMany({
-        where: { userId, leftAt: null },
-        select: { conversationId: true }
-      });
-      const convIds = myConversations.map((c) => c.conversationId);
-      const contactMembers = await this.prisma.conversationMember.findMany({
-        where: {
-          conversationId: { in: convIds },
-          userId: { not: userId },
-          leftAt: null
-        },
-        select: { userId: true },
-        distinct: ['userId']
-      });
-
-      const publisher = this.redis.getClient();
-      if (publisher) {
-        const payload = JSON.stringify({
-          type: 'STATUS_UPDATE',
-          userId,
-          username: created.user?.username,
-          statusId: created.id,
-          action: 'CREATED',
-          createdAt: created.createdAt
-        });
-        publisher.publish(`user:${userId}`, payload).catch(() => {});
-        for (const m of contactMembers) {
-          publisher.publish(`user:${m.userId}`, payload).catch(() => {});
-        }
-      }
-    } catch (_) {}
+    // Broadcast STATUS_UPDATE in real-time to active contacts & sender's devices (pipelined)
+    await this.broadcastStatusUpdate(userId, {
+      type: 'STATUS_UPDATE',
+      userId,
+      username: created.user?.username,
+      statusId: created.id,
+      action: 'CREATED',
+      createdAt: created.createdAt
+    });
 
     return created;
   }
@@ -169,9 +220,11 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
         expiresAt: { gt: now }
       },
       orderBy: { createdAt: 'asc' },
+      take: 50,
       include: {
         views: {
           orderBy: { viewedAt: 'desc' },
+          take: 200,
           include: {
             viewer: {
               select: {
@@ -234,13 +287,14 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
       return [];
     }
 
-    // 2. Fetch all active stories from those contacts
+    // 2. Fetch all active stories from those contacts (bounded)
     const stories = await this.prisma.userStatusStory.findMany({
       where: {
         userId: { in: contactUserIds },
         expiresAt: { gt: now }
       },
       orderBy: { createdAt: 'asc' },
+      take: 250,
       include: {
         user: {
           select: {
@@ -286,9 +340,10 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
     const story = await this.prisma.userStatusStory.findUnique({
       where: { id: storyId }
     });
-    if (!story) {
+    if (!story || story.expiresAt <= new Date()) {
       throw new NotFoundException('Story not found');
     }
+    await this.assertCanAccessStory(userId, story.userId);
 
     return this.prisma.statusStoryView.upsert({
       where: {
@@ -321,6 +376,7 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
     const views = await this.prisma.statusStoryView.findMany({
       where: { storyId },
       orderBy: { viewedAt: 'desc' },
+      take: 200,
       include: {
         viewer: {
           select: {
@@ -356,9 +412,10 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
     const story = await this.prisma.userStatusStory.findUnique({
       where: { id: storyId }
     });
-    if (!story) {
+    if (!story || story.expiresAt <= new Date()) {
       throw new NotFoundException('Story not found');
     }
+    await this.assertCanAccessStory(userId, story.userId);
 
     return this.prisma.statusStoryView.upsert({
       where: {
@@ -399,9 +456,7 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
       }
       try {
         const localPath = path.join(STATUS_MEDIA_DIR, blobId);
-        if (fs.existsSync(localPath)) {
-          await fs.promises.unlink(localPath);
-        }
+        await fs.promises.unlink(localPath).catch(() => {});
       } catch (_) {}
     }
 
@@ -413,38 +468,12 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
       where: { id: storyId }
     });
 
-    if (story) {
-      try {
-        const myConversations = await this.prisma.conversationMember.findMany({
-          where: { userId: story.userId, leftAt: null },
-          select: { conversationId: true }
-        });
-        const convIds = myConversations.map((c) => c.conversationId);
-        const contactMembers = await this.prisma.conversationMember.findMany({
-          where: {
-            conversationId: { in: convIds },
-            userId: { not: story.userId },
-            leftAt: null
-          },
-          select: { userId: true },
-          distinct: ['userId']
-        });
-
-        const publisher = this.redis.getClient();
-        if (publisher) {
-          const payload = JSON.stringify({
-            type: 'STATUS_UPDATE',
-            userId: story.userId,
-            statusId: storyId,
-            action: 'DELETED'
-          });
-          publisher.publish(`user:${story.userId}`, payload).catch(() => {});
-          for (const m of contactMembers) {
-            publisher.publish(`user:${m.userId}`, payload).catch(() => {});
-          }
-        }
-      } catch (_) {}
-    }
+    await this.broadcastStatusUpdate(story.userId, {
+      type: 'STATUS_UPDATE',
+      userId: story.userId,
+      statusId: storyId,
+      action: 'DELETED'
+    });
 
     return { success: true };
   }
@@ -567,9 +596,7 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
 
     // Only write local fallback copy if SeaweedFS failed (avoid double disk writes)
     if (!seaweedUploaded) {
-      if (!fs.existsSync(STATUS_MEDIA_DIR)) {
-        fs.mkdirSync(STATUS_MEDIA_DIR, { recursive: true });
-      }
+      await fs.promises.mkdir(STATUS_MEDIA_DIR, { recursive: true });
       const localFilePath = path.join(STATUS_MEDIA_DIR, blobId);
       await fs.promises.copyFile(tempFilePath, localFilePath);
     }
@@ -614,9 +641,7 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
     // 2. Fallback to local disk ONLY if SeaweedFS failed (avoid double disk writes)
     if (!seaweedUploaded) {
       try {
-        if (!fs.existsSync(STATUS_MEDIA_DIR)) {
-          fs.mkdirSync(STATUS_MEDIA_DIR, { recursive: true });
-        }
+        await fs.promises.mkdir(STATUS_MEDIA_DIR, { recursive: true });
         const localFilePath = path.join(STATUS_MEDIA_DIR, blobId);
         await fs.promises.writeFile(localFilePath, buffer);
       } catch (fsErr: any) {
@@ -624,7 +649,7 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
-    if (!seaweedUploaded && !fs.existsSync(path.join(STATUS_MEDIA_DIR, blobId))) {
+    if (!seaweedUploaded && !(await this.fileExistsAsync(path.join(STATUS_MEDIA_DIR, blobId)))) {
       throw new InternalServerErrorException('Gagal menyimpan berkas media status');
     }
 
@@ -668,7 +693,7 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
 
     for (const dir of candidateDirs) {
       const localFilePath = path.join(dir, safeBlobId);
-      if (fs.existsSync(localFilePath)) {
+      if (await this.fileExistsAsync(localFilePath)) {
         try {
           // Auto-migrate legacy file to SeaweedFS in background
           if (this.seaweedFs) {
@@ -677,7 +702,7 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
               .catch(() => {});
           }
 
-          const stat = fs.statSync(localFilePath);
+          const stat = await fs.promises.stat(localFilePath);
           const fileSize = stat.size;
           const range = req.headers.range;
 

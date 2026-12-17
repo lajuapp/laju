@@ -51,8 +51,8 @@ export class AdminAuthGuard implements CanActivate {
       throw new UnauthorizedException('Invalid or expired admin session');
     }
 
-    if (session.admin && !session.admin.isActive) {
-      throw new UnauthorizedException('Admin account is suspended or deactivated');
+    if (!session.admin || !session.admin.isActive) {
+      throw new UnauthorizedException('Admin account is suspended, deleted, or deactivated');
     }
 
     const permissions = session.role.permissions.map((rp) => rp.permission.slug);

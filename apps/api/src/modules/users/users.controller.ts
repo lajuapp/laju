@@ -16,7 +16,9 @@ import { UpdateUserProfileDto, SearchUsersQueryDto } from './dto/users.dto';
 import { CreateUserReportDto, ReviewUserReportDto } from './dto/reports.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { AdminAuthGuard } from '../../common/guards/admin-auth.guard';
+import { RequirePermissions } from '../../common/decorators/permissions.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { AdminPermission } from '@secure-messenger/shared-types';
 
 @Controller('users')
 export class UsersController {
@@ -58,6 +60,7 @@ export class UsersController {
 
   @Get('reports/all')
   @UseGuards(AdminAuthGuard)
+  @RequirePermissions(AdminPermission.USER_SUSPEND)
   listReports(
     @Query('status') status?: string,
     @Query('limit') limit?: string,
@@ -68,6 +71,7 @@ export class UsersController {
 
   @Patch('reports/:id/review')
   @UseGuards(AdminAuthGuard)
+  @RequirePermissions(AdminPermission.USER_SUSPEND)
   reviewReport(
     @Req() req: any,
     @Param('id') reportId: string,

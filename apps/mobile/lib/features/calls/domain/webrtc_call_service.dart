@@ -72,27 +72,37 @@ class WebRTCCallService {
   final ValueNotifier<RTCPeerConnectionState> connectionStateNotifier =
       ValueNotifier<RTCPeerConnectionState>(RTCPeerConnectionState.RTCPeerConnectionStateNew);
 
-  static const Map<String, dynamic> _iceServers = {
+  static const Map<String, dynamic> _defaultIceConfig = {
     'iceServers': [
       {'urls': 'stun:stun.l.google.com:19302'},
       {'urls': 'stun:stun1.l.google.com:19302'},
       {'urls': 'stun:stun2.l.google.com:19302'},
-      {'urls': 'stun:stun3.l.google.com:19302'},
-      {'urls': 'stun:stun4.l.google.com:19302'},
-      {'urls': 'stun:stun.relay.metered.ca:80'},
-      {
-        'urls': [
-          'turn:openrelay.metered.ca:80',
-          'turn:openrelay.metered.ca:443',
-          'turn:openrelay.metered.ca:443?transport=tcp',
-        ],
-        'username': 'openrelayproject',
-        'credential': 'openrelayproject',
-      },
     ],
     'sdpSemantics': 'unified-plan',
     'iceCandidatePoolSize': 10,
   };
+
+  /// Fetches fresh STUN + self-hosted coturn ephemeral HMAC-SHA1 TURN credentials
+  /// from GET /calls/ice-servers so calls never leak metadata through public third-party TURN relays.
+  Future<Map<String, dynamic>> _resolveIceConfiguration() async {
+    try {
+      final res = await ApiClient.instance
+          .get(ApiEndpoints.callIceServers, timeout: const Duration(seconds: 4));
+      if (res.isSuccess && res.rawJson is Map && res.rawJson['iceServers'] is List) {
+        final servers = res.rawJson['iceServers'] as List;
+        if (servers.isNotEmpty) {
+          return {
+            'iceServers': servers,
+            'sdpSemantics': 'unified-plan',
+            'iceCandidatePoolSize': 10,
+          };
+        }
+      }
+    } catch (e) {
+      debugPrint('[WebRTC] Dynamic ICE server fetch failed (falling back to STUN): $e');
+    }
+    return _defaultIceConfig;
+  }
 
   static const Map<String, dynamic> _offerConstraints = {
     'mandatory': {
@@ -129,10 +139,13 @@ class WebRTCCallService {
       }
 
       final wsBase = EnvConfig.instance.websocketUrl;
-      final wsUrl = '$wsBase/ws/calls?token=${Uri.encodeComponent(token)}';
-      debugPrint('[WebRTC] Connecting to signaling: $wsUrl');
+      final wsUrl = '$wsBase/ws/calls';
+      debugPrint('[WebRTC] Connecting to signaling: $wsUrl (Bearer header auth)');
 
-      _ws = await WebSocket.connect(wsUrl).timeout(const Duration(seconds: 8));
+      _ws = await WebSocket.connect(
+        wsUrl,
+        headers: {'Authorization': 'Bearer $token'},
+      ).timeout(const Duration(seconds: 8));
       _wsConnected = true;
       debugPrint('[WebRTC] Signaling WebSocket connected');
 
@@ -484,7 +497,8 @@ class WebRTCCallService {
       }
 
       // Create RTCPeerConnection
-      _peerConnection = await createPeerConnection(_iceServers);
+      final iceConfig = await _resolveIceConfiguration();
+      _peerConnection = await createPeerConnection(iceConfig);
 
       // Add local stream tracks to peer connection
       if (_localStream != null) {

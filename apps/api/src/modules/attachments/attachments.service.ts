@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, Logger } from '@nestjs/common';
+import { Injectable, NotFoundException, ForbiddenException, Logger } from '@nestjs/common';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
@@ -52,13 +52,25 @@ export class AttachmentsService {
   ) {}
 
   async uploadEncryptedAttachment(
+    userId: string,
     messageId: string,
     fileBuffer: Buffer,
     mimeType: string,
     checksum: string
   ) {
-    const blobId = `enc-${Date.now()}-${Math.random().toString(36).substring(2, 10)}`;
-    await this.seaweedFs.uploadBlob(blobId, fileBuffer, mimeType);
+    const message = await this.prisma.message.findUnique({
+      where: { id: messageId },
+      select: { id: true, senderUserId: true }
+    });
+    if (!message) {
+      throw new NotFoundException('Message not found');
+    }
+    if (message.senderUserId !== userId) {
+      throw new ForbiddenException('Not authorized to attach files to this message');
+    }
+
+    const blobId = `enc-${Date.now()}-${crypto.randomBytes(8).toString('hex')}`;
+    await this.seaweedFs.uploadBlob(blobId, fileBuffer, 'application/octet-stream');
 
     const attachment = await this.prisma.attachment.create({
       data: {
@@ -87,11 +99,35 @@ export class AttachmentsService {
     return blob;
   }
 
-  async streamEncryptedBlob(blobId: string, req: Request, res: Response): Promise<boolean> {
+  async streamEncryptedBlob(userId: string, blobId: string, req: Request, res: Response): Promise<boolean> {
     const safeBlobId = path.basename(blobId);
     if (!safeBlobId || safeBlobId.includes('..')) {
       return false;
     }
+
+    const attachment = await this.prisma.attachment.findFirst({
+      where: { blobId: safeBlobId },
+      select: {
+        id: true,
+        message: { select: { conversationId: true } }
+      }
+    });
+    if (!attachment?.message?.conversationId) {
+      return false;
+    }
+
+    const member = await this.prisma.conversationMember.findFirst({
+      where: {
+        conversationId: attachment.message.conversationId,
+        userId,
+        leftAt: null
+      },
+      select: { id: true }
+    });
+    if (!member) {
+      throw new ForbiddenException('Not authorized to access this attachment');
+    }
+
     if (this.seaweedFs) {
       return this.seaweedFs.streamBlob(safeBlobId, req, res, 'application/octet-stream');
     }
@@ -111,11 +147,14 @@ export class AttachmentsService {
     const rawExt = originalFilename?.split('.').pop()?.toLowerCase() || '';
     const cleanExt = rawExt.replace(/[^a-zA-Z0-9]/g, '') || this.extFromMime(mimeType) || 'bin';
     const blobId = `chat-${Date.now()}-${crypto.randomBytes(8).toString('hex')}.${cleanExt}`;
+    // Only allow safe allowlisted MIME types; force application/octet-stream for active/unknown formats (prevents SVG/HTML XSS)
+    const normalizedClientMime = (mimeType || '').toLowerCase().split(';')[0].trim();
+    const isAllowlistedClientMime = Object.values(MIME_BY_EXT).some(
+      (allowed) => allowed.split(';')[0].trim() === normalizedClientMime
+    );
     const resolvedMime =
-      (mimeType && mimeType !== 'application/octet-stream' ? mimeType : null) ||
       MIME_BY_EXT[cleanExt] ||
-      mimeType ||
-      'application/octet-stream';
+      (isAllowlistedClientMime ? mimeType! : 'application/octet-stream');
 
     const stat = await fs.promises.stat(tempFilePath);
     const actualSize = typeof fileSize === 'number' && fileSize > 0 ? fileSize : stat.size;
@@ -133,9 +172,7 @@ export class AttachmentsService {
 
     // Only keep a local disk copy if SeaweedFS is unavailable (avoid double disk writes)
     if (!seaweedUploaded) {
-      if (!fs.existsSync(CHAT_MEDIA_DIR)) {
-        fs.mkdirSync(CHAT_MEDIA_DIR, { recursive: true });
-      }
+      await fs.promises.mkdir(CHAT_MEDIA_DIR, { recursive: true });
       const localFilePath = path.join(CHAT_MEDIA_DIR, blobId);
       await fs.promises.copyFile(tempFilePath, localFilePath);
     }
@@ -159,6 +196,8 @@ export class AttachmentsService {
     const ext = safeBlobId.split('.').pop()?.toLowerCase() || '';
     const mime = MIME_BY_EXT[ext] || 'application/octet-stream';
 
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
     res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
@@ -177,8 +216,13 @@ export class AttachmentsService {
 
     for (const dir of candidateDirs) {
       const localFilePath = path.join(dir, safeBlobId);
-      if (fs.existsSync(localFilePath)) {
-        const stat = fs.statSync(localFilePath);
+      let stat: fs.Stats | null = null;
+      try {
+        stat = await fs.promises.stat(localFilePath);
+      } catch {
+        stat = null;
+      }
+      if (stat && stat.isFile()) {
         const fileSize = stat.size;
         const range = req.headers.range;
 
@@ -230,10 +274,19 @@ export class AttachmentsService {
     const cleanExt = rawExt.replace(/[^a-zA-Z0-9]/g, '') || 'jpg';
     const blobId = `avatar-${Date.now()}-${crypto.randomBytes(8).toString('hex')}.${cleanExt}`;
 
+    const safeAvatarMime =
+      cleanExt === 'png'
+        ? 'image/png'
+        : cleanExt === 'webp'
+          ? 'image/webp'
+          : cleanExt === 'gif'
+            ? 'image/gif'
+            : 'image/jpeg';
+
     let seaweedUploaded = false;
     if (this.seaweedFs) {
       try {
-        await this.seaweedFs.uploadBlob(blobId, fileBuffer, mimeType);
+        await this.seaweedFs.uploadBlob(blobId, fileBuffer, safeAvatarMime);
         seaweedUploaded = true;
       } catch (err: any) {
         this.logger.warn(`SeaweedFS upload avatar skipped/failed: ${err.message}`);
@@ -241,9 +294,7 @@ export class AttachmentsService {
     }
 
     try {
-      if (!fs.existsSync(AVATAR_DIR)) {
-        fs.mkdirSync(AVATAR_DIR, { recursive: true });
-      }
+      await fs.promises.mkdir(AVATAR_DIR, { recursive: true });
       const localFilePath = path.join(AVATAR_DIR, blobId);
       await fs.promises.writeFile(localFilePath, fileBuffer);
     } catch (fsErr: any) {
@@ -253,7 +304,7 @@ export class AttachmentsService {
     return {
       url: `/attachments/avatar/${blobId}`,
       blobId,
-      mimeType,
+      mimeType: safeAvatarMime,
       size: fileBuffer.length
     };
   }
@@ -266,6 +317,8 @@ export class AttachmentsService {
     else if (ext === 'webp') mime = 'image/webp';
     else if (ext === 'gif') mime = 'image/gif';
 
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
     res.setHeader('Cache-Control', 'public, max-age=86400');
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
@@ -284,11 +337,14 @@ export class AttachmentsService {
 
     for (const dir of candidateDirs) {
       const localFilePath = path.join(dir, safeBlobId);
-      if (fs.existsSync(localFilePath)) {
-        res.setHeader('Content-Type', mime);
-        pipeStreamSafely(fs.createReadStream(localFilePath), res, this.logger, safeBlobId);
-        return true;
+      try {
+        await fs.promises.access(localFilePath, fs.constants.F_OK);
+      } catch {
+        continue;
       }
+      res.setHeader('Content-Type', mime);
+      pipeStreamSafely(fs.createReadStream(localFilePath), res, this.logger, safeBlobId);
+      return true;
     }
 
     return false;

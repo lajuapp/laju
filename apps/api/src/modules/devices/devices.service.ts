@@ -26,10 +26,16 @@ export class DevicesService {
   private readonly logger = new Logger(DevicesService.name);
   // Bounded in-memory fallback challenge cache (Map: challenge -> { expiresAt, deviceUuid })
   private static readonly MAX_CHALLENGE_CACHE = 5_000;
+  private static readonly PIN_MAX_ATTEMPTS = 5;
+  private static readonly PIN_LOCKOUT_SECONDS = 15 * 60; // 15 minutes
   private lastChallengeSweepAt = 0;
   private readonly memoryChallengeCache = new Map<
     string,
     { expiresAt: number; deviceUuid?: string }
+  >();
+  private readonly memoryPinAttempts = new Map<
+    string,
+    { count: number; expiresAt: number }
   >();
 
   constructor(
@@ -39,6 +45,100 @@ export class DevicesService {
     @Optional() private readonly gotifyService?: GotifyService
   ) {}
 
+  private async getPinFailedAttempts(deviceUuid: string): Promise<number> {
+    const key = `device_pin_fail:${deviceUuid}`;
+    try {
+      const redisClient = this.redisService.getClient();
+      if (redisClient && redisClient.status === 'ready') {
+        const val = await redisClient.get(key);
+        return val ? parseInt(val, 10) || 0 : 0;
+      }
+    } catch {}
+    const mem = this.memoryPinAttempts.get(deviceUuid);
+    if (!mem || mem.expiresAt <= Date.now()) {
+      this.memoryPinAttempts.delete(deviceUuid);
+      return 0;
+    }
+    return mem.count;
+  }
+
+  private async recordPinFailedAttempt(deviceUuid: string): Promise<number> {
+    const key = `device_pin_fail:${deviceUuid}`;
+    try {
+      const redisClient = this.redisService.getClient();
+      if (redisClient && redisClient.status === 'ready') {
+        const count = await redisClient.incr(key);
+        if (count === 1) {
+          await redisClient.expire(key, DevicesService.PIN_LOCKOUT_SECONDS);
+        }
+        return count;
+      }
+    } catch {}
+    const now = Date.now();
+    if (this.memoryPinAttempts.size >= DevicesService.MAX_CHALLENGE_CACHE) {
+      const oldestKey = this.memoryPinAttempts.keys().next().value;
+      if (oldestKey) this.memoryPinAttempts.delete(oldestKey);
+    }
+    const cur = this.memoryPinAttempts.get(deviceUuid);
+    const nextCount = cur && cur.expiresAt > now ? cur.count + 1 : 1;
+    this.memoryPinAttempts.set(deviceUuid, {
+      count: nextCount,
+      expiresAt: now + DevicesService.PIN_LOCKOUT_SECONDS * 1000
+    });
+    return nextCount;
+  }
+
+  private async clearPinFailedAttempts(deviceUuid: string): Promise<void> {
+    this.memoryPinAttempts.delete(deviceUuid);
+    try {
+      const redisClient = this.redisService.getClient();
+      if (redisClient && redisClient.status === 'ready') {
+        await redisClient.del(`device_pin_fail:${deviceUuid}`);
+      }
+    } catch {}
+  }
+
+  private async consumeChallengeAtomic(challenge: string): Promise<{ valid: boolean; deviceUuid?: string | null }> {
+    const redisKey = `device_challenge:${challenge}`;
+    // Always remove from in-memory fallback too so a challenge can never be replayed across stores
+    const mem = this.memoryChallengeCache.get(challenge);
+    if (mem) {
+      this.memoryChallengeCache.delete(challenge);
+    }
+
+    try {
+      const redisClient = this.redisService.getClient();
+      if (redisClient && redisClient.status === 'ready') {
+        let raw: string | null = null;
+        if (typeof (redisClient as any).eval === 'function') {
+          raw = (await (redisClient as any).eval(
+            "local v = redis.call('GET', KEYS[1]); if v then redis.call('DEL', KEYS[1]) end; return v",
+            1,
+            redisKey
+          )) as string | null;
+        } else {
+          raw = await redisClient.get(redisKey);
+          if (raw) {
+            await redisClient.del(redisKey);
+          }
+        }
+        if (raw) {
+          try {
+            const parsed = JSON.parse(raw);
+            return { valid: true, deviceUuid: parsed?.deviceUuid ?? null };
+          } catch {
+            return { valid: true, deviceUuid: null };
+          }
+        }
+      }
+    } catch {}
+
+    if (mem && mem.expiresAt > Date.now()) {
+      return { valid: true, deviceUuid: mem.deviceUuid ?? null };
+    }
+    return { valid: false };
+  }
+
   /**
    * Request a cryptographic authentication challenge (3-minute nonce).
    */
@@ -47,6 +147,7 @@ export class DevicesService {
     const ttlSeconds = 180; // 3 minutes
     const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
 
+    let storedInRedis = false;
     try {
       const redisClient = this.redisService.getClient();
       if (redisClient && redisClient.status === 'ready') {
@@ -56,31 +157,34 @@ export class DevicesService {
           'EX',
           ttlSeconds
         );
+        storedInRedis = true;
       }
     } catch (err: any) {
       this.logger.warn(`Redis challenge storage failed: ${err.message}. Using fallback in-memory cache.`);
     }
 
-    // Bounded in-memory fallback with throttled expired cleanup (avoids O(N) scan on every request)
-    const now = Date.now();
-    if (now - this.lastChallengeSweepAt >= 30_000 || this.memoryChallengeCache.size >= DevicesService.MAX_CHALLENGE_CACHE) {
-      this.lastChallengeSweepAt = now;
-      for (const [key, val] of this.memoryChallengeCache.entries()) {
-        if (val.expiresAt < now) {
-          this.memoryChallengeCache.delete(key);
+    // Store in bounded in-memory fallback ONLY when Redis is unavailable (prevents dual-store replay)
+    if (!storedInRedis) {
+      const now = Date.now();
+      if (now - this.lastChallengeSweepAt >= 30_000 || this.memoryChallengeCache.size >= DevicesService.MAX_CHALLENGE_CACHE) {
+        this.lastChallengeSweepAt = now;
+        for (const [key, val] of this.memoryChallengeCache.entries()) {
+          if (val.expiresAt < now) {
+            this.memoryChallengeCache.delete(key);
+          }
+        }
+        while (this.memoryChallengeCache.size >= DevicesService.MAX_CHALLENGE_CACHE) {
+          const oldestKey = this.memoryChallengeCache.keys().next().value;
+          if (!oldestKey) break;
+          this.memoryChallengeCache.delete(oldestKey);
         }
       }
-      while (this.memoryChallengeCache.size >= DevicesService.MAX_CHALLENGE_CACHE) {
-        const oldestKey = this.memoryChallengeCache.keys().next().value;
-        if (!oldestKey) break;
-        this.memoryChallengeCache.delete(oldestKey);
-      }
-    }
 
-    this.memoryChallengeCache.set(nonce, {
-      expiresAt: expiresAt.getTime(),
-      deviceUuid: dto?.deviceUuid
-    });
+      this.memoryChallengeCache.set(nonce, {
+        expiresAt: expiresAt.getTime(),
+        deviceUuid: dto?.deviceUuid
+      });
+    }
 
     // Check if device is registered
     let isRegistered = false;
@@ -113,29 +217,13 @@ export class DevicesService {
   async verifyChallenge(dto: DeviceVerifyChallengeDto) {
     const { deviceUuid, challenge, signature, pin, newDevicePublicKey } = dto;
 
-    // 1. Verify challenge validity
-    let challengeValid = false;
-    try {
-      const redisClient = this.redisService.getClient();
-      if (redisClient && redisClient.status === 'ready') {
-        const stored = await redisClient.get(`device_challenge:${challenge}`);
-        if (stored) {
-          challengeValid = true;
-          await redisClient.del(`device_challenge:${challenge}`);
-        }
-      }
-    } catch {}
-
-    if (!challengeValid) {
-      const mem = this.memoryChallengeCache.get(challenge);
-      if (mem && mem.expiresAt > Date.now()) {
-        challengeValid = true;
-        this.memoryChallengeCache.delete(challenge);
-      }
-    }
-
-    if (!challengeValid) {
+    // 1. Atomically consume challenge nonce & enforce deviceUuid binding
+    const consumed = await this.consumeChallengeAtomic(challenge);
+    if (!consumed.valid) {
       throw new UnauthorizedException('Invalid or expired authentication challenge nonce');
+    }
+    if (consumed.deviceUuid && consumed.deviceUuid !== deviceUuid) {
+      throw new UnauthorizedException('Authentication challenge does not match requesting device');
     }
 
     // 2. Lookup device and user
@@ -164,6 +252,14 @@ export class DevicesService {
     let mechanism = 'CHALLENGE_RESPONSE';
 
     if (pin) {
+      // Enforce brute-force lockout on repeated PIN failures for this device
+      const failedAttempts = await this.getPinFailedAttempts(deviceUuid);
+      if (failedAttempts >= DevicesService.PIN_MAX_ATTEMPTS) {
+        throw new UnauthorizedException(
+          'Terlalu banyak percobaan PIN gagal. Silakan coba lagi dalam 15 menit.'
+        );
+      }
+
       // Authenticate via PIN verification for re-attestation
       if (device.user.twoFactorPin) {
         let isPinMatch = false;
@@ -192,6 +288,7 @@ export class DevicesService {
         }
 
         if (!isPinMatch) {
+          await this.recordPinFailedAttempt(deviceUuid);
           await this.prisma.securityEvent.create({
             data: {
               userId: device.userId,
@@ -203,15 +300,24 @@ export class DevicesService {
           });
           throw new UnauthorizedException('PIN Keamanan salah');
         }
+        await this.clearPinFailedAttempts(deviceUuid);
         mechanism = 'DEVICE_PIN_REATTEST';
       } else {
-        // Legacy user without PIN set yet: set the PIN for this user
+        // Legacy user without PIN set yet: require valid cryptographic signature before initializing PIN
+        // so an unauthenticated caller knowing only deviceUuid cannot set a victim's PIN and take over.
+        const publicKeyStr = device.devicePublicKey || device.deviceKeys[0]?.identityKey;
+        if (!signature || !publicKeyStr || !this.verifyCryptographicSignature(publicKeyStr, challenge, signature)) {
+          throw new UnauthorizedException(
+            'PIN belum diatur pada akun ini; verifikasi tanda tangan perangkat diperlukan'
+          );
+        }
         const salt = await bcrypt.genSalt(10);
-        const hashedPin = await bcrypt.hash(pin, salt);
+        const hashedPin = await bcrypt.hash(pin.trim(), salt);
         await this.prisma.user.update({
           where: { id: device.user.id },
           data: { twoFactorPin: hashedPin }
         });
+        await this.clearPinFailedAttempts(deviceUuid);
         mechanism = 'DEVICE_PIN_INIT';
       }
 
@@ -343,19 +449,17 @@ export class DevicesService {
         } catch {}
       }
 
-      // Case C: HMAC-SHA256 signature using registered device key
+      // Case C: HMAC-SHA256 signature using registered device key (constant-time compare)
       try {
         const expectedHmacHex = crypto.createHmac('sha256', publicKeyInput).update(challenge).digest('hex');
         const expectedHmacBase64 = crypto.createHmac('sha256', publicKeyInput).update(challenge).digest('base64');
-        if (signatureInput === expectedHmacHex || signatureInput === expectedHmacBase64) {
-          return true;
-        }
-      } catch {}
-
-      // Case D: SHA-256 challenge hash verification
-      try {
-        const expectedSha = crypto.createHash('sha256').update(`${publicKeyInput}:${challenge}`).digest('hex');
-        if (signatureInput === expectedSha) {
+        const sigBuf = Buffer.from(signatureInput, 'utf8');
+        const hexBuf = Buffer.from(expectedHmacHex, 'utf8');
+        const b64Buf = Buffer.from(expectedHmacBase64, 'utf8');
+        if (
+          (sigBuf.length === hexBuf.length && crypto.timingSafeEqual(sigBuf, hexBuf)) ||
+          (sigBuf.length === b64Buf.length && crypto.timingSafeEqual(sigBuf, b64Buf))
+        ) {
           return true;
         }
       } catch {}
@@ -569,6 +673,10 @@ export class DevicesService {
       }
       if (device.pushToken && !tokens.includes(device.pushToken)) {
         tokens.push(device.pushToken);
+      }
+
+      if (!this.gotifyService) {
+        continue;
       }
 
       if (tokens.length === 0) {

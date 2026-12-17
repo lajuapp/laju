@@ -106,7 +106,11 @@ class ApiClient {
       final uri = Uri.parse('$base/health');
       final request = await _httpClient.getUrl(uri).timeout(const Duration(seconds: 2));
       final response = await request.close().timeout(const Duration(seconds: 2));
-      return response.statusCode == 200;
+      final ok = response.statusCode == 200;
+      try {
+        await response.drain<void>().timeout(const Duration(seconds: 2));
+      } catch (_) {}
+      return ok;
     } catch (_) {
       return false;
     }
@@ -128,15 +132,21 @@ class ApiClient {
     return uri;
   }
 
-  void _applyHeaders(HttpClientRequest request) {
+  void _applyHeaders(
+    HttpClientRequest request, {
+    String? authTokenOverride,
+    String? deviceIdOverride,
+  }) {
     request.headers.set(HttpHeaders.contentTypeHeader, 'application/json; charset=utf-8');
     request.headers.set(HttpHeaders.acceptHeader, 'application/json');
 
-    if (_authToken != null && _authToken!.isNotEmpty) {
-      request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $_authToken');
+    final effectiveToken = authTokenOverride ?? _authToken;
+    final effectiveDeviceId = deviceIdOverride ?? _deviceId;
+    if (effectiveToken != null && effectiveToken.isNotEmpty) {
+      request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $effectiveToken');
     }
-    if (_deviceId != null && _deviceId!.isNotEmpty) {
-      request.headers.set('x-device-id', _deviceId!);
+    if (effectiveDeviceId != null && effectiveDeviceId.isNotEmpty) {
+      request.headers.set('x-device-id', effectiveDeviceId);
     }
   }
 
@@ -305,6 +315,10 @@ class ApiClient {
   }) async {
     final uri = _buildUri(path, queryParams);
     final timeout = timeoutOverride ?? EnvConfig.instance.apiTimeout;
+    // Capture credentials synchronously before async socket creation so an immediate
+    // clearAuth() during logout() never strips Authorization from the in-flight logout request.
+    final capturedToken = _authToken;
+    final capturedDeviceId = _deviceId;
 
     try {
       final HttpClientRequest request;
@@ -325,7 +339,11 @@ class ApiClient {
           throw ArgumentError('Unsupported HTTP method: $method');
       }
 
-      _applyHeaders(request);
+      _applyHeaders(
+        request,
+        authTokenOverride: capturedToken,
+        deviceIdOverride: capturedDeviceId,
+      );
 
       if (body != null) {
         final encodedBody = utf8.encode(jsonEncode(body));

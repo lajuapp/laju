@@ -18,6 +18,7 @@ import { AdminModule } from './modules/admin/admin.module';
 import { UsersModule } from './modules/users/users.module';
 import { MigrationModule } from './modules/migration/migration.module';
 import { StatusModule } from './modules/status/status.module';
+import { GatewayModule } from './modules/gateway/gateway.module';
 
 @Module({
   imports: [
@@ -42,7 +43,8 @@ import { StatusModule } from './modules/status/status.module';
     IncidentsModule,
     AdminModule,
     MigrationModule,
-    StatusModule
+    StatusModule,
+    GatewayModule
   ]
 })
 export class AppModule {}

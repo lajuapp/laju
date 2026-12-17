@@ -64,10 +64,11 @@ export class MessagingController {
 
   @Post('messages/:id/delivery')
   ackDelivery(
+    @CurrentUser('userId') userId: string,
     @CurrentUser('deviceId') deviceId: string,
     @Param('id') messageId: string
   ) {
-    return this.messagingService.acknowledgeDelivery(deviceId, messageId);
+    return this.messagingService.acknowledgeDelivery(userId, deviceId, messageId);
   }
 
   @Post('messages/read-batch')
@@ -81,10 +82,11 @@ export class MessagingController {
 
   @Post('messages/:id/read')
   markRead(
+    @CurrentUser('userId') userId: string,
     @CurrentUser('deviceId') deviceId: string,
     @Param('id') messageId: string
   ) {
-    return this.messagingService.markRead(deviceId, messageId);
+    return this.messagingService.markRead(userId, deviceId, messageId);
   }
 }
 

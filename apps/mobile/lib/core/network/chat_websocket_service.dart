@@ -75,10 +75,13 @@ class ChatWebSocketService {
 
     try {
       final wsBase = EnvConfig.instance.websocketUrl;
-      final uri = Uri.parse('$wsBase/ws/chat?token=${Uri.encodeComponent(token)}');
+      final uri = Uri.parse('$wsBase/ws/chat');
 
-      debugPrint('[ChatWS] Connecting to $uri');
-      final socket = await WebSocket.connect(uri.toString()).timeout(const Duration(seconds: 8));
+      debugPrint('[ChatWS] Connecting to $uri (Bearer header auth)');
+      final socket = await WebSocket.connect(
+        uri.toString(),
+        headers: {'Authorization': 'Bearer $token'},
+      ).timeout(const Duration(seconds: 8));
 
       // Guard against disconnect() or a newer connect(force: true) firing while awaiting connect
       if (gen != _connectGeneration || !_shouldReconnect) {

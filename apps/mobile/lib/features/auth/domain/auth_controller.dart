@@ -7,6 +7,8 @@ import 'package:flutter/services.dart' show MethodChannel;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../../../core/core.dart';
 import '../../calls/domain/call_session_controller.dart';
+import '../../conversations/domain/conversation_service.dart';
+import '../../gateway/domain/laju_verify_service.dart';
 import '../../settings/domain/account_controller.dart';
 
 class AuthUser {
@@ -532,11 +534,10 @@ class AuthController extends ChangeNotifier {
 
   Future<String> getOrCreateLocalDeviceKey() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      var key = prefs.getString('laju_local_device_key');
+      var key = await SecureKvStorage.instance.readWithLegacyMigration('laju_local_device_key');
       if (key == null || key.isEmpty) {
         key = _generateRandomHexSecret();
-        await prefs.setString('laju_local_device_key', key);
+        await SecureKvStorage.instance.write('laju_local_device_key', key);
       }
       return key;
     } catch (_) {
@@ -628,8 +629,7 @@ class AuthController extends ChangeNotifier {
       }
 
       // Fallback: If device has saved identity secret from previous registration, restore it!
-      final prefs = await SharedPreferences.getInstance();
-      final savedSecret = prefs.getString('laju_identity_secret');
+      final savedSecret = await SecureKvStorage.instance.readWithLegacyMigration('laju_identity_secret');
       if (savedSecret != null && savedSecret.isNotEmpty) {
         final restored = await restoreWithIdentitySecretAsync(savedSecret);
         if (restored.success) return true;
@@ -879,8 +879,9 @@ class AuthController extends ChangeNotifier {
           }
         }
         
+        await SecureKvStorage.instance.write('laju_identity_secret', normalizedSecret);
         final prefs = await SharedPreferences.getInstance();
-        await prefs.setString('laju_identity_secret', normalizedSecret);
+        await prefs.remove('laju_identity_secret');
 
         _lastAuthError = null;
         _isAuthenticated = true;
@@ -981,15 +982,15 @@ class AuthController extends ChangeNotifier {
   }
 
   /// Retrieve or generate a 32-byte CSPRNG hex string as portable identity secret
+  /// stored in hardware-backed Android Keystore / iOS Keychain.
   Future<String> getOrGenerateIdentitySecret() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final existing = prefs.getString('laju_identity_secret');
+      final existing = await SecureKvStorage.instance.readWithLegacyMigration('laju_identity_secret');
       if (existing != null && existing.isNotEmpty) {
         return existing;
       }
       final newSecret = _generateRandomHexSecret();
-      await prefs.setString('laju_identity_secret', newSecret);
+      await SecureKvStorage.instance.write('laju_identity_secret', newSecret);
       return newSecret;
     } catch (_) {
       return _generateRandomHexSecret();
@@ -1146,7 +1147,8 @@ class AuthController extends ChangeNotifier {
 
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString('laju_identity_secret', identitySecret.trim());
+      await SecureKvStorage.instance.write('laju_identity_secret', identitySecret.trim());
+      await prefs.remove('laju_identity_secret');
 
       final deviceUuid = await getOrCreateLocalDeviceUuid();
       final deviceKey = await getOrCreateLocalDeviceKey();
@@ -1312,7 +1314,11 @@ class AuthController extends ChangeNotifier {
       final prefs = await SharedPreferences.getInstance();
       final hasSession = prefs.getBool('laju_is_authenticated') ?? false;
       if (hasSession) {
-        final token = prefs.getString('laju_auth_token');
+        final token = await SecureKvStorage.instance.readWithLegacyMigration(
+              'laju_auth_token',
+              keepLegacyCopy: true,
+            ) ??
+            prefs.getString('laju_auth_token');
         final deviceId = prefs.getString('laju_device_id');
         final userId = prefs.getString('laju_user_id');
         final email = prefs.getString('laju_email');
@@ -1346,6 +1352,7 @@ class AuthController extends ChangeNotifier {
           }).catchError((_) {});
 
           _refreshDeviceInBackground();
+          _initE2eeAsync();
 
           if (email != null && email.isNotEmpty) {
             AccountController.instance.updateEmail(email);
@@ -1395,7 +1402,8 @@ class AuthController extends ChangeNotifier {
             userId: userId?.toString(),
           );
 
-          // Persist the fresh token
+          // Persist the fresh token (hardware keystore + native push prefs)
+          await SecureKvStorage.instance.write('laju_auth_token', newToken.toString());
           final prefs = await SharedPreferences.getInstance();
           await prefs.setString('laju_auth_token', newToken.toString());
           if (deviceId != null) {
@@ -1420,11 +1428,24 @@ class AuthController extends ChangeNotifier {
     }
   }
 
+  Future<void> _initE2eeAsync() async {
+    try {
+      final secret = await getOrGenerateIdentitySecret();
+      await LajuE2eeService.instance.initFromIdentitySecret(secret);
+      await LajuE2eeService.instance.publishPublicKeyIfNeeded(
+        userId: _currentUser?.id ?? ApiClient.instance.userId,
+      );
+    } catch (e) {
+      debugPrint('[AuthController] E2EE init error: $e');
+    }
+  }
+
   Future<void> _saveSessionToPrefs() async {
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool('laju_is_authenticated', true);
       if (ApiClient.instance.authToken != null) {
+        await SecureKvStorage.instance.write('laju_auth_token', ApiClient.instance.authToken!);
         await prefs.setString('laju_auth_token', ApiClient.instance.authToken!);
       }
       if (ApiClient.instance.deviceId != null) {
@@ -1441,6 +1462,7 @@ class AuthController extends ChangeNotifier {
         }
         await prefs.setBool('laju_2fa', _currentUser!.twoFactorEnabled);
       }
+      _initE2eeAsync();
       ForegroundSyncService.instance.start();
       PushNotificationService.instance.syncPushTokenToBackend();
     } catch (_) {}
@@ -1448,6 +1470,7 @@ class AuthController extends ChangeNotifier {
 
   Future<void> _clearSessionFromPrefs() async {
     try {
+      await SecureKvStorage.instance.delete('laju_auth_token');
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove('laju_is_authenticated');
       await prefs.remove('laju_auth_token');
@@ -1503,6 +1526,9 @@ class AuthController extends ChangeNotifier {
     _suspendedReason = null;
     _currentUser = null;
     _clearSessionFromPrefs();
+    LajuVerifyService.instance.clear();
+    LajuE2eeService.instance.clear();
+    ConversationService.instance.clearSessionCache();
     LocalDatabase.instance.clearAll();
     notifyListeners();
     debugPrint('[AuthController] Device replaced — session invalidated, user redirected to login');
@@ -1513,8 +1539,12 @@ class AuthController extends ChangeNotifier {
     ForegroundSyncService.instance.stop();
     PushNotificationService.instance.stopBackgroundService();
     CallSessionController.instance.endCall();
+    LajuVerifyService.instance.clear();
+    LajuE2eeService.instance.clear();
+    ConversationService.instance.clearSessionCache();
     try {
-      ApiClient.instance.post(ApiEndpoints.logout);
+      // ApiClient captures the Bearer token synchronously before clearAuth() executes
+      ApiClient.instance.post(ApiEndpoints.logout, skipUnauthorized: true);
     } catch (_) {}
     ApiClient.instance.clearAuth();
     _isAuthenticated = false;

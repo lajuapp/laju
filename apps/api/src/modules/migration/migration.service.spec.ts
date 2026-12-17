@@ -131,6 +131,7 @@ describe('MigrationService', () => {
         status: 'COMMITTING',
         expiresAt: new Date(Date.now() + 100000)
       });
+      prisma.deviceMigration.updateMany.mockResolvedValue({ count: 1 });
 
       const res = await service.commitMigration('mig-1');
 
@@ -152,6 +153,20 @@ describe('MigrationService', () => {
       expect(prisma.session.deleteMany).toHaveBeenCalledWith({
         where: { deviceId: 'dev-old' }
       });
+    });
+
+    it('should reject commitMigration if SAS verification has not completed (status VERIFYING)', async () => {
+      prisma.deviceMigration.findUnique.mockResolvedValue({
+        id: 'mig-1',
+        identityId: 'u-1',
+        sourceDeviceId: 'dev-old',
+        targetDeviceId: 'dev-new',
+        status: 'VERIFYING',
+        expiresAt: new Date(Date.now() + 100000)
+      });
+
+      await expect(service.commitMigration('mig-1')).rejects.toThrow(BadRequestException);
+      expect(prisma.$transaction).not.toHaveBeenCalled();
     });
   });
 });

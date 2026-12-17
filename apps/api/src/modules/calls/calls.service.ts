@@ -9,6 +9,7 @@ import {
   OnModuleInit,
   OnModuleDestroy
 } from '@nestjs/common';
+import * as crypto from 'crypto';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service';
 import { RedisService } from '../../infrastructure/redis/redis.service';
 import { GotifyService } from '../../infrastructure/gotify/gotify.service';
@@ -555,6 +556,14 @@ export class CallsService implements OnModuleInit, OnModuleDestroy {
   }
 
   async rejectCall(userId: string, callId: string) {
+    const participant = await this.prisma.callParticipant.findFirst({
+      where: { callId, userId },
+      select: { id: true }
+    });
+    if (!participant) {
+      throw new ForbiddenException('Not a participant in this call');
+    }
+
     // Atomic conditional state transition: only reject while INITIATED or RINGING
     const transitioned = await this.prisma.$transaction(async (tx) => {
       const updated = await tx.call.updateMany({
@@ -612,6 +621,12 @@ export class CallsService implements OnModuleInit, OnModuleDestroy {
 
     if (!call || call.state === 'ENDED' || call.state === 'REJECTED') {
       return { success: true };
+    }
+
+    const isParticipant =
+      call.initiatorId === userId || call.participants.some((p) => p.userId === userId);
+    if (!isParticipant) {
+      throw new ForbiddenException('Not a participant in this call');
     }
 
     const metaStr = await this.redis.get(`call:${callId}:meta`);
@@ -871,8 +886,19 @@ export class CallsService implements OnModuleInit, OnModuleDestroy {
     try {
       const redisClient = this.redis.getClient();
       if (redisClient) {
-        await redisClient.rpush(`call:${callId}:signals`, JSON.stringify(payload));
-        await redisClient.expire(`call:${callId}:signals`, 3600);
+        const sigKey = `call:${callId}:signals`;
+        if (typeof redisClient.pipeline === 'function') {
+          await redisClient
+            .pipeline()
+            .rpush(sigKey, JSON.stringify(payload))
+            .ltrim(sigKey, -200, -1)
+            .expire(sigKey, 3600)
+            .exec();
+        } else {
+          await redisClient.rpush(sigKey, JSON.stringify(payload));
+          await redisClient.ltrim?.(sigKey, -200, -1);
+          await redisClient.expire(sigKey, 3600);
+        }
       }
     } catch (_) {}
 
@@ -936,6 +962,9 @@ export class CallsService implements OnModuleInit, OnModuleDestroy {
       participants = new Set(parts.map((p) => p.userId));
       this.callParticipantsCache.set(callId, participants);
     }
+    if (!participants.has(userId)) {
+      return null;
+    }
     for (const id of participants) {
       if (id !== userId) return id;
     }
@@ -987,6 +1016,10 @@ export class CallsService implements OnModuleInit, OnModuleDestroy {
   }
 
   async getAudioChunks(userId: string, callId: string) {
+    const isParticipant = await this.verifyParticipantCached(callId, userId);
+    if (!isParticipant) {
+      throw new ForbiddenException('Not a participant in this call');
+    }
     const otherUserId = await this.getOtherParticipantId(callId, userId);
     if (!otherUserId) {
       return { chunks: [] };
@@ -1051,6 +1084,10 @@ export class CallsService implements OnModuleInit, OnModuleDestroy {
   }
 
   async getVideoFrame(userId: string, callId: string) {
+    const isParticipant = await this.verifyParticipantCached(callId, userId);
+    if (!isParticipant) {
+      throw new ForbiddenException('Not a participant in this call');
+    }
     const otherUserId = await this.getOtherParticipantId(callId, userId);
     if (!otherUserId) {
       return { frame: null };
@@ -1092,6 +1129,48 @@ export class CallsService implements OnModuleInit, OnModuleDestroy {
     return {
       audioChunks: audio.chunks,
       videoFrame: video.frame
+    };
+  }
+
+  /**
+   * Issues STUN + self-hosted coturn time-limited HMAC-SHA1 TURN credentials
+   * (RFC 5389 / coturn REST API `use-auth-secret`) so calls never rely on public third-party TURN relays.
+   */
+  getIceServers(userId: string) {
+    const iceServers: Array<Record<string, any>> = [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+      { urls: 'stun:stun2.l.google.com:19302' },
+    ];
+
+    const turnSecret = (process.env.TURN_SECRET || '').trim();
+    const rawTurnUrls = (process.env.TURN_URLS || '').trim();
+    const ttlSeconds = 12 * 3600; // 12 hours
+
+    if (turnSecret && rawTurnUrls) {
+      const turnUrls = rawTurnUrls
+        .split(',')
+        .map((u) => u.trim())
+        .filter(Boolean);
+      if (turnUrls.length > 0) {
+        const expiry = Math.floor(Date.now() / 1000) + ttlSeconds;
+        const username = `${expiry}:${userId}`;
+        const credential = crypto
+          .createHmac('sha1', turnSecret)
+          .update(username)
+          .digest('base64');
+        iceServers.push({
+          urls: turnUrls,
+          username,
+          credential,
+        });
+      }
+    }
+
+    return {
+      iceServers,
+      ttlSeconds,
+      mode: turnSecret && rawTurnUrls ? 'self-hosted-coturn' : 'stun-only',
     };
   }
 
@@ -1181,6 +1260,12 @@ export class CallsService implements OnModuleInit, OnModuleDestroy {
 
     if (!call) {
       throw new NotFoundException('Call not found');
+    }
+
+    const isParticipant =
+      call.initiatorId === userId || call.participants.some((p) => p.userId === userId);
+    if (!isParticipant) {
+      throw new ForbiddenException('Not authorized to access this call');
     }
 
     let isVideo = false;

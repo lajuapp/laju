@@ -5,6 +5,7 @@ import '../core.dart';
 import '../../features/auth/domain/auth_controller.dart';
 import '../../features/settings/domain/account_controller.dart';
 import '../../features/conversations/domain/conversation_service.dart';
+import '../../features/gateway/domain/laju_verify_service.dart';
 import '../../features/messaging/presentation/screens/chat_screen.dart';
 
 /// Reusable QR Scanner widget that embeds a real-time live camera stream,
@@ -128,6 +129,68 @@ class _LajuQrScannerViewState extends State<LajuQrScannerView>
     }
   }
 
+  Future<void> _handleLajuConnectQr(String token) async {
+    if (!token.startsWith('laju_con_')) {
+      if (mounted) {
+        LajuToast.error(context, context.tr('lajuVerifyInvalidConnectQr'));
+        setState(() => _hasDetected = false);
+      }
+      return;
+    }
+
+    final preview = await LajuVerifyService.instance.previewConnectSession(token);
+    if (!mounted) return;
+    if (preview == null) {
+      LajuToast.error(context, context.tr('lajuVerifyInvalidConnectQr'));
+      setState(() => _hasDetected = false);
+      return;
+    }
+
+    final appName = preview['appName']?.toString() ?? 'External App';
+    final appDomain = preview['appDomain']?.toString();
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(ctx.tr('lajuVerifyConnectConfirmTitle')),
+        content: Text(
+          '$appName${appDomain != null ? ' ($appDomain)' : ''}\n\n${ctx.tr('lajuVerifyConnectConfirmDesc')}',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: Text(ctx.tr('cancel')),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppColors.primary,
+              foregroundColor: Colors.white,
+            ),
+            child: Text(ctx.tr('lajuVerifyConnectBtn')),
+          ),
+        ],
+      ),
+    );
+
+    if (!mounted) return;
+    if (confirm != true) {
+      setState(() => _hasDetected = false);
+      return;
+    }
+
+    final ok = await LajuVerifyService.instance.confirmConnectSession(token);
+    if (!mounted) return;
+    if (ok) {
+      LajuToast.success(context, context.tr('lajuVerifyConnectedSuccess'));
+      if (Navigator.of(context).canPop()) {
+        Navigator.of(context).pop();
+      }
+    } else {
+      LajuToast.error(context, context.tr('lajuVerifyActionFailed'));
+      setState(() => _hasDetected = false);
+    }
+  }
+
   void _showScannedResultSheet(BuildContext context, String rawData) {
     final isDark = ThemeModeController.instance.isDarkMode(context);
     String? targetUsername;
@@ -136,6 +199,12 @@ class _LajuQrScannerViewState extends State<LajuQrScannerView>
     bool isLajuContact = false;
 
     final trimmed = rawData.trim();
+
+    if (trimmed.startsWith('laju://connect/')) {
+      final token = trimmed.replaceFirst('laju://connect/', '').split('?').first.trim();
+      _handleLajuConnectQr(token);
+      return;
+    }
 
     if (trimmed.startsWith('laju://contact')) {
       isLajuContact = true;

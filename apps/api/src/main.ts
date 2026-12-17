@@ -51,6 +51,18 @@ async function bootstrap() {
 
   app.enableShutdownHooks();
 
+  // Disable X-Powered-By header and set baseline API security headers
+  const expressInstance = app.getHttpAdapter().getInstance?.();
+  if (typeof expressInstance?.disable === 'function') {
+    expressInstance.disable('x-powered-by');
+  }
+  app.use((_req: any, res: any, next: any) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
+
   app.useWebSocketAdapter(new WsAdapter(app));
 
   // Overload protection + Self-Watchdog:
@@ -78,10 +90,38 @@ async function bootstrap() {
 
   app.useGlobalFilters(new AllExceptionsFilter());
 
+  const configuredCorsOrigins = (process.env.CORS_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const isAllowedCorsOrigin = (origin: string): boolean => {
+    if (configuredCorsOrigins.includes('*') || configuredCorsOrigins.includes(origin)) {
+      return true;
+    }
+    try {
+      const parsed = new URL(origin);
+      const host = parsed.hostname.toLowerCase();
+      if (host === 'laju.chat' || host.endsWith('.laju.chat')) {
+        return parsed.protocol === 'https:';
+      }
+      if (host === 'localhost' || host === '127.0.0.1' || host === '::1') {
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  };
+
   app.enableCors({
     origin: (origin, callback) => {
-      // Allow requests with no origin (like mobile apps, curl, server-to-server) or any web origin
-      return callback(null, true);
+      // Requests with no Origin (mobile apps, curl, server-to-server) are allowed;
+      // browser cross-origin credentialed requests must match the allowlist.
+      if (!origin || isAllowedCorsOrigin(origin)) {
+        return callback(null, true);
+      }
+      return callback(null, false);
     },
     credentials: true,
     methods: ['GET', 'HEAD', 'PUT', 'PATCH', 'POST', 'DELETE', 'OPTIONS'],
@@ -91,6 +131,7 @@ async function bootstrap() {
       'Content-Type',
       'Accept',
       'Authorization',
+      'x-laju-api-key',
       'x-admin-token',
       'x-device-id',
     ],

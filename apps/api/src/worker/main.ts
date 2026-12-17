@@ -26,10 +26,14 @@ process.on('unhandledRejection', (reason: any) => {
 
 process.on('uncaughtException', (err: any) => {
   logger.error(`Worker uncaughtException: ${err?.stack || err}`);
+  // Exit non-zero so Docker / process supervisor restarts a clean worker instance
+  isRunning = false;
+  setTimeout(() => process.exit(1), 500).unref();
 });
 
 const CLEANUP_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes
 const OUTBOX_RETENTION_MS = 24 * 60 * 60 * 1000; // Keep processed outbox rows 24h max
+const OTP_AUDIT_RETENTION_MS = 90 * 24 * 60 * 60 * 1000; // Keep OTP audit logs 90d max
 
 let isRunning = true;
 let lastCleanupAt = 0;
@@ -79,7 +83,7 @@ async function processOutboxBatch(): Promise<number> {
 
     if (processedIds.length > 0) {
       await prisma.outboxEvent.updateMany({
-        where: { id: { in: processedIds } },
+        where: { id: { in: processedIds }, status: 'PENDING' },
         data: {
           status: 'PROCESSED',
           processedAt: new Date(),
@@ -88,7 +92,8 @@ async function processOutboxBatch(): Promise<number> {
       logger.debug(`Batch-processed ${processedIds.length} outbox event(s)`);
     }
 
-    return pendingEvents.length;
+    // Return actually processed count so poison-pill/failing batches trigger adaptive idle backoff
+    return processedIds.length;
   } catch (err: any) {
     logger.error(`Error in outbox polling batch: ${err.message}`);
     await new Promise((resolve) => setTimeout(resolve, 3000));
@@ -104,8 +109,9 @@ async function runPeriodicCleanup() {
   try {
     const nowDate = new Date(now);
     const outboxCutoff = new Date(now - OUTBOX_RETENTION_MS);
+    const otpAuditCutoff = new Date(now - OTP_AUDIT_RETENTION_MS);
 
-    const [prunedOutbox, expiredMsgs, expiredSessions, expiredOtps] = await Promise.all([
+    const [prunedOutbox, expiredMsgs, expiredSessions, expiredOtps, prunedOtpAudits] = await Promise.all([
       prisma.outboxEvent
         .deleteMany({
           where: {
@@ -135,13 +141,24 @@ async function runPeriodicCleanup() {
           },
         })
         .catch(() => ({ count: 0 })),
+      (prisma as any).externalOtpAudit
+        ?.deleteMany({
+          where: {
+            createdAt: { lt: otpAuditCutoff },
+          },
+        })
+        .catch(() => ({ count: 0 })) ?? Promise.resolve({ count: 0 }),
     ]);
 
     const total =
-      prunedOutbox.count + expiredMsgs.count + expiredSessions.count + expiredOtps.count;
+      prunedOutbox.count +
+      expiredMsgs.count +
+      expiredSessions.count +
+      expiredOtps.count +
+      prunedOtpAudits.count;
     if (total > 0) {
       logger.log(
-        `Periodic cleanup: outbox=${prunedOutbox.count}, expiredMessages=${expiredMsgs.count}, expiredSessions=${expiredSessions.count}, expiredOtps=${expiredOtps.count}`
+        `Periodic cleanup: outbox=${prunedOutbox.count}, expiredMessages=${expiredMsgs.count}, expiredSessions=${expiredSessions.count}, expiredOtps=${expiredOtps.count}, oldOtpAudits=${prunedOtpAudits.count}`
       );
     }
   } catch (err: any) {

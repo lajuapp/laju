@@ -15,6 +15,7 @@ import { ReportsPage } from './pages/ReportsPage';
 import { TicketsPage } from './pages/TicketsPage';
 import { MaintenancePage } from './pages/MaintenancePage';
 import { MarketingAnalyticsPage } from './pages/MarketingAnalyticsPage';
+import { OtpGatewayPage } from './pages/OtpGatewayPage';
 
 export function App() {
   return (
@@ -35,6 +36,7 @@ export function App() {
         <Route path="stickers" element={<StickersPage />} />
         <Route path="announcements" element={<AnnouncementsPage />} />
         <Route path="app-version" element={<AppVersionPage />} />
+        <Route path="otp-gateway" element={<OtpGatewayPage />} />
         <Route path="maintenance" element={<MaintenancePage />} />
         <Route path="conversations" element={<Navigate to="/" replace />} />
         <Route path="security" element={<SecurityPage />} />

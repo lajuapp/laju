@@ -106,6 +106,7 @@ model User {
   id                  String      @id @default(uuid())
   username            String      @unique
   identityPublicKey   String?     @unique @map("identity_public_key")
+  e2eePublicKey       String?     @map("e2ee_public_key")
   email               String?     @unique
   phoneNumber         String?     @unique @map("phone_number")
   passwordHash        String?     @map("password_hash")
@@ -135,6 +136,8 @@ model User {
   messageReactions     MessageReaction[]
   transferRequests     DeviceTransferRequest[] @relation("UserTransferRequests")
   supportTickets       SupportTicket[]
+  externalAppLinks     ExternalAppLink[]
+  externalOtpAudits    ExternalOtpAudit[]
 
   @@map("users")
 }
@@ -521,6 +524,7 @@ model AdminUser {
   role         AdminRole     @relation(fields: [roleId], references: [id], onDelete: Restrict)
   sessions     AdminSession[]
   assignedTickets SupportTicket[]
+  createdExternalApps ExternalApp[]
 
   @@map("admin_users")
 }
@@ -849,6 +853,101 @@ model DownloadAnalyticsEvent {
   @@index([createdAt])
   @@index([source])
   @@map("download_analytics_events")
+}
+
+enum ExternalAppStatus {
+  ACTIVE
+  SUSPENDED
+  REVOKED
+}
+
+enum ExternalLinkStatus {
+  ACTIVE
+  BLOCKED
+  REVOKED
+}
+
+enum ExternalOtpMode {
+  OTP_CODE
+  PUSH_APPROVAL
+}
+
+enum ExternalOtpStatus {
+  QUEUED
+  DELIVERED
+  VERIFIED
+  APPROVED
+  REJECTED
+  EXPIRED
+  BLOCKED
+}
+
+model ExternalApp {
+  id                  String            @id @default(uuid())
+  name                String
+  slug                String            @unique
+  domain              String?
+  logoUrl             String?           @map("logo_url")
+  apiKeyPrefix        String            @map("api_key_prefix")
+  apiKeyHash          String            @unique @map("api_key_hash")
+  webhookUrl          String?           @map("webhook_url")
+  webhookSecret       String?           @map("webhook_secret")
+  allowedIps          String[]          @default([]) @map("allowed_ips")
+  allowUsernameTarget Boolean           @default(true) @map("allow_username_target")
+  rateLimitPerMin     Int               @default(60) @map("rate_limit_per_min")
+  maxOtpPerUser5Min   Int               @default(3) @map("max_otp_per_user_5min")
+  status              ExternalAppStatus @default(ACTIVE)
+  createdById         String?           @map("created_by_id")
+  createdAt           DateTime          @default(now()) @map("created_at")
+  updatedAt           DateTime          @updatedAt @map("updated_at")
+
+  createdBy           AdminUser?        @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  links               ExternalAppLink[]
+  otpAudits           ExternalOtpAudit[]
+
+  @@index([status])
+  @@map("external_apps")
+}
+
+model ExternalAppLink {
+  id         String             @id @default(uuid())
+  appId      String             @map("app_id")
+  userId     String             @map("user_id")
+  linkToken  String             @unique @map("link_token")
+  status     ExternalLinkStatus @default(ACTIVE)
+  lastUsedAt DateTime?          @map("last_used_at")
+  createdAt  DateTime           @default(now()) @map("created_at")
+  updatedAt  DateTime           @updatedAt @map("updated_at")
+
+  app        ExternalApp        @relation(fields: [appId], references: [id], onDelete: Cascade)
+  user       User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([appId, userId])
+  @@index([userId, status])
+  @@map("external_app_links")
+}
+
+model ExternalOtpAudit {
+  id          String            @id @default(uuid())
+  requestId   String            @unique @map("request_id")
+  appId       String            @map("app_id")
+  userId      String            @map("user_id")
+  mode        ExternalOtpMode   @default(OTP_CODE)
+  purpose     String            @default("LOGIN")
+  status      ExternalOtpStatus @default(QUEUED)
+  clientIp    String?           @map("client_ip")
+  expiresAt   DateTime          @map("expires_at")
+  deliveredAt DateTime?         @map("delivered_at")
+  completedAt DateTime?         @map("completed_at")
+  createdAt   DateTime          @default(now()) @map("created_at")
+
+  app         ExternalApp       @relation(fields: [appId], references: [id], onDelete: Cascade)
+  user        User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([appId, createdAt])
+  @@index([userId, createdAt])
+  @@index([status, expiresAt])
+  @@map("external_otp_audits")
 }
 
 

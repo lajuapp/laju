@@ -21,6 +21,7 @@ import * as crypto from 'crypto';
 import { diskStorage } from 'multer';
 import { AttachmentsService } from './attachments.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { CurrentUser } from '../../common/decorators/current-user.decorator';
 
 const tmpUploadStorage = diskStorage({
   destination: (_req, _file, cb) => cb(null, os.tmpdir()),
@@ -144,11 +145,16 @@ export class AttachmentsController {
   @Post(':messageId')
   @UseGuards(JwtAuthGuard)
   async upload(
+    @CurrentUser('userId') userId: string,
     @Param('messageId') messageId: string,
     @Body() body: { base64Data: string; mimeType: string; checksum: string }
   ) {
+    if (!body?.base64Data) {
+      throw new BadRequestException('base64Data wajib disertakan');
+    }
     const buffer = Buffer.from(body.base64Data, 'base64');
     return this.attachmentsService.uploadEncryptedAttachment(
+      userId,
       messageId,
       buffer,
       body.mimeType || 'application/octet-stream',
@@ -159,11 +165,12 @@ export class AttachmentsController {
   @Get(':blobId')
   @UseGuards(JwtAuthGuard)
   async download(
+    @CurrentUser('userId') userId: string,
     @Param('blobId') blobId: string,
     @Req() req: Request,
     @Res() res: Response
   ) {
-    const streamed = await this.attachmentsService.streamEncryptedBlob(blobId, req, res);
+    const streamed = await this.attachmentsService.streamEncryptedBlob(userId, blobId, req, res);
     if (!streamed && !res.headersSent) {
       return res.status(HttpStatus.NOT_FOUND).json({ error: 'Encrypted attachment blob not found' });
     }

@@ -2791,24 +2791,10 @@ class MainActivity : FlutterFragmentActivity() {
                     } catch (_: Exception) {}
                 }
 
-                var socket: DatagramSocket? = null
-                try {
-                    socket = DatagramSocket(null).apply {
-                        reuseAddress = true
-                        broadcast = true
-                        bind(InetSocketAddress(localPort))
-                    }
-                } catch (_: Exception) {
-                    try {
-                        socket = DatagramSocket().apply {
-                            reuseAddress = true
-                            broadcast = true
-                        }
-                    } catch (e2: Exception) {
-                        e2.printStackTrace()
-                    }
-                }
-                callAudioSocket = socket
+                // SECURITY: Unencrypted LAN UDP broadcast/unicast audio has been permanently disabled
+                // to prevent passive Wi-Fi wiretapping on port 50005. Fallback audio uses TLS HTTPS relay only.
+                val socket: DatagramSocket? = null
+                callAudioSocket = null
 
                 try {
                     recorder.startRecording()
@@ -2847,25 +2833,7 @@ class MainActivity : FlutterFragmentActivity() {
                         try {
                             val read = recorder.read(sendBuffer, 0, sendBuffer.size)
                             if (read > 0 && !isCallAudioMuted) {
-                                val targetIp = callRemoteIp
-                                val targetPort = callRemotePort
-
-                                // Send UDP unicast if peer IP is known
-                                if (socket != null && !socket.isClosed) {
-                                    if (targetIp.isNotEmpty() && targetIp != "255.255.255.255") {
-                                        try {
-                                            val target = InetAddress.getByName(targetIp)
-                                            val packet = DatagramPacket(sendBuffer, read, target, targetPort)
-                                            socket.send(packet)
-                                        } catch (_: Exception) {}
-                                    }
-                                    try {
-                                        val bcast = InetAddress.getByName("255.255.255.255")
-                                        val bcastPacket = DatagramPacket(sendBuffer, read, bcast, targetPort)
-                                        socket.send(bcastPacket)
-                                    } catch (_: Exception) {}
-                                }
-
+                                // Only transmit fallback audio over TLS-encrypted HTTPS relay (never raw LAN UDP)
                                 if (hasHttpRelay) {
                                     httpAccumulator.write(sendBuffer, 0, read)
                                     val now = System.currentTimeMillis()

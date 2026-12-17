@@ -34,25 +34,35 @@ export class KeyDirectoryService {
       throw new NotFoundException('Pre-key bundle not available for user/device');
     }
 
-    // Atomically consume one one-time prekey if available
+    // Atomically claim one one-time prekey using conditional updateMany (retry on contention)
     let oneTimePreKey = null;
-    const availableOtk = await this.prisma.preKey.findFirst({
-      where: {
-        deviceId: device.id,
-        isOneTime: true,
-        consumedAt: null
-      }
-    });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const availableOtk = await this.prisma.preKey.findFirst({
+        where: {
+          deviceId: device.id,
+          isOneTime: true,
+          consumedAt: null
+        },
+        orderBy: { createdAt: 'asc' }
+      });
 
-    if (availableOtk) {
-      await this.prisma.preKey.update({
-        where: { id: availableOtk.id },
+      if (!availableOtk) break;
+
+      const claimed = await this.prisma.preKey.updateMany({
+        where: {
+          id: availableOtk.id,
+          consumedAt: null
+        },
         data: { consumedAt: new Date() }
       });
-      oneTimePreKey = {
-        keyId: availableOtk.keyId,
-        publicKey: availableOtk.publicKey
-      };
+
+      if (claimed.count === 1) {
+        oneTimePreKey = {
+          keyId: availableOtk.keyId,
+          publicKey: availableOtk.publicKey
+        };
+        break;
+      }
     }
 
     const signedPreKey = device.preKeys[0];

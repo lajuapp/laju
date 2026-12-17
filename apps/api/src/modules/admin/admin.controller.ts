@@ -24,7 +24,6 @@ import { AdminService } from './admin.service';
 import { SeaweedFsService } from '../../infrastructure/seaweedfs/seaweedfs.service';
 import { pipeStreamSafely } from '../../common/utils/safe-stream';
 import {
-  AdminLoginDto,
   AdminPasswordLoginDto,
   CreateAdminDto,
   UpdateAdminDto,
@@ -69,11 +68,16 @@ export class AdminController {
     private readonly adminService: AdminService,
     @Optional() private readonly seaweedFs?: SeaweedFsService
   ) {
+    fs.promises.mkdir(MEDIA_DIR, { recursive: true }).catch(() => {});
+  }
+
+  private async pathExists(targetPath: string): Promise<boolean> {
     try {
-      if (!fs.existsSync(MEDIA_DIR)) {
-        fs.mkdirSync(MEDIA_DIR, { recursive: true });
-      }
-    } catch (_) {}
+      await fs.promises.access(targetPath, fs.constants.F_OK);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   // ─── AUTHENTICATION ──────────────────────────────────────────────
@@ -108,12 +112,6 @@ export class AdminController {
       : null;
     const currentToken = bearer || req.headers['x-admin-token'];
     return this.adminService.changeMyPassword(req.admin.adminId, dto, currentToken, req.ip);
-  }
-
-  // Legacy Session bootstrap
-  @Post('session')
-  createSession(@Body() dto: AdminLoginDto) {
-    return this.adminService.createAdminSession(dto.roleName, dto.adminIdentifier);
   }
 
   // ─── DASHBOARD & MARKETING STATS ──────────────────────────────
@@ -434,17 +432,17 @@ export class AdminController {
     }
 
     // 2. Also keep local copy as cache/fallback if configured
+    let localSaved = false;
     try {
-      if (!fs.existsSync(MEDIA_DIR)) {
-        fs.mkdirSync(MEDIA_DIR, { recursive: true });
-      }
+      await fs.promises.mkdir(MEDIA_DIR, { recursive: true });
       const localFilePath = path.join(MEDIA_DIR, blobId);
       await fs.promises.writeFile(localFilePath, buffer);
+      localSaved = true;
     } catch (fsErr: any) {
       this.logger.warn(`Notice: Local disk backup skipped: ${fsErr.message}`);
     }
 
-    if (!seaweedUploaded && !fs.existsSync(path.join(MEDIA_DIR, blobId))) {
+    if (!seaweedUploaded && !localSaved) {
       throw new InternalServerErrorException('Gagal menyimpan berkas ke media storage.');
     }
 
@@ -473,12 +471,15 @@ export class AdminController {
     if (ext === 'jpg' || ext === 'jpeg') mime = 'image/jpeg';
     else if (ext === 'webp') mime = 'image/webp';
     else if (ext === 'gif') mime = 'image/gif';
-    else if (ext === 'svg') mime = 'image/svg+xml';
     else if (ext === 'apng') mime = 'image/apng';
     else if (ext === 'mp4') mime = 'video/mp4';
     else if (ext === 'webm') mime = 'video/webm';
     else if (ext === 'mov') mime = 'video/quicktime';
     else if (ext === 'mkv') mime = 'video/x-matroska';
+    else if (ext === 'svg' || ext === 'html' || ext === 'htm' || ext === 'xml') {
+      mime = 'application/octet-stream';
+      res.setHeader('Content-Disposition', 'attachment');
+    }
 
     // 1. Primary: Stream directly from SeaweedFS Object Storage
     if (this.seaweedFs) {
@@ -496,7 +497,7 @@ export class AdminController {
 
     for (const dir of candidateDirs) {
       const localFilePath = path.join(dir, safeBlobId);
-      if (fs.existsSync(localFilePath)) {
+      if (await this.pathExists(localFilePath)) {
         try {
           // Auto-migrate legacy file to SeaweedFS in background
           if (this.seaweedFs) {
@@ -505,10 +506,12 @@ export class AdminController {
               .catch(() => {});
           }
 
-          const stat = fs.statSync(localFilePath);
+          const stat = await fs.promises.stat(localFilePath);
           const fileSize = stat.size;
           const range = req.headers.range;
 
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
           res.setHeader('Accept-Ranges', 'bytes');
           res.setHeader('Cache-Control', 'public, max-age=86400');
           res.setHeader('Access-Control-Allow-Origin', '*');
@@ -660,12 +663,14 @@ export class AdminController {
 
   @Patch('app-config')
   @UseGuards(AdminAuthGuard)
+  @RequirePermissions(AdminPermission.ADMIN_ROLE_MANAGE)
   updateAppConfig(@Body() dto: UpdateAppConfigDto) {
     return this.adminService.updateAppConfig(dto);
   }
 
   @Post('app-config/upload-apk')
   @UseGuards(AdminAuthGuard)
+  @RequirePermissions(AdminPermission.ADMIN_ROLE_MANAGE)
   @UseInterceptors(FileInterceptor('file', {
     limits: { fileSize: 500 * 1024 * 1024 }
   }))
@@ -723,19 +728,19 @@ export class AdminController {
     }
 
     // 2. Simpan backup lokal jika direktori tersedia
+    let localApkSaved = false;
     try {
-      if (!fs.existsSync(RELEASES_DIR)) {
-        fs.mkdirSync(RELEASES_DIR, { recursive: true });
-      }
+      await fs.promises.mkdir(RELEASES_DIR, { recursive: true });
       const versionedPath = path.join(RELEASES_DIR, versionedFilename);
       const latestPath = path.join(RELEASES_DIR, 'laju-latest.apk');
       await fs.promises.writeFile(versionedPath, buffer);
       await fs.promises.writeFile(latestPath, buffer);
+      localApkSaved = true;
     } catch (fsErr: any) {
       this.logger.warn(`Notice: Local disk APK backup skipped: ${fsErr.message}`);
     }
 
-    if (!seaweedApkUploaded && !fs.existsSync(path.join(RELEASES_DIR, versionedFilename))) {
+    if (!seaweedApkUploaded && !localApkSaved) {
       throw new InternalServerErrorException('Gagal menyimpan berkas APK ke storage');
     }
 
@@ -765,6 +770,7 @@ export class AdminController {
 
   @Post('app-config/upload-apk-chunk')
   @UseGuards(AdminAuthGuard)
+  @RequirePermissions(AdminPermission.ADMIN_ROLE_MANAGE)
   @UseInterceptors(FileInterceptor('chunk', {
     limits: { fileSize: 50 * 1024 * 1024 }
   }))
@@ -797,10 +803,11 @@ export class AdminController {
 
     // Direktori penyimpanan potongan chunk
     const sanitizedUploadId = body.uploadId.replace(/[^a-zA-Z0-9_-]/g, '');
-    const chunkDir = path.join(os.tmpdir(), 'laju_apk_chunks', sanitizedUploadId);
-    if (!fs.existsSync(chunkDir)) {
-      fs.mkdirSync(chunkDir, { recursive: true });
+    if (!sanitizedUploadId) {
+      throw new BadRequestException('uploadId tidak valid');
     }
+    const chunkDir = path.join(os.tmpdir(), 'laju_apk_chunks', sanitizedUploadId);
+    await fs.promises.mkdir(chunkDir, { recursive: true });
 
     // Tulis chunk saat ini
     const partPath = path.join(chunkDir, `part_${chunkIndex}`);
@@ -827,9 +834,7 @@ export class AdminController {
     const cleanVersion = version.replace(/[^a-zA-Z0-9.-]/g, '') || '1.0.0';
     const versionedFilename = `laju-v${cleanVersion}.apk`;
 
-    if (!fs.existsSync(RELEASES_DIR)) {
-      fs.mkdirSync(RELEASES_DIR, { recursive: true });
-    }
+    await fs.promises.mkdir(RELEASES_DIR, { recursive: true });
     const versionedPath = path.join(RELEASES_DIR, versionedFilename);
     const latestPath = path.join(RELEASES_DIR, 'laju-latest.apk');
 
@@ -839,7 +844,7 @@ export class AdminController {
 
     for (let i = 0; i < totalChunks; i++) {
       const p = path.join(chunkDir, `part_${i}`);
-      if (!fs.existsSync(p)) {
+      if (!(await this.pathExists(p))) {
         writeStream.destroy();
         throw new BadRequestException(`Chunk bagian ${i} hilang atau gagal terunggah.`);
       }
@@ -942,9 +947,9 @@ export class AdminController {
     for (const dir of candidateDirs) {
       const latestPath = path.join(dir, 'laju-latest.apk');
       const versionedPath = path.join(dir, filename);
-      const targetPath = fs.existsSync(latestPath)
+      const targetPath = (await this.pathExists(latestPath))
         ? latestPath
-        : fs.existsSync(versionedPath)
+        : (await this.pathExists(versionedPath))
         ? versionedPath
         : null;
 
@@ -965,12 +970,14 @@ export class AdminController {
   // ─── DATA MAINTENANCE & RESET ──────────────────────────────────────
   @Get('maintenance/stats')
   @UseGuards(AdminAuthGuard)
+  @RequirePermissions(AdminPermission.ADMIN_ROLE_MANAGE)
   getMaintenanceStats() {
     return this.adminService.getMaintenanceStats();
   }
 
   @Post('maintenance/reset')
   @UseGuards(AdminAuthGuard)
+  @RequirePermissions(AdminPermission.ADMIN_ROLE_MANAGE)
   executeMaintenanceReset(
     @Body() dto: MaintenanceResetDto,
     @Req() req: any
@@ -985,6 +992,7 @@ export class AdminController {
 
   @Post('maintenance/reseed')
   @UseGuards(AdminAuthGuard)
+  @RequirePermissions(AdminPermission.ADMIN_ROLE_MANAGE)
   reseedDefaults(@Req() req: any) {
     const ipAddress = req.ip || req.connection?.remoteAddress || 'unknown';
     return this.adminService.executeMaintenanceReset(

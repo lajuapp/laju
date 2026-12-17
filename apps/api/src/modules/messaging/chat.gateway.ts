@@ -9,6 +9,8 @@ import { Server, WebSocket } from 'ws';
 import { Logger, OnModuleDestroy } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
+import * as crypto from 'crypto';
+import { PrismaService } from '../../infrastructure/prisma/prisma.service';
 import { RedisService } from '../../infrastructure/redis/redis.service';
 import { MessagingService } from './messaging.service';
 import { ConversationsService } from '../conversations/conversations.service';
@@ -50,10 +52,58 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
   constructor(
     private readonly jwtService: JwtService,
     private readonly configService: ConfigService,
+    private readonly prisma: PrismaService,
     private readonly redisService: RedisService,
     private readonly messagingService: MessagingService,
     private readonly conversationsService: ConversationsService
   ) {}
+
+  private async verifyWsSession(userId: string, deviceId: string): Promise<boolean> {
+    const authCacheKey = `auth:ok:${userId}:${deviceId || 'nodev'}`;
+    try {
+      if ((await this.redisService.get(authCacheKey)) === '1') {
+        return true;
+      }
+    } catch (_) {}
+
+    const now = new Date();
+    const [user, device, session] = await Promise.all([
+      this.prisma.user.findUnique({
+        where: { id: userId },
+        select: { id: true, status: true }
+      }),
+      deviceId
+        ? this.prisma.device.findUnique({
+            where: { id: deviceId },
+            select: { id: true, userId: true, status: true }
+          })
+        : Promise.resolve(null),
+      deviceId
+        ? this.prisma.session.findFirst({
+            where: { userId, deviceId, expiresAt: { gt: now } },
+            select: { id: true }
+          })
+        : Promise.resolve({ id: 'no-device' })
+    ]);
+
+    if (!user || user.status !== 'ACTIVE') return false;
+    if (deviceId) {
+      if (
+        device &&
+        (device.userId !== userId ||
+          device.status === 'REVOKED' ||
+          device.status === 'CONTAINED' ||
+          device.status === 'DECOMMISSIONED' ||
+          device.status === 'INACTIVE')
+      ) {
+        return false;
+      }
+      if (!session) return false;
+    }
+
+    this.redisService.set(authCacheKey, '1', 'EX', 15).catch(() => {});
+    return true;
+  }
 
   afterInit() {
     this.logger.log('ChatGateway initialized at /ws/chat');
@@ -119,17 +169,51 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     });
 
     try {
+      const authHeader = req.headers?.['authorization'];
+      const bearerToken =
+        typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+          ? authHeader.substring(7).trim()
+          : '';
       const url = new URL(req.url || '', 'ws://localhost');
-      const token = url.searchParams.get('token') || '';
+      const token = bearerToken || url.searchParams.get('token') || '';
       if (!token) {
         ws.close(4001, 'Missing token');
         return;
       }
 
       const secret = this.configService.get<string>('JWT_SECRET');
-      const payload = this.jwtService.verify(token, { secret });
+      let payload: any;
+      try {
+        payload = this.jwtService.verify(token, { secret });
+      } catch (verifyErr: any) {
+        if (verifyErr?.name === 'TokenExpiredError') {
+          const decoded = this.jwtService.verify(token, { secret, ignoreExpiration: true });
+          if (decoded && !decoded.is2FaPending && decoded.sub && decoded.deviceId) {
+            payload = decoded;
+          } else {
+            throw verifyErr;
+          }
+        } else {
+          throw verifyErr;
+        }
+      }
+
+      if (!payload?.sub || payload.is2FaPending) {
+        ws.close(4001, 'Invalid or incomplete token');
+        return;
+      }
+
       const userId: string = payload.sub;
       const deviceId: string = payload.deviceId || '';
+
+      const sessionValid = await this.verifyWsSession(userId, deviceId);
+      if (!sessionValid) {
+        ws.close(4001, 'Session revoked or user inactive');
+        return;
+      }
+      if (ws.readyState !== WebSocket.OPEN) {
+        return;
+      }
 
       const client: ChatClient = { ws, userId, deviceId, isAlive: true };
       this.clients.set(socketId, client);
@@ -226,7 +310,14 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
         break;
 
       case 'send_message':
-        if (data.conversationId && data.dto) {
+        if (
+          typeof data.conversationId === 'string' &&
+          data.conversationId.length > 0 &&
+          data.dto &&
+          typeof data.dto === 'object' &&
+          typeof data.dto.ciphertext === 'string' &&
+          data.dto.ciphertext.length <= MAX_WS_PAYLOAD_BYTES
+        ) {
           try {
             const result = await this.messagingService.sendMessage(
               client.userId,
@@ -279,6 +370,6 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
   }
 
   private _generateId(): string {
-    return Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
+    return crypto.randomBytes(12).toString('hex');
   }
 }

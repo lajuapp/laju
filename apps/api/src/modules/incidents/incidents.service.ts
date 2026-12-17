@@ -45,7 +45,8 @@ export class IncidentsService {
           }
         }
       },
-      orderBy: { createdAt: 'desc' }
+      orderBy: { createdAt: 'desc' },
+      take: 200
     });
   }
 
@@ -59,7 +60,10 @@ export class IncidentsService {
       throw new NotFoundException('Incident not found');
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const authKeysToInvalidate = new Set<string>();
+    const containmentNotices: Array<{ userId: string; deviceId?: string | null }> = [];
+
+    const result = await this.prisma.$transaction(async (tx) => {
       await tx.incident.update({
         where: { id: incidentId },
         data: {
@@ -75,24 +79,21 @@ export class IncidentsService {
         });
 
         if (target.deviceId) {
-          await tx.device.update({
+          const updatedDevice = await tx.device.update({
             where: { id: target.deviceId },
-            data: { status: 'CONTAINED' }
+            data: { status: 'CONTAINED' },
+            select: { id: true, userId: true }
           });
           await tx.session.deleteMany({
             where: { deviceId: target.deviceId }
           });
 
-          // Dispatch containment command to device via Redis
-          await this.redis.publish(
-            `device:${target.deviceId}`,
-            JSON.stringify({
-              type: 'CONTAINMENT_ORDER',
-              incidentId,
-              wipeApplicationData,
-              timestamp: Date.now()
-            })
-          );
+          const ownerUserId = target.userId || updatedDevice.userId;
+          if (ownerUserId) {
+            authKeysToInvalidate.add(`auth:ok:${ownerUserId}:${target.deviceId}`);
+            authKeysToInvalidate.add(`auth:ok:${ownerUserId}:nodev`);
+            containmentNotices.push({ userId: ownerUserId, deviceId: target.deviceId });
+          }
         }
 
         if (target.userId && !target.deviceId) {
@@ -103,11 +104,48 @@ export class IncidentsService {
           await tx.session.deleteMany({
             where: { userId: target.userId }
           });
+          const userDevices = await tx.device.findMany({
+            where: { userId: target.userId },
+            select: { id: true }
+          });
+          authKeysToInvalidate.add(`auth:ok:${target.userId}:nodev`);
+          for (const d of userDevices) {
+            authKeysToInvalidate.add(`auth:ok:${target.userId}:${d.id}`);
+          }
+          containmentNotices.push({ userId: target.userId, deviceId: null });
         }
       }
 
       return { success: true, message: 'Incident targets contained' };
     });
+
+    // Execute Redis cache invalidation & real-time push AFTER DB transaction commits
+    if (authKeysToInvalidate.size > 0 && typeof this.redis?.del === 'function') {
+      await Promise.allSettled(
+        Array.from(authKeysToInvalidate).map((key) => this.redis.del(key))
+      );
+    }
+
+    if (containmentNotices.length > 0 && typeof this.redis?.publish === 'function') {
+      const nowMs = Date.now();
+      await Promise.allSettled(
+        containmentNotices.map(({ userId, deviceId }) =>
+          this.redis.publish(
+            `user:${userId}`,
+            JSON.stringify({
+              type: 'CONTAINMENT_ORDER',
+              incidentId,
+              deviceId: deviceId || undefined,
+              wipeApplicationData,
+              reason: 'Perangkat atau akun ditangguhkan oleh prosedur keamanan.',
+              timestamp: nowMs
+            })
+          )
+        )
+      );
+    }
+
+    return result;
   }
 
   async restoreIncident(incidentId: string) {

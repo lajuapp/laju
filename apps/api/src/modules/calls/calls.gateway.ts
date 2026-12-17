@@ -12,6 +12,8 @@ import { Server, WebSocket } from 'ws';
 import { Logger, OnModuleDestroy } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
+import * as crypto from 'crypto';
+import { PrismaService } from '../../infrastructure/prisma/prisma.service';
 import { RedisService } from '../../infrastructure/redis/redis.service';
 
 interface CallClient {
@@ -43,8 +45,75 @@ export class CallSignalingGateway implements OnGatewayConnection, OnGatewayDisco
   constructor(
     private readonly jwtService: JwtService,
     private readonly configService: ConfigService,
+    private readonly prisma: PrismaService,
     private readonly redisService: RedisService
   ) {}
+
+  private async verifyWsSession(userId: string, deviceId: string): Promise<boolean> {
+    const authCacheKey = `auth:ok:${userId}:${deviceId || 'nodev'}`;
+    try {
+      if ((await this.redisService.get(authCacheKey)) === '1') {
+        return true;
+      }
+    } catch (_) {}
+
+    const now = new Date();
+    const [user, device, session] = await Promise.all([
+      this.prisma.user.findUnique({
+        where: { id: userId },
+        select: { id: true, status: true }
+      }),
+      deviceId
+        ? this.prisma.device.findUnique({
+            where: { id: deviceId },
+            select: { id: true, userId: true, status: true }
+          })
+        : Promise.resolve(null),
+      deviceId
+        ? this.prisma.session.findFirst({
+            where: { userId, deviceId, expiresAt: { gt: now } },
+            select: { id: true }
+          })
+        : Promise.resolve({ id: 'no-device' })
+    ]);
+
+    if (!user || user.status !== 'ACTIVE') return false;
+    if (deviceId) {
+      if (
+        device &&
+        (device.userId !== userId ||
+          device.status === 'REVOKED' ||
+          device.status === 'CONTAINED' ||
+          device.status === 'DECOMMISSIONED' ||
+          device.status === 'INACTIVE')
+      ) {
+        return false;
+      }
+      if (!session) return false;
+    }
+
+    this.redisService.set(authCacheKey, '1', 'EX', 15).catch(() => {});
+    return true;
+  }
+
+  private async isCallParticipant(callId: string, userId: string): Promise<boolean> {
+    if (!callId || !userId) return false;
+    try {
+      const participant = await this.prisma.callParticipant.findFirst({
+        where: { callId, userId },
+        select: { id: true }
+      });
+      return !!participant;
+    } catch {
+      return false;
+    }
+  }
+
+  private async verifySignalAuthorization(client: CallClient, callId: string): Promise<boolean> {
+    if (client.callId === callId) return true;
+    const isMember = await this.isCallParticipant(callId, client.userId);
+    return isMember;
+  }
 
   afterInit() {
     this.logger.log('CallSignalingGateway initialized at /ws/calls (dedicated call:user:* Redis channel)');
@@ -101,18 +170,53 @@ export class CallSignalingGateway implements OnGatewayConnection, OnGatewayDisco
     });
 
     try {
-      // Extract JWT from query string: /ws/calls?token=xxx
+      // Prefer Authorization: Bearer header (avoids leaking JWT into proxy URL logs);
+      // keep ?token= query fallback for legacy mobile clients.
+      const authHeader = req.headers?.['authorization'];
+      const bearerToken =
+        typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+          ? authHeader.substring(7).trim()
+          : '';
       const url = new URL(req.url || '', 'ws://localhost');
-      const token = url.searchParams.get('token') || '';
+      const token = bearerToken || url.searchParams.get('token') || '';
       if (!token) {
         ws.close(4001, 'Missing token');
         return;
       }
 
       const secret = this.configService.get<string>('JWT_SECRET');
-      const payload = this.jwtService.verify(token, { secret });
+      let payload: any;
+      try {
+        payload = this.jwtService.verify(token, { secret });
+      } catch (verifyErr: any) {
+        if (verifyErr?.name === 'TokenExpiredError') {
+          const decoded = this.jwtService.verify(token, { secret, ignoreExpiration: true });
+          if (decoded && !decoded.is2FaPending && decoded.sub && decoded.deviceId) {
+            payload = decoded;
+          } else {
+            throw verifyErr;
+          }
+        } else {
+          throw verifyErr;
+        }
+      }
+
+      if (!payload?.sub || payload.is2FaPending) {
+        ws.close(4001, 'Invalid or incomplete token');
+        return;
+      }
+
       const userId: string = payload.sub;
       const deviceId: string = payload.deviceId || '';
+
+      const sessionValid = await this.verifyWsSession(userId, deviceId);
+      if (!sessionValid) {
+        ws.close(4001, 'Session revoked or user inactive');
+        return;
+      }
+      if (ws.readyState !== WebSocket.OPEN) {
+        return;
+      }
 
       const client: CallClient = { ws, userId, deviceId, isAlive: true };
       this.clients.set(socketId, client);
@@ -130,6 +234,13 @@ export class CallSignalingGateway implements OnGatewayConnection, OnGatewayDisco
         const oldestSid = userSocketSet.values().next().value;
         if (!oldestSid) break;
         const oldestClient = this.clients.get(oldestSid);
+        if (oldestClient?.callId) {
+          const oldRoom = this.callRooms.get(oldestClient.callId);
+          if (oldRoom) {
+            oldRoom.delete(oldestSid);
+            if (oldRoom.size === 0) this.callRooms.delete(oldestClient.callId);
+          }
+        }
         userSocketSet.delete(oldestSid);
         this.clients.delete(oldestSid);
         try { oldestClient?.ws.close(4008, 'Too many connections'); } catch (_) {}
@@ -150,17 +261,17 @@ export class CallSignalingGateway implements OnGatewayConnection, OnGatewayDisco
           const event = (parsed.event || parsed.type || '').toString().toLowerCase();
           const data = parsed.data || parsed;
           if (event === 'join_call') {
-            this.handleJoinCall(ws, data);
+            this.handleJoinCall(ws, data).catch(() => {});
           } else if (event === 'webrtc_offer') {
-            this.handleWebRTCOffer(ws, data);
+            this.handleWebRTCOffer(ws, data).catch(() => {});
           } else if (event === 'webrtc_answer') {
-            this.handleWebRTCAnswer(ws, data);
+            this.handleWebRTCAnswer(ws, data).catch(() => {});
           } else if (event === 'ice_candidate') {
-            this.handleIceCandidate(ws, data);
+            this.handleIceCandidate(ws, data).catch(() => {});
           } else if (event === 'restart_ice') {
-            this.handleRestartIce(ws, data);
+            this.handleRestartIce(ws, data).catch(() => {});
           } else if (event === 'call_event') {
-            this.handleCallEvent(ws, data);
+            this.handleCallEvent(ws, data).catch(() => {});
           } else if (event === 'ping') {
             if (ws.readyState === WebSocket.OPEN) {
               ws.send(JSON.stringify({ type: 'PONG', timestamp: Date.now() }));
@@ -210,10 +321,28 @@ export class CallSignalingGateway implements OnGatewayConnection, OnGatewayDisco
   // NestJS WS @SubscribeMessage works for platform-ws but we handle manually for flexibility
 
   @SubscribeMessage('join_call')
-  handleJoinCall(@ConnectedSocket() ws: WebSocket, @MessageBody() data: { callId: string }) {
+  async handleJoinCall(@ConnectedSocket() ws: WebSocket, @MessageBody() data: { callId: string }) {
     const socketId = (ws as any).__socketId;
     const client = this.clients.get(socketId);
     if (!client || !data?.callId) return;
+
+    const authorized = await this.isCallParticipant(data.callId, client.userId);
+    if (!authorized) {
+      this.logger.warn(`Unauthorized join_call attempt by ${client.userId} for call ${data.callId}`);
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'CALL_ERROR', callId: data.callId, error: 'Not a participant of this call' }));
+      }
+      return;
+    }
+
+    // Leave any previously joined call room before joining the new one
+    if (client.callId && client.callId !== data.callId) {
+      const prevRoom = this.callRooms.get(client.callId);
+      if (prevRoom) {
+        prevRoom.delete(socketId);
+        if (prevRoom.size === 0) this.callRooms.delete(client.callId);
+      }
+    }
 
     client.callId = data.callId;
     if (!this.callRooms.has(data.callId)) {
@@ -232,10 +361,11 @@ export class CallSignalingGateway implements OnGatewayConnection, OnGatewayDisco
   }
 
   @SubscribeMessage('webrtc_offer')
-  handleWebRTCOffer(@ConnectedSocket() ws: WebSocket, @MessageBody() data: { callId: string; sdp: any; targetUserId?: string }) {
+  async handleWebRTCOffer(@ConnectedSocket() ws: WebSocket, @MessageBody() data: { callId: string; sdp: any; targetUserId?: string }) {
     const socketId = (ws as any).__socketId;
     const client = this.clients.get(socketId);
     if (!client || !data?.callId || !data?.sdp) return;
+    if (!(await this.verifySignalAuthorization(client, data.callId))) return;
 
     this.logger.log(`WebRTC Offer from ${client.userId} for call ${data.callId}`);
 
@@ -251,10 +381,11 @@ export class CallSignalingGateway implements OnGatewayConnection, OnGatewayDisco
   }
 
   @SubscribeMessage('webrtc_answer')
-  handleWebRTCAnswer(@ConnectedSocket() ws: WebSocket, @MessageBody() data: { callId: string; sdp: any; targetUserId?: string }) {
+  async handleWebRTCAnswer(@ConnectedSocket() ws: WebSocket, @MessageBody() data: { callId: string; sdp: any; targetUserId?: string }) {
     const socketId = (ws as any).__socketId;
     const client = this.clients.get(socketId);
     if (!client || !data?.callId || !data?.sdp) return;
+    if (!(await this.verifySignalAuthorization(client, data.callId))) return;
 
     this.logger.log(`WebRTC Answer from ${client.userId} for call ${data.callId}`);
 
@@ -270,10 +401,11 @@ export class CallSignalingGateway implements OnGatewayConnection, OnGatewayDisco
   }
 
   @SubscribeMessage('ice_candidate')
-  handleIceCandidate(@ConnectedSocket() ws: WebSocket, @MessageBody() data: { callId: string; candidate: any; targetUserId?: string }) {
+  async handleIceCandidate(@ConnectedSocket() ws: WebSocket, @MessageBody() data: { callId: string; candidate: any; targetUserId?: string }) {
     const socketId = (ws as any).__socketId;
     const client = this.clients.get(socketId);
     if (!client || !data?.callId) return;
+    if (!(await this.verifySignalAuthorization(client, data.callId))) return;
 
     const payload = JSON.stringify({
       type: 'ICE_CANDIDATE',
@@ -287,10 +419,11 @@ export class CallSignalingGateway implements OnGatewayConnection, OnGatewayDisco
   }
 
   @SubscribeMessage('restart_ice')
-  handleRestartIce(@ConnectedSocket() ws: WebSocket, @MessageBody() data: { callId: string; targetUserId?: string }) {
+  async handleRestartIce(@ConnectedSocket() ws: WebSocket, @MessageBody() data: { callId: string; targetUserId?: string }) {
     const socketId = (ws as any).__socketId;
     const client = this.clients.get(socketId);
     if (!client || !data?.callId) return;
+    if (!(await this.verifySignalAuthorization(client, data.callId))) return;
 
     this.logger.log(`ICE Restart requested by ${client.userId} for call ${data.callId}`);
 
@@ -305,13 +438,14 @@ export class CallSignalingGateway implements OnGatewayConnection, OnGatewayDisco
   }
 
   @SubscribeMessage('call_event')
-  handleCallEvent(
+  async handleCallEvent(
     @ConnectedSocket() ws: WebSocket,
     @MessageBody() data: { callId: string; event: string; payload?: any; targetUserId?: string }
   ) {
     const socketId = (ws as any).__socketId;
     const client = this.clients.get(socketId);
     if (!client || !data?.callId || !data?.event) return;
+    if (!(await this.verifySignalAuthorization(client, data.callId))) return;
 
     const message = JSON.stringify({
       type: data.event,
@@ -418,6 +552,6 @@ export class CallSignalingGateway implements OnGatewayConnection, OnGatewayDisco
   }
 
   private _generateId(): string {
-    return Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
+    return crypto.randomBytes(12).toString('hex');
   }
 }

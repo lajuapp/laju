@@ -38,6 +38,11 @@ export class UpdateUserProfileDto {
   @IsOptional()
   @IsString()
   avatarUrl?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  e2eePublicKey?: string;
 }
 
 export class SearchUsersQueryDto {

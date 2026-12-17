@@ -8,6 +8,7 @@ import '../../features/auth/domain/auth_controller.dart';
 import '../../features/auth/presentation/widgets/transfer_approval_bottom_sheet.dart';
 import '../../features/calls/domain/call_session_controller.dart';
 import '../../features/conversations/domain/conversation_service.dart';
+import '../../features/gateway/domain/laju_verify_service.dart';
 
 /// Global background/foreground synchronization service that monitors
 /// incoming messages, incoming calls, and device transfer authorizations.
@@ -26,6 +27,7 @@ class ForegroundSyncService with WidgetsBindingObserver {
     if (_isInitialized) return;
     _isInitialized = true;
     WidgetsBinding.instance.addObserver(this);
+    LajuVerifyService.instance.init();
     ChatWebSocketService.instance.isConnectedNotifier.addListener(_onWsConnectionChanged);
     start();
   }
@@ -95,6 +97,7 @@ class ForegroundSyncService with WidgetsBindingObserver {
       final wsConnected = ChatWebSocketService.instance.isConnected;
       final futures = <Future<dynamic>>[
         _checkDeviceTransferStatus(),
+        LajuVerifyService.instance.fetchInbox(),
       ];
       // When WS is connected, incoming calls & new messages arrive over /ws/chat in real time.
       // Only fetch conversations / poll calls on fallback ticks or when WS is offline.
@@ -123,7 +126,7 @@ class ForegroundSyncService with WidgetsBindingObserver {
         return;
       }
 
-      final pending = res['pendingTransfer'];
+      final pending = res['request'] ?? res['pendingTransfer'];
       if (pending is Map<String, dynamic>) {
         final reqId = pending['id']?.toString();
         final targetDeviceName =

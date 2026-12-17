@@ -432,7 +432,7 @@ export class MessagingService {
       throw new NotFoundException('Message not found');
     }
 
-    const currentMember = message.conversation.members.find((m) => m.userId === userId);
+    const currentMember = message.conversation.members.find((m) => m.userId === userId && !m.leftAt);
     const isSender = message.senderUserId === userId;
     const isOwnerOrAdmin =
       currentMember && (currentMember.role === 'OWNER' || currentMember.role === 'ADMIN');
@@ -446,6 +446,8 @@ export class MessagingService {
     if (!isOwnerOrAdmin && messageAgeMs > MAX_RECALL_AGE_MS) {
       throw new BadRequestException('Pesan hanya dapat ditarik dalam waktu 30 menit sejak dikirim');
     }
+
+    const blobsToDelete: string[] = [];
 
     const result = await this.prisma.$transaction(async (tx) => {
       const updated = await tx.message.update({
@@ -464,18 +466,14 @@ export class MessagingService {
         }
       }).catch(() => {});
 
-      // Delete attachments from SeaweedFS before deleting database records
+      // Collect SeaweedFS blob IDs to delete AFTER the transaction commits
       try {
         const attachments = await tx.attachment.findMany({
           where: { messageId },
           select: { blobId: true }
         });
-        if (this.seaweedFs && attachments.length > 0) {
-          for (const att of attachments) {
-            if (att.blobId) {
-              this.seaweedFs.deleteBlob(att.blobId).catch(() => {});
-            }
-          }
+        for (const att of attachments) {
+          if (att.blobId) blobsToDelete.push(att.blobId);
         }
       } catch (_) {}
 
@@ -508,6 +506,12 @@ export class MessagingService {
 
       return updated;
     });
+
+    if (this.seaweedFs && blobsToDelete.length > 0) {
+      await Promise.allSettled(
+        blobsToDelete.map((blobId) => this.seaweedFs!.deleteBlob(blobId))
+      );
+    }
 
     try {
       const activeMembers = message.conversation.members.filter((m) => !m.leftAt);
@@ -593,13 +597,21 @@ export class MessagingService {
     return updated;
   }
 
-  async acknowledgeDelivery(deviceId: string, messageId: string) {
+  async acknowledgeDelivery(userId: string, deviceId: string, messageId: string) {
     const msg = await this.prisma.message.findUnique({
       where: { id: messageId },
-      select: { id: true }
+      select: { id: true, conversationId: true }
     });
     if (!msg) {
       return null;
+    }
+
+    const member = await this.prisma.conversationMember.findFirst({
+      where: { conversationId: msg.conversationId, userId, leftAt: null },
+      select: { id: true }
+    });
+    if (!member) {
+      throw new ForbiddenException('Not a member of this conversation');
     }
 
     return this.prisma.messageDelivery.upsert({
@@ -619,13 +631,21 @@ export class MessagingService {
     });
   }
 
-  async markRead(deviceId: string, messageId: string) {
+  async markRead(userId: string, deviceId: string, messageId: string) {
     const msg = await this.prisma.message.findUnique({
       where: { id: messageId },
       select: { id: true, conversationId: true, state: true, senderUserId: true }
     });
     if (!msg) {
       return null;
+    }
+
+    const member = await this.prisma.conversationMember.findFirst({
+      where: { conversationId: msg.conversationId, userId, leftAt: null },
+      select: { id: true }
+    });
+    if (!member) {
+      throw new ForbiddenException('Not a member of this conversation');
     }
 
     const delivery = await this.prisma.messageDelivery.upsert({

@@ -3,6 +3,7 @@ import '../../../../core/core.dart';
 import '../../../auth/domain/auth_controller.dart';
 import '../../../auth/presentation/screens/welcome_screen.dart';
 import 'package:laju_mobile/features/security/presentation/screens/security_screen.dart';
+import '../../../gateway/presentation/screens/connected_apps_screen.dart';
 import '../../domain/account_controller.dart';
 import 'account_screen.dart';
 import 'contacts_screen.dart';
@@ -184,6 +185,19 @@ class SettingsScreen extends StatelessWidget {
                           Navigator.push(
                             context,
                             MaterialPageRoute(builder: (context) => const SecurityScreen()),
+                          );
+                        },
+                      ),
+                      _buildInnerDivider(isDark),
+                      _buildSettingTile(
+                        context,
+                        Icons.verified_user_rounded,
+                        const Color(0xFF0EA5E9),
+                        context.tr('lajuVerifyMenuTitle'),
+                        () {
+                          Navigator.push(
+                            context,
+                            MaterialPageRoute(builder: (context) => const ConnectedAppsScreen()),
                           );
                         },
                       ),

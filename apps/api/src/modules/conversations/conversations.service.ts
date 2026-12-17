@@ -135,7 +135,7 @@ export class ConversationsService {
             members: {
               include: {
                 user: {
-                  select: { id: true, username: true, phoneNumber: true, status: true, trustScore: true }
+                  select: { id: true, username: true, phoneNumber: true, status: true, trustScore: true, e2eePublicKey: true }
                 }
               }
             }
@@ -184,7 +184,7 @@ export class ConversationsService {
               members: {
                 include: {
                   user: {
-                    select: { id: true, username: true, phoneNumber: true, status: true, trustScore: true }
+                    select: { id: true, username: true, phoneNumber: true, status: true, trustScore: true, e2eePublicKey: true }
                   }
                 }
               }
@@ -309,7 +309,7 @@ export class ConversationsService {
             members: {
               include: {
                 user: {
-                  select: { id: true, username: true, phoneNumber: true, status: true, trustScore: true }
+                  select: { id: true, username: true, phoneNumber: true, status: true, trustScore: true, e2eePublicKey: true }
                 }
               }
             }
@@ -351,7 +351,7 @@ export class ConversationsService {
           where: { leftAt: null },
           include: {
             user: {
-              select: { id: true, username: true, phoneNumber: true, status: true, trustScore: true, avatarUrl: true }
+              select: { id: true, username: true, phoneNumber: true, status: true, trustScore: true, avatarUrl: true, e2eePublicKey: true }
             }
           }
         },
@@ -457,7 +457,7 @@ export class ConversationsService {
         members: {
           where: { leftAt: null },
           include: {
-            user: { select: { id: true, username: true, phoneNumber: true, status: true, trustScore: true } }
+            user: { select: { id: true, username: true, phoneNumber: true, status: true, trustScore: true, e2eePublicKey: true } }
           }
         }
       }
@@ -551,11 +551,30 @@ export class ConversationsService {
   }
 
   async addMember(userId: string, conversationId: string, dto: AddMemberDto) {
+    const conv = await this.prisma.conversation.findUnique({
+      where: { id: conversationId },
+      select: { id: true, type: true }
+    });
+    if (!conv) {
+      throw new NotFoundException('Conversation not found');
+    }
+    if (conv.type !== 'GROUP') {
+      throw new BadRequestException('Cannot add members to a direct personal chat');
+    }
+
     const member = await this.prisma.conversationMember.findFirst({
       where: { conversationId, userId, leftAt: null }
     });
     if (!member || (member.role !== 'OWNER' && member.role !== 'ADMIN')) {
       throw new ForbiddenException('Only owner or admin can add members');
+    }
+
+    const assignedRole = dto.role || 'MEMBER';
+    if (assignedRole === 'OWNER') {
+      throw new ForbiddenException('Cannot assign OWNER role when adding a member; use transfer-ownership instead');
+    }
+    if (assignedRole === 'ADMIN' && member.role !== 'OWNER') {
+      throw new ForbiddenException('Only group owner can add members with ADMIN role');
     }
 
     const targetUser = await this.resolveUser(dto.userId);
@@ -578,14 +597,14 @@ export class ConversationsService {
       if (existing && existing.leftAt) {
         await tx.conversationMember.update({
           where: { id: existing.id },
-          data: { leftAt: null, role: dto.role || 'MEMBER', joinedAt: new Date() }
+          data: { leftAt: null, role: assignedRole, joinedAt: new Date() }
         });
       } else {
         await tx.conversationMember.create({
           data: {
             conversationId,
             userId: resolvedUserId,
-            role: dto.role || 'MEMBER'
+            role: assignedRole
           }
         });
       }
@@ -745,6 +764,13 @@ export class ConversationsService {
       throw new ForbiddenException('Only owner or admin can update group info');
     }
 
+    if (
+      (dto.killPin !== undefined || dto.authorizedWipeUserIds !== undefined) &&
+      member.role !== 'OWNER'
+    ) {
+      throw new ForbiddenException('Hanya pemilik grup (Owner) yang dapat mengubah sandi darurat atau izin penghancuran grup');
+    }
+
     const updateData: any = {};
     if (dto.title !== undefined) {
       updateData.title = dto.title;
@@ -866,6 +892,10 @@ export class ConversationsService {
       throw new ForbiddenException('Only owner or admin can manage member roles');
     }
 
+    if (role === 'OWNER') {
+      throw new ForbiddenException('Cannot promote directly to OWNER; use transfer-ownership instead');
+    }
+
     const target = await this.prisma.conversationMember.findFirst({
       where: { conversationId, userId: targetUserId, leftAt: null }
     });
@@ -873,8 +903,12 @@ export class ConversationsService {
       throw new NotFoundException('Member not found in this conversation');
     }
 
-    if (target.role === 'OWNER' && caller.role !== 'OWNER') {
+    if (target.role === 'OWNER') {
       throw new ForbiddenException('Cannot modify role of the group owner');
+    }
+
+    if (caller.role !== 'OWNER' && (target.role === 'ADMIN' || role === 'ADMIN')) {
+      throw new ForbiddenException('Only group owner can promote or demote admins');
     }
 
     await this.prisma.$transaction([
@@ -911,6 +945,9 @@ export class ConversationsService {
 
     if (target.role === 'OWNER') {
       throw new ForbiddenException('Cannot remove group owner');
+    }
+    if (target.role === 'ADMIN' && caller.role !== 'OWNER') {
+      throw new ForbiddenException('Only group owner can remove an admin');
     }
 
     await this.prisma.$transaction([
@@ -973,8 +1010,10 @@ export class ConversationsService {
       throw new ForbiddenException('Not a member of this conversation');
     }
 
-    const limit = limitStr ? Math.min(parseInt(limitStr, 10), 100) : 50;
-    const cursor = cursorStr ? parseInt(cursorStr, 10) : undefined;
+    const parsedLimit = limitStr ? parseInt(limitStr, 10) : 50;
+    const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 100) : 50;
+    const parsedCursor = cursorStr ? parseInt(cursorStr, 10) : undefined;
+    const cursor = parsedCursor !== undefined && Number.isFinite(parsedCursor) && parsedCursor >= 0 ? parsedCursor : undefined;
 
     const whereClause: any = {
       conversationId: effectiveConversationId,
@@ -1048,7 +1087,11 @@ export class ConversationsService {
         include: {
           members: {
             where: { leftAt: null },
-            select: { userId: true, role: true }
+            select: {
+              userId: true,
+              role: true,
+              user: { select: { e2eePublicKey: true } }
+            }
           }
         }
       }),
@@ -1088,6 +1131,16 @@ export class ConversationsService {
       };
     }
 
+    const memberPublicKeys: Record<string, string> = {};
+    if (convInfo?.members) {
+      for (const m of convInfo.members as any[]) {
+        const pk = m?.user?.e2eePublicKey;
+        if (typeof pk === 'string' && pk.length > 0) {
+          memberPublicKeys[m.userId] = pk;
+        }
+      }
+    }
+
     return {
       conversationId,
       messages,
@@ -1096,6 +1149,7 @@ export class ConversationsService {
       typingUsers,
       peerOnline,
       otherUserId,
+      memberPublicKeys,
       groupInfo,
       purgedAt: purgedAt ?? undefined
     };
@@ -1208,6 +1262,8 @@ export class ConversationsService {
       throw new ForbiddenException('Only group owner can delete this group');
     }
 
+    await this.deleteConversationAttachmentsBounded(conversationId);
+
     await this.prisma.conversation.delete({
       where: { id: conversationId }
     });
@@ -1249,26 +1305,16 @@ export class ConversationsService {
       throw new ForbiddenException('Anda tidak memiliki wewenang untuk menghancurkan riwayat grup ini');
     }
 
-    // Verify PIN with stored hash
+    // Verify PIN with stored hash (constant-time compare)
     const inputHash = crypto.createHash('sha256').update(pin.trim()).digest('hex');
-    if (inputHash !== killPinHash) {
+    const aBuf = Buffer.from(inputHash, 'utf8');
+    const bBuf = Buffer.from(killPinHash, 'utf8');
+    if (aBuf.length !== bBuf.length || !crypto.timingSafeEqual(aBuf, bBuf)) {
       throw new ForbiddenException('PIN darurat salah');
     }
 
-    // Clean up all attachments from SeaweedFS before deleting messages
-    try {
-      const attachments = await this.prisma.attachment.findMany({
-        where: { message: { conversationId } },
-        select: { blobId: true }
-      });
-      if (this.seaweedFs && attachments.length > 0) {
-        for (const att of attachments) {
-          if (att.blobId) {
-            this.seaweedFs.deleteBlob(att.blobId).catch(() => {});
-          }
-        }
-      }
-    } catch (_) {}
+    // Clean up all attachments from SeaweedFS in bounded batches (avoids socket/RAM storm on large chats)
+    await this.deleteConversationAttachmentsBounded(conversationId);
 
     // Permanently delete all messages in this conversation
     const deleteResult = await this.prisma.message.deleteMany({
@@ -1362,7 +1408,9 @@ export class ConversationsService {
     const killPinHash = await this.redis?.get(`conversation:${conversationId}:killPinHash`).catch(() => null);
     if (killPinHash) {
       const inputHash = crypto.createHash('sha256').update(pin.trim()).digest('hex');
-      if (inputHash !== killPinHash) {
+      const aBuf = Buffer.from(inputHash, 'utf8');
+      const bBuf = Buffer.from(killPinHash, 'utf8');
+      if (aBuf.length !== bBuf.length || !crypto.timingSafeEqual(aBuf, bBuf)) {
         throw new ForbiddenException('Sandi darurat grup salah');
       }
     } else {
@@ -1390,20 +1438,8 @@ export class ConversationsService {
       }
     }
 
-    // 1. Clean up attachments from SeaweedFS
-    try {
-      const attachments = await this.prisma.attachment.findMany({
-        where: { message: { conversationId } },
-        select: { blobId: true }
-      });
-      if (this.seaweedFs && attachments.length > 0) {
-        for (const att of attachments) {
-          if (att.blobId) {
-            this.seaweedFs.deleteBlob(att.blobId).catch(() => {});
-          }
-        }
-      }
-    } catch (_) {}
+    // 1. Clean up attachments from SeaweedFS in bounded batches
+    await this.deleteConversationAttachmentsBounded(conversationId);
 
     // 2. Broadcast realtime GROUP_DELETED event to all active members BEFORE deleting records
     const activeMembers = conv.members.filter((m) => m.leftAt === null);
@@ -1546,20 +1582,8 @@ export class ConversationsService {
       throw new ForbiddenException('Hanya admin atau pemilik grup yang dapat menghapus pesan untuk semua orang');
     }
 
-    // Clean up attachments
-    try {
-      const attachments = await this.prisma.attachment.findMany({
-        where: { message: { conversationId: effectiveConversationId } },
-        select: { blobId: true }
-      });
-      if (this.seaweedFs && attachments.length > 0) {
-        for (const att of attachments) {
-          if (att.blobId) {
-            this.seaweedFs.deleteBlob(att.blobId).catch(() => {});
-          }
-        }
-      }
-    } catch (_) {}
+    // Clean up attachments in bounded batches
+    await this.deleteConversationAttachmentsBounded(effectiveConversationId);
 
     // Permanently delete messages
     const deleteResult = await this.prisma.message.deleteMany({
@@ -1615,6 +1639,44 @@ export class ConversationsService {
       deletedCount: deleteResult.count,
       purgedAt
     };
+  }
+
+  /**
+   * Deletes SeaweedFS blobs for a conversation in paginated, bounded-concurrency
+   * batches (10 concurrent DELETEs per wave) to prevent socket exhaustion or OOM
+   * spikes when purging large chats/groups with thousands of media files.
+   */
+  private async deleteConversationAttachmentsBounded(conversationId: string): Promise<void> {
+    if (!this.seaweedFs) return;
+    try {
+      const PAGE_SIZE = 200;
+      const CONCURRENCY = 10;
+      let cursorId: string | undefined;
+
+      for (let page = 0; page < 50; page++) {
+        const attachments = await this.prisma.attachment.findMany({
+          where: { message: { conversationId } },
+          select: { id: true, blobId: true },
+          orderBy: { id: 'asc' },
+          take: PAGE_SIZE,
+          ...(cursorId ? { cursor: { id: cursorId }, skip: 1 } : {})
+        });
+
+        if (attachments.length === 0) break;
+
+        for (let i = 0; i < attachments.length; i += CONCURRENCY) {
+          const wave = attachments.slice(i, i + CONCURRENCY);
+          await Promise.allSettled(
+            wave
+              .filter((att) => Boolean(att.blobId))
+              .map((att) => this.seaweedFs!.deleteBlob(att.blobId))
+          );
+        }
+
+        if (attachments.length < PAGE_SIZE) break;
+        cursorId = attachments[attachments.length - 1].id;
+      }
+    } catch (_) {}
   }
 }
 

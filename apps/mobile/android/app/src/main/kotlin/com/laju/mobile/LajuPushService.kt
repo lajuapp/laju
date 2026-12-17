@@ -80,6 +80,11 @@ class LajuPushService : Service() {
 
         fun stopService(context: Context) {
             cancelWatchdog(context)
+            // Immediately wipe persisted auth token so watchdog/boot receivers can never reconnect after logout
+            try {
+                val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                prefs.edit().remove(KEY_TOKEN).apply()
+            } catch (_: Exception) {}
             val intent = Intent(context, LajuPushService::class.java).apply {
                 action = ACTION_STOP
             }
@@ -232,6 +237,11 @@ class LajuPushService : Service() {
         }
 
         if (action == ACTION_STOP) {
+            currentToken = ""
+            try {
+                val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                prefs.edit().remove(KEY_TOKEN).apply()
+            } catch (_: Exception) {}
             releaseCallWakeLock()
             releaseStreamWakeLock()
             stopStream()
@@ -251,21 +261,22 @@ class LajuPushService : Service() {
         // This ensures zero persistent notifications exist in status bar or drawer while idle
         dismissForegroundSyncNotification()
 
-        // Always re-arm the 3-minute watchdog on every service start/wakeup
-        scheduleWatchdog(applicationContext)
-
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val flutterPrefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-        val isAuthenticated = flutterPrefs.getBoolean("flutter.laju_is_authenticated", true)
-        if (!isAuthenticated) {
+        val intentToken = intent?.getStringExtra(KEY_TOKEN) ?: ""
+        val isAuthenticated = flutterPrefs.getBoolean("flutter.laju_is_authenticated", false)
+        if (!isAuthenticated && intentToken.isEmpty()) {
             stopStream()
+            cancelWatchdog(applicationContext)
             stopSelf()
             return START_NOT_STICKY
         }
 
+        // Always re-arm the 3-minute watchdog on every authenticated service start/wakeup
+        scheduleWatchdog(applicationContext)
+
         val baseUrl = intent?.getStringExtra(KEY_BASE_URL) ?: prefs.getString(KEY_BASE_URL, "") ?: ""
         val flutterToken = flutterPrefs.getString("flutter.laju_auth_token", "") ?: ""
-        val intentToken = intent?.getStringExtra(KEY_TOKEN) ?: ""
         val savedToken = prefs.getString(KEY_TOKEN, "") ?: ""
         val token = when {
             intentToken.isNotEmpty() -> intentToken
@@ -797,6 +808,39 @@ class LajuPushService : Service() {
                     val title = obj.optString("title", "Pengumuman Resmi")
                     val content = obj.optString("content", "")
                     showAnnouncementNotification(title, content)
+                }
+                "LAJU_VERIFY_OTP" -> {
+                    val requestId = obj.optString("requestId", "")
+                    if (requestId.isNotEmpty() && !markEventNotified("otp_$requestId")) {
+                        return
+                    }
+                    if (!MainActivity.isAppInForeground) {
+                        val appName = obj.optString("appName", "LAJU Verify")
+                        val purpose = obj.optString("purpose", "LOGIN")
+                        // Never expose raw 6-digit OTP code on lockscreen notification
+                        showMessageNotification(
+                            "laju_verify",
+                            "LAJU Verify • $appName",
+                            "Kode verifikasi $purpose baru masuk. Ketuk untuk membuka LAJU Verify.",
+                            false
+                        )
+                    }
+                }
+                "EXTERNAL_AUTH_CHALLENGE" -> {
+                    val requestId = obj.optString("requestId", "")
+                    if (requestId.isNotEmpty() && !markEventNotified("chg_$requestId")) {
+                        return
+                    }
+                    if (!MainActivity.isAppInForeground) {
+                        val appName = obj.optString("appName", "LAJU Verify")
+                        val purpose = obj.optString("purpose", "LOGIN")
+                        showMessageNotification(
+                            "laju_verify",
+                            "LAJU Verify • $appName",
+                            "Permintaan persetujuan $purpose baru. Ketuk untuk meninjau.",
+                            false
+                        )
+                    }
                 }
             }
         } catch (e: Exception) {

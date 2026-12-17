@@ -11,26 +11,37 @@ export class HealthController {
     private readonly redis: RedisService
   ) {}
 
+  private async withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<T>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(label)), ms);
+          if (typeof (timer as any).unref === 'function') {
+            (timer as any).unref();
+          }
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   @Get()
   async checkHealth(@Res() res: Response) {
     let dbStatus = 'down';
     let redisStatus = 'down';
 
     try {
-      await Promise.race([
-        this.prisma.$queryRaw`SELECT 1`,
-        new Promise((_, reject) => setTimeout(() => reject(new Error('DB ping timeout')), 2000)),
-      ]);
+      await this.withTimeout(this.prisma.$queryRaw`SELECT 1`, 2000, 'DB ping timeout');
       dbStatus = 'up';
     } catch {
       dbStatus = 'down';
     }
 
     try {
-      const pong = await Promise.race([
-        this.redis.ping(),
-        new Promise<string>((_, reject) => setTimeout(() => reject(new Error('Redis ping timeout')), 2000)),
-      ]);
+      const pong = await this.withTimeout(this.redis.ping(), 2000, 'Redis ping timeout');
       if (pong === 'PONG') {
         redisStatus = 'up';
       }

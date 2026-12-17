@@ -7,11 +7,15 @@ import '../../../../core/core.dart';
 class KeyVerificationScreen extends StatefulWidget {
   final String contactName;
   final String safetyNumber;
+  final String? peerUserId;
+  final String? peerPublicKey;
 
   const KeyVerificationScreen({
     super.key,
     this.contactName = 'Kontak LAJU',
     this.safetyNumber = '19402 48190 28471 00293 84729 48190 92834 58291 01928 38472 91827 46582',
+    this.peerUserId,
+    this.peerPublicKey,
   });
 
   @override
@@ -22,6 +26,7 @@ class _KeyVerificationScreenState extends State<KeyVerificationScreen>
     with TickerProviderStateMixin {
   bool _isVerified = true;
   bool _isFlipped = false; // false = QR Code (front), true = Safety Number (back)
+  late String _resolvedSafetyNumber;
 
   late AnimationController _flipController;
   late Animation<double> _flipAnimation;
@@ -35,6 +40,8 @@ class _KeyVerificationScreenState extends State<KeyVerificationScreen>
   @override
   void initState() {
     super.initState();
+    _resolvedSafetyNumber = widget.safetyNumber;
+    _computeRealSafetyNumber();
 
     // 3D Card Flip Animation (600ms cubic ease)
     _flipController = AnimationController(
@@ -87,9 +94,26 @@ class _KeyVerificationScreenState extends State<KeyVerificationScreen>
     });
   }
 
+  Future<void> _computeRealSafetyNumber() async {
+    try {
+      String? peerPub = widget.peerPublicKey;
+      if ((peerPub == null || peerPub.isEmpty) &&
+          widget.peerUserId != null &&
+          widget.peerUserId!.isNotEmpty) {
+        peerPub = await LajuE2eeService.instance.fetchPeerPublicKey(widget.peerUserId!);
+      }
+      if (peerPub != null && peerPub.isNotEmpty) {
+        final computed = await LajuE2eeService.instance.computeSafetyNumber(peerPub);
+        if (computed != null && computed.isNotEmpty && mounted) {
+          setState(() => _resolvedSafetyNumber = computed);
+        }
+      }
+    } catch (_) {}
+  }
+
   void _copySafetyNumber() {
     HapticFeedback.lightImpact();
-    Clipboard.setData(ClipboardData(text: widget.safetyNumber));
+    Clipboard.setData(ClipboardData(text: _resolvedSafetyNumber));
     LajuToast.success(context, context.tr('safetyNumberCopied'));
   }
 
@@ -650,7 +674,7 @@ class _KeyVerificationScreenState extends State<KeyVerificationScreen>
             children: [
               // High-Definition QR Card with embedded LAJU Logo
               LajuQrCodeView(
-                data: 'laju://verify-key/${widget.contactName}?sn=${widget.safetyNumber.replaceAll(' ', '')}',
+                data: 'laju://verify-key/${widget.contactName}?sn=${_resolvedSafetyNumber.replaceAll(' ', '')}',
                 size: 220,
               ),
 
@@ -727,7 +751,7 @@ class _KeyVerificationScreenState extends State<KeyVerificationScreen>
 
   // 5B. Back Face: Frosted Glass 60-Digit Holographic Safety Numbers
   Widget _buildBackFace(bool isDark, Color textPrimary, Color textSecondary) {
-    final blocks = widget.safetyNumber.split(' ');
+    final blocks = _resolvedSafetyNumber.split(' ');
 
     return _buildGlassBox(
       isDark: isDark,

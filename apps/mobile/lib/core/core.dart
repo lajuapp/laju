@@ -31,6 +31,8 @@ export 'security/app_lock_controller.dart';
 export 'security/app_lock_gate.dart';
 export 'security/security_auth_helper.dart';
 export 'security/app_permission_service.dart';
+export 'security/secure_kv_storage.dart';
+export 'security/laju_e2ee_service.dart';
 export 'services/laju_media_cache_manager.dart';
 export 'services/device_media_service.dart';
 export 'services/biometric_service.dart';

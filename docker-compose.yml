@@ -245,6 +245,28 @@ services:
     depends_on: [seaweedfs-master]
     networks: [internal]
 
+  # Self-hosted WebRTC TURN/STUN relay (optional profile or enabled via TURN_SECRET/TURN_URLS)
+  # Eliminates reliance on third-party public TURN relays for private encrypted calls.
+  coturn:
+    container_name: laju-coturn
+    image: coturn/coturn:latest
+    restart: unless-stopped
+    logging: *default-logging
+    profiles: ["turn"]
+    network_mode: host
+    command:
+      - -n
+      - --log-file=stdout
+      - --realm=${TURN_REALM:-laju.chat}
+      - --use-auth-secret
+      - --static-auth-secret=${TURN_SECRET:-change_me_turn_secret}
+      - --listening-port=3478
+      - --min-port=49152
+      - --max-port=49252
+      - --no-multicast-peers
+      - --no-cli
+      - --fingerprint
+
 networks:
   internal:
     internal: true

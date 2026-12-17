@@ -29,6 +29,7 @@ export class UsersService {
         trustScore: true,
         twoFactorEnabled: true,
         avatarUrl: true,
+        e2eePublicKey: true,
         createdAt: true,
         updatedAt: true,
         devices: {
@@ -125,6 +126,7 @@ export class UsersService {
         phoneNumber: dto.phoneNumber,
         twoFactorEnabled: dto.twoFactorEnabled,
         ...(dto.avatarUrl !== undefined ? { avatarUrl: dto.avatarUrl && dto.avatarUrl.length > 0 ? dto.avatarUrl : null } : {}),
+        ...(dto.e2eePublicKey !== undefined ? { e2eePublicKey: dto.e2eePublicKey?.trim() || null } : {}),
         ...(hashedPin !== undefined ? { twoFactorPin: hashedPin } : {})
       },
       select: {
@@ -135,6 +137,7 @@ export class UsersService {
         status: true,
         twoFactorEnabled: true,
         avatarUrl: true,
+        e2eePublicKey: true,
         createdAt: true,
         updatedAt: true
       }
@@ -147,9 +150,39 @@ export class UsersService {
     return { ...updated, avatarUrl: avatarUrl || updated.avatarUrl || null, about: about ?? 'Available' };
   }
 
+  private parseSafeLimit(limitStr?: string, defaultLimit = 50, maxLimit = 100): number {
+    if (!limitStr) return defaultLimit;
+    const parsed = parseInt(limitStr, 10);
+    if (!Number.isFinite(parsed) || parsed <= 0) return defaultLimit;
+    return Math.min(parsed, maxLimit);
+  }
+
+  private parseSafeOffset(offsetStr?: string): number {
+    if (!offsetStr) return 0;
+    const parsed = parseInt(offsetStr, 10);
+    if (!Number.isFinite(parsed) || parsed < 0) return 0;
+    return parsed;
+  }
+
+  private async invalidateAuthCacheForUser(userId: string) {
+    if (!this.redis || typeof this.redis.del !== 'function') return;
+    try {
+      const devices = await this.prisma.device.findMany({
+        where: { userId },
+        select: { id: true }
+      });
+      const keys = [
+        `auth:ok:${userId}:nodev`,
+        `user:${userId}:online`,
+        ...devices.map((d) => `auth:ok:${userId}:${d.id}`)
+      ];
+      await Promise.all(keys.map((k) => this.redis.del(k).catch(() => {})));
+    } catch (_) {}
+  }
+
   async searchUsers(currentUserId: string, query?: string, limitStr?: string, offsetStr?: string) {
-    const limit = limitStr ? Math.min(parseInt(limitStr, 10), 100) : 50;
-    const offset = offsetStr ? parseInt(offsetStr, 10) : 0;
+    const limit = this.parseSafeLimit(limitStr, 50, 100);
+    const offset = this.parseSafeOffset(offsetStr);
     const q = query?.trim();
 
     // Zero-Knowledge Privacy Policy:
@@ -180,6 +213,7 @@ export class UsersService {
           username: true,
           status: true,
           avatarUrl: true,
+          e2eePublicKey: true,
           createdAt: true
         },
         take: limit,
@@ -229,6 +263,7 @@ export class UsersService {
         status: true,
         trustScore: true,
         avatarUrl: true,
+        e2eePublicKey: true,
         createdAt: true
       }
     });
@@ -242,6 +277,7 @@ export class UsersService {
           status: true,
           trustScore: true,
           avatarUrl: true,
+          e2eePublicKey: true,
           createdAt: true
         }
       });
@@ -278,7 +314,8 @@ export class UsersService {
         reportedUserId: dto.reportedUserId,
         category: dto.category,
         reason: dto.reason.trim(),
-        scoreDeduction: dto.scoreDeduction ?? 10,
+        // Always enforce safe server-side default deduction; moderators can adjust during review
+        scoreDeduction: 10,
         status: 'PENDING'
       },
       include: {
@@ -332,8 +369,8 @@ export class UsersService {
   }
 
   async listReports(status?: string, limitStr?: string, offsetStr?: string) {
-    const limit = limitStr ? Math.min(parseInt(limitStr, 10), 100) : 50;
-    const offset = offsetStr ? parseInt(offsetStr, 10) : 0;
+    const limit = this.parseSafeLimit(limitStr, 50, 100);
+    const offset = this.parseSafeOffset(offsetStr);
     const whereClause: any = {};
     if (status) {
       whereClause.status = status.toUpperCase();
@@ -385,36 +422,55 @@ export class UsersService {
       const deduction = dto.scoreDeduction ?? report.scoreDeduction ?? 10;
       const currentScore = report.reportedUser.trustScore ?? 100;
       const newScore = Math.max(0, currentScore - deduction);
+      const shouldSuspend = newScore <= 20;
 
-      const updateData: any = {
-        trustScore: newScore
-      };
-
-      // Auto-suspend if trust score drops to high-risk threshold (<= 20)
-      if (newScore <= 20) {
-        updateData.status = 'SUSPENDED';
-      }
-
-      await this.prisma.user.update({
-        where: { id: report.reportedUserId },
-        data: updateData
-      });
-
-      const updatedReport = await (this.prisma as any).userReport.update({
-        where: { id: reportId },
-        data: {
-          status: 'APPROVED',
-          scoreDeduction: deduction,
-          reviewNotes: dto.reviewNotes,
-          reviewedAt: new Date(),
-          reviewedBy: reviewerId
-        },
-        include: {
-          reportedUser: {
-            select: { id: true, username: true, trustScore: true, status: true }
+      const updatedReport = await this.prisma.$transaction(async (tx) => {
+        // Atomic conditional claim on PENDING status (prevents double trust-score deduction)
+        const claimed = await (tx as any).userReport.updateMany({
+          where: { id: reportId, status: 'PENDING' },
+          data: {
+            status: 'APPROVED',
+            scoreDeduction: deduction,
+            reviewNotes: dto.reviewNotes,
+            reviewedAt: new Date(),
+            reviewedBy: reviewerId
           }
+        });
+        if (claimed.count !== 1) {
+          throw new BadRequestException('Report has already been reviewed');
         }
+
+        const updateData: any = {
+          trustScore: newScore
+        };
+        if (shouldSuspend) {
+          updateData.status = 'SUSPENDED';
+          updateData.suspendedReason = 'Skor kepercayaan akun terlalu rendah akibat pelanggaran berulang';
+          updateData.suspendedAt = new Date();
+        }
+
+        await tx.user.update({
+          where: { id: report.reportedUserId },
+          data: updateData
+        });
+
+        if (shouldSuspend) {
+          await tx.session.deleteMany({ where: { userId: report.reportedUserId } });
+        }
+
+        return (tx as any).userReport.findUnique({
+          where: { id: reportId },
+          include: {
+            reportedUser: {
+              select: { id: true, username: true, trustScore: true, status: true }
+            }
+          }
+        });
       });
+
+      if (shouldSuspend) {
+        await this.invalidateAuthCacheForUser(report.reportedUserId);
+      }
 
       return {
         success: true,
@@ -422,14 +478,21 @@ export class UsersService {
         report: updatedReport
       };
     } else {
-      const updatedReport = await (this.prisma as any).userReport.update({
-        where: { id: reportId },
+      const claimed = await (this.prisma as any).userReport.updateMany({
+        where: { id: reportId, status: 'PENDING' },
         data: {
           status: 'REJECTED',
           reviewNotes: dto.reviewNotes,
           reviewedAt: new Date(),
           reviewedBy: reviewerId
-        },
+        }
+      });
+      if (claimed.count !== 1) {
+        throw new BadRequestException('Report has already been reviewed');
+      }
+
+      const updatedReport = await (this.prisma as any).userReport.findUnique({
+        where: { id: reportId },
         include: {
           reportedUser: {
             select: { id: true, username: true, trustScore: true, status: true }
@@ -524,7 +587,8 @@ export class UsersService {
       });
     } catch (_) {}
 
-    // 2. Clean up Redis cached user keys
+    // 2. Clean up Redis cached user & auth keys BEFORE deleting devices/user
+    await this.invalidateAuthCacheForUser(userId);
     try {
       await Promise.all([
         this.redis.del(`user:${userId}:avatar`),

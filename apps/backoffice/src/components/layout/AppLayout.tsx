@@ -122,6 +122,10 @@ export function AppLayout() {
     );
   };
 
+  const canManageGateway =
+    admin?.role === 'Super Admin' ||
+    Boolean(admin?.permissions?.includes('admin_role.manage'));
+
   const navGroups = [
     {
       group: 'Main',
@@ -142,6 +146,7 @@ export function AppLayout() {
       group: 'System Settings',
       items: [
         { label: 'App Versioning', to: '/app-version', icon: Settings2 },
+        ...(canManageGateway ? [{ label: 'OTP Gateway', to: '/otp-gateway', icon: Key }] : []),
         { label: 'Data Maintenance', to: '/maintenance', icon: Database },
       ],
     },

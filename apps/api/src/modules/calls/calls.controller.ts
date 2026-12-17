@@ -18,6 +18,11 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 export class CallsController {
   constructor(private readonly callsService: CallsService) {}
 
+  @Get('ice-servers')
+  getIceServers(@CurrentUser('userId') userId: string) {
+    return this.callsService.getIceServers(userId);
+  }
+
   @Get('incoming')
   getIncomingCall(@CurrentUser('userId') userId: string) {
     return this.callsService.getIncomingCall(userId);
