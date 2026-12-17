@@ -284,8 +284,10 @@ class ConversationService {
             !isCurOpen &&
             !conv.isMuted &&
             !msg.isDeleted &&
-            !msg.isCallLog &&
-            !msg.isWallpaperChange) {
+            msg.contentType != MessageContentType.callLog &&
+            msg.contentType != MessageContentType.systemNotice &&
+            !msg.content.contains('"call_log"') &&
+            !msg.content.contains('"wallpaper_change"')) {
           _notifyIncomingForegroundMessage(
             messageId: msg.id,
             conversationId: conv.id,

@@ -179,7 +179,7 @@ class VoiceNoteService {
         trimmed.startsWith('/attachments/') ||
         trimmed.startsWith('/status/media/')) {
       final resolvedUrl = resolveMediaUrl(trimmed);
-      final cached = await LajuMediaCacheManager.instance.getFile(resolvedUrl);
+      final cached = await LajuMediaCacheManager.instance.getSingleFile(resolvedUrl);
       if (cached != null && cached.existsSync()) {
         return cached.path;
       }
