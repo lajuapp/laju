@@ -222,7 +222,15 @@ class _ConnectedAppsScreenState extends State<ConnectedAppsScreen> {
               )
             else
               ..._apps.map((app) {
-                final isBlocked = app.linkStatus == 'BLOCKED';
+                final statusUpper = app.linkStatus.toUpperCase();
+                final isBlocked = statusUpper == 'BLOCKED';
+                final isRevoked = statusUpper == 'REVOKED';
+                final statusColor = isBlocked
+                    ? AppColors.error
+                    : (isRevoked ? Colors.grey : const Color(0xFF10B981));
+                final statusLabel = isBlocked
+                    ? context.tr('lajuVerifyAppStatusBlocked')
+                    : (isRevoked ? 'Dicabut (Revoked)' : context.tr('lajuVerifyAppStatusActive'));
                 return Container(
                   margin: const EdgeInsets.only(bottom: 10),
                   padding: const EdgeInsets.all(14),
@@ -237,12 +245,14 @@ class _ConnectedAppsScreenState extends State<ConnectedAppsScreen> {
                         width: 40,
                         height: 40,
                         decoration: BoxDecoration(
-                          color: (isBlocked ? AppColors.error : AppColors.primary).withValues(alpha: 0.12),
+                          color: (isBlocked || isRevoked ? statusColor : AppColors.primary).withValues(alpha: 0.12),
                           borderRadius: BorderRadius.circular(12),
                         ),
                         child: Icon(
-                          isBlocked ? Icons.block_rounded : Icons.verified_user_rounded,
-                          color: isBlocked ? AppColors.error : AppColors.primary,
+                          isBlocked
+                              ? Icons.block_rounded
+                              : (isRevoked ? Icons.link_off_rounded : Icons.verified_user_rounded),
+                          color: isBlocked || isRevoked ? statusColor : AppColors.primary,
                           size: 20,
                         ),
                       ),
@@ -258,45 +268,79 @@ class _ConnectedAppsScreenState extends State<ConnectedAppsScreen> {
                             if (app.domain != null && app.domain!.isNotEmpty)
                               Text(app.domain!, style: TextStyle(fontSize: 11.5, color: textSecondary)),
                             Text(
-                              isBlocked
-                                  ? context.tr('lajuVerifyAppStatusBlocked')
-                                  : context.tr('lajuVerifyAppStatusActive'),
+                              statusLabel,
                               style: TextStyle(
                                 fontSize: 11,
                                 fontWeight: FontWeight.w700,
-                                color: isBlocked ? AppColors.error : const Color(0xFF10B981),
+                                color: statusColor,
                               ),
                             ),
                           ],
                         ),
                       ),
-                      TextButton(
-                        onPressed: () async {
-                          final ok = isBlocked
-                              ? await LajuVerifyService.instance.unblockApp(app.appId)
-                              : await LajuVerifyService.instance.blockApp(app.appId);
-                          if (!context.mounted) return;
-                          if (ok) {
-                            LajuToast.success(
-                              context,
-                              isBlocked
-                                  ? context.tr('lajuVerifyAppUnblockedToast')
-                                  : context.tr('lajuVerifyAppBlockedToast'),
-                            );
-                            _loadApps();
-                          }
-                        },
-                        child: Text(
-                          isBlocked
-                              ? context.tr('unblock')
-                              : context.tr('lajuVerifyBlockShort'),
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
-                            color: isBlocked ? AppColors.primary : AppColors.error,
+                      if (!isRevoked) ...[
+                        TextButton(
+                          onPressed: () async {
+                            final ok = isBlocked
+                                ? await LajuVerifyService.instance.unblockApp(app.appId)
+                                : await LajuVerifyService.instance.blockApp(app.appId);
+                            if (!context.mounted) return;
+                            if (ok) {
+                              LajuToast.success(
+                                context,
+                                isBlocked
+                                    ? context.tr('lajuVerifyAppUnblockedToast')
+                                    : context.tr('lajuVerifyAppBlockedToast'),
+                              );
+                              _loadApps();
+                            }
+                          },
+                          child: Text(
+                            isBlocked
+                                ? context.tr('unblock')
+                                : context.tr('lajuVerifyBlockShort'),
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: isBlocked ? AppColors.primary : AppColors.error,
+                            ),
                           ),
                         ),
-                      ),
+                        IconButton(
+                          tooltip: 'Putuskan Koneksi',
+                          icon: const Icon(Icons.link_off_rounded, size: 18, color: AppColors.error),
+                          onPressed: () async {
+                            final confirmed = await showDialog<bool>(
+                              context: context,
+                              builder: (dCtx) => AlertDialog(
+                                title: const Text('Putuskan Aplikasi?'),
+                                content: Text('Cabut akses "${app.name}" secara permanen dari akun LAJU Anda?'),
+                                actions: [
+                                  TextButton(
+                                    onPressed: () => Navigator.pop(dCtx, false),
+                                    child: Text(context.tr('cancel')),
+                                  ),
+                                  ElevatedButton(
+                                    style: ElevatedButton.styleFrom(backgroundColor: AppColors.error, foregroundColor: Colors.white),
+                                    onPressed: () => Navigator.pop(dCtx, true),
+                                    child: const Text('Putuskan'),
+                                  ),
+                                ],
+                              ),
+                            );
+                            if (confirmed == true) {
+                              final ok = await LajuVerifyService.instance.revokeApp(app.appId);
+                              if (!context.mounted) return;
+                              if (ok) {
+                                LajuToast.success(context, 'Koneksi ${app.name} berhasil diputuskan');
+                                _loadApps();
+                              } else {
+                                LajuToast.error(context, 'Gagal memutuskan koneksi aplikasi');
+                              }
+                            }
+                          },
+                        ),
+                      ],
                     ],
                   ),
                 );

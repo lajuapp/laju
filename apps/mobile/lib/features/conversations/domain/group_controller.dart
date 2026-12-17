@@ -370,13 +370,13 @@ class GroupController extends ChangeNotifier {
     );
   }
 
-  void updatePermissions(
+  Future<void> updatePermissions(
     String groupId, {
     bool? canEditGroupInfo,
     bool? canSendMessages,
     bool? canAddMembers,
     bool? requireApprovalToJoin,
-  }) {
+  }) async {
     final group = _groups[groupId];
     if (group != null) {
       if (canEditGroupInfo != null) group.canEditGroupInfo = canEditGroupInfo;
@@ -384,6 +384,15 @@ class GroupController extends ChangeNotifier {
       if (canAddMembers != null) group.canAddMembers = canAddMembers;
       if (requireApprovalToJoin != null) group.requireApprovalToJoin = requireApprovalToJoin;
       notifyListeners();
+      await ConversationService.instance.updateGroup(
+        conversationId: groupId,
+        permissions: {
+          'canEditGroupInfo': group.canEditGroupInfo,
+          'canSendMessages': group.canSendMessages,
+          'canAddMembers': group.canAddMembers,
+          'requireApprovalToJoin': group.requireApprovalToJoin,
+        },
+      );
     }
   }
 
@@ -413,12 +422,13 @@ class GroupController extends ChangeNotifier {
     return success;
   }
 
-  void setDisappearingSeconds(String groupId, int? seconds) {
+  Future<void> setDisappearingSeconds(String groupId, int? seconds) async {
     final group = _groups[groupId];
     if (group != null) {
       group.disappearingSeconds = seconds;
       notifyListeners();
     }
+    await ConversationService.instance.updateConversationDisappearingTimer(groupId, seconds);
   }
 
   Future<void> removeMember(String groupId, String memberId) async {
@@ -498,6 +508,9 @@ class GroupController extends ChangeNotifier {
           ChatAppearanceController.instance.syncRemoteChatWallpaper(groupId, wallpaperId);
         }
 
+        final perms = details['permissions'] is Map ? details['permissions'] as Map : null;
+        final disappearingSecs = (details['disappearingSeconds'] as num?)?.toInt();
+
         final model = GroupModel(
           id: groupId,
           name: details['title'] ?? 'Group Chat',
@@ -508,6 +521,11 @@ class GroupController extends ChangeNotifier {
           wallpaperId: wallpaperId,
           hasKillPin: hasKillPin,
           authorizedWipeUserIds: authorizedWipeUserIds,
+          disappearingSeconds: disappearingSecs,
+          canEditGroupInfo: perms != null && perms['canEditGroupInfo'] is bool ? perms['canEditGroupInfo'] as bool : true,
+          canSendMessages: perms != null && perms['canSendMessages'] is bool ? perms['canSendMessages'] as bool : true,
+          canAddMembers: perms != null && perms['canAddMembers'] is bool ? perms['canAddMembers'] as bool : true,
+          requireApprovalToJoin: perms != null && perms['requireApprovalToJoin'] is bool ? perms['requireApprovalToJoin'] as bool : false,
           members: groupMembers,
         );
 
@@ -558,6 +576,13 @@ class GroupController extends ChangeNotifier {
         killPin: killPin,
         authorizedWipeUserIds: authorizedWipeUserIds,
         avatarUrl: avatarPayload,
+        disappearingSeconds: disappearingSeconds,
+        permissions: {
+          'canEditGroupInfo': canEditGroupInfo,
+          'canSendMessages': canSendMessages,
+          'canAddMembers': canAddMembers,
+          'requireApprovalToJoin': requireApprovalToJoin,
+        },
       );
     } catch (e) {
       debugPrint('[GroupController] createGroupConversation error: $e');

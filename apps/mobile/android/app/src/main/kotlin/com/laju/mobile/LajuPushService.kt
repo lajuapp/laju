@@ -1,11 +1,13 @@
 package com.laju.mobile
 
+import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.RingtoneManager
@@ -16,7 +18,9 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.Person
+import androidx.core.content.ContextCompat
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -28,7 +32,7 @@ class LajuPushService : Service() {
 
     companion object {
         const val CHANNEL_CALLS = "laju_calls"
-        const val CHANNEL_MESSAGES = "laju_messages_v2"
+        const val CHANNEL_MESSAGES = "laju_messages_v3"
         const val CHANNEL_BACKGROUND = "laju_sync"
         const val NOTIFICATION_ID_CALL = 9999
         const val NOTIFICATION_ID_SYNC = 9001
@@ -44,6 +48,25 @@ class LajuPushService : Service() {
         const val KEY_TOKEN = "auth_token"
         const val KEY_LAST_EVENT_TS = "last_event_ts"
         const val KEY_NOTIFIED_IDS = "notified_ids"
+
+        @Volatile
+        var activeInstance: LajuPushService? = null
+
+        fun markCallHandledGlobally(context: Context, callId: String) {
+            if (callId.isEmpty()) return
+            activeInstance?.markCallDone(callId)
+            try {
+                val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val existing = HashSet(prefs.getStringSet(KEY_NOTIFIED_IDS, emptySet()) ?: emptySet())
+                existing.add("call_done_$callId")
+                existing.add("call_in_$callId")
+                while (existing.size > 180) {
+                    val first = existing.iterator().next()
+                    existing.remove(first)
+                }
+                prefs.edit().putStringSet(KEY_NOTIFIED_IDS, existing).apply()
+            } catch (_: Exception) {}
+        }
 
         fun startService(context: Context, baseUrl: String, token: String) {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -156,6 +179,7 @@ class LajuPushService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         ensureNotificationChannels()
         dismissForegroundSyncNotification()
         registerNetworkCallback()
@@ -170,6 +194,25 @@ class LajuPushService : Service() {
                 notifiedEventIds.addAll(saved)
             }
         } catch (_: Exception) {}
+    }
+
+    private fun isEventAlreadyHandled(eventId: String): Boolean {
+        if (eventId.isEmpty()) return false
+        synchronized(notifiedEventIds) {
+            if (notifiedEventIds.contains(eventId)) return true
+        }
+        return try {
+            val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.getStringSet(KEY_NOTIFIED_IDS, emptySet())?.contains(eventId) == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun markCallDone(callId: String) {
+        if (callId.isEmpty()) return
+        markEventNotified("call_done_$callId")
+        markEventNotified("call_in_$callId")
     }
 
     private fun markEventNotified(eventId: String): Boolean {
@@ -221,7 +264,9 @@ class LajuPushService : Service() {
             val callId = intent.getStringExtra("call_id") ?: ""
             val callerName = intent.getStringExtra("caller_name") ?: "Panggilan"
             releaseCallWakeLock()
+            LajuRingtonePlayer.stopCurrentRingtone()
             if (callId.isNotEmpty()) {
+                markCallDone(callId)
                 declineCallInBackground(callId)
             }
             try {
@@ -231,6 +276,7 @@ class LajuPushService : Service() {
             } catch (_: Exception) {}
 
             MainActivity.instance?.let { activity ->
+                activity.markCallHandled(callId)
                 activity.dispatchCallAction(callId, "decline", callerName = callerName)
             }
             return START_NOT_STICKY
@@ -506,12 +552,14 @@ class LajuPushService : Service() {
             }
             nm.createNotificationChannel(callChannel)
 
-            // Clean up legacy channel that had default phone ringtone hardcoded
+            // Clean up legacy channels
             try {
                 nm.deleteNotificationChannel("laju_messages")
+                nm.deleteNotificationChannel("laju_messages_v2")
             } catch (_: Exception) {}
 
-            // Messages Channel (silent so OS default ringtone never overlaps LAJU's custom ringtone)
+            // Messages Channel: IMPORTANCE_HIGH + vibration enabled so Android/OEMs always display heads-up & shade notifications,
+            // while sound stays null so LAJU's custom ringtone never overlaps with OS default sound.
             val msgChannel = NotificationChannel(
                 CHANNEL_MESSAGES,
                 "Pesan Masuk LAJU",
@@ -519,7 +567,10 @@ class LajuPushService : Service() {
             ).apply {
                 description = "Notifikasi pesan baru terenkripsi"
                 setSound(null, null)
-                enableVibration(false)
+                enableVibration(true)
+                vibrationPattern = longArrayOf(0, 140)
+                enableLights(true)
+                setShowBadge(true)
                 lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
             }
             nm.createNotificationChannel(msgChannel)
@@ -684,7 +735,11 @@ class LajuPushService : Service() {
                     val callerName = obj.optString("initiatorName", "Kontak")
                     val isVideo = obj.optBoolean("isVideo", false)
 
-                    if (callId.isNotEmpty() && !markEventNotified("call_in_$callId")) {
+                    // Ignore stale CALL_INCOMING events (> 60s old) or calls already handled/declined
+                    if (eventTs > 0L && (System.currentTimeMillis() - eventTs) > 60_000L) {
+                        return
+                    }
+                    if (callId.isNotEmpty() && (isEventAlreadyHandled("call_done_$callId") || !markEventNotified("call_in_$callId"))) {
                         return
                     }
 
@@ -796,13 +851,26 @@ class LajuPushService : Service() {
                     MainActivity.instance?.dispatchPushMessage(convId, senderName, preview)
                 }
                 "CALL_ENDED", "CALL_REJECTED" -> {
+                    val callId = obj.optString("callId", "")
+                    if (callId.isNotEmpty()) {
+                        markCallDone(callId)
+                    }
                     releaseCallWakeLock()
                     val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
                     nm.cancel(NOTIFICATION_ID_CALL)
                     nm.cancel(9999)
                     LajuRingtonePlayer.stopCurrentRingtone()
-                    MainActivity.instance?.stopCallTone()
-                    MainActivity.instance?.disableShowWhenLocked()
+                    MainActivity.instance?.let { activity ->
+                        if (callId.isNotEmpty()) {
+                            activity.markCallHandled(callId)
+                        }
+                        activity.stopCallTone()
+                        activity.disableShowWhenLocked()
+                        activity.dispatchCallAction(
+                            callId,
+                            if (type == "CALL_REJECTED") "rejected" else "ended"
+                        )
+                    }
                 }
                 "SYSTEM_ANNOUNCEMENT" -> {
                     val title = obj.optString("title", "Pengumuman Resmi")
@@ -913,6 +981,14 @@ class LajuPushService : Service() {
         val content = if (isVideo) "Panggilan video masuk..." else "Panggilan suara masuk..."
 
         val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+        val flutterPrefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+        val callVibrateMode = flutterPrefs.getString("flutter.notif_call_vibrate", "Panjang") ?: "Panjang"
+        val callVibratePattern: LongArray? = when (callVibrateMode) {
+            "Mati" -> null
+            "Pendek" -> longArrayOf(0, 300, 400, 300)
+            "Default" -> longArrayOf(0, 500, 400, 500)
+            else -> longArrayOf(0, 800, 400, 800, 400, 800)
+        }
 
         val callerPerson = Person.Builder()
             .setName(callerName)
@@ -929,7 +1005,6 @@ class LajuPushService : Service() {
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setSound(ringtoneUri)
-            .setVibrate(longArrayOf(0, 800, 400, 800, 400, 800))
             .setFullScreenIntent(incomingCallPendingIntent, true)
             .setContentIntent(incomingCallPendingIntent)
             .setAutoCancel(false)
@@ -941,11 +1016,33 @@ class LajuPushService : Service() {
                     answerPendingIntent
                 )
             )
+        if (callVibratePattern != null) {
+            builder.setVibrate(callVibratePattern)
+        } else {
+            builder.setVibrate(longArrayOf(0L))
+        }
 
         nm.notify(NOTIFICATION_ID_CALL, builder.build())
     }
 
+    private fun canPostNotifications(): Boolean {
+        if (!NotificationManagerCompat.from(this).areNotificationsEnabled()) {
+            return false
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+        return true
+    }
+
     private fun showMessageNotification(conversationId: String, senderName: String, preview: String, isGroup: Boolean = false) {
+        if (!canPostNotifications()) {
+            return
+        }
+        ensureNotificationChannels()
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
 
         val intent = Intent(this, MainActivity::class.java).apply {
@@ -955,30 +1052,91 @@ class LajuPushService : Service() {
             putExtra("laju_type", "chat")
             putExtra("laju_id", conversationId)
         }
+        val notifId = if (conversationId.isNotEmpty()) conversationId.hashCode() else (System.currentTimeMillis() % 100000).toInt()
         val pendingIntent = PendingIntent.getActivity(
             this,
-            conversationId.hashCode(),
+            notifId,
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val flutterPrefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+        val appLockEnabled = flutterPrefs.getBoolean("flutter.app_lock_enabled", false)
+        val showPreview = flutterPrefs.getBoolean("flutter.app_lock_show_preview", false)
+        val hidePreview = appLockEnabled && !showPreview
+        val displayPreview = if (hidePreview) "Pesan baru terenkripsi" else preview
+
+        val highPriorityKey = if (isGroup) "flutter.notif_group_high_priority" else "flutter.notif_msg_high_priority"
+        val highPriority = flutterPrefs.getBoolean(highPriorityKey, true)
+        val popupSetting = flutterPrefs.getString("flutter.notif_msg_popup", "Tanpa popup") ?: "Tanpa popup"
+        val isScreenOn = try {
+            (getSystemService(POWER_SERVICE) as? PowerManager)?.isInteractive ?: true
+        } catch (_: Exception) {
+            true
+        }
+        val popupBoost = (popupSetting == "Selalu tampilkan popup") ||
+            (popupSetting == "Hanya saat layar mati" && !isScreenOn) ||
+            (popupSetting == "Hanya saat layar aktif" && isScreenOn)
+        val notifPriority = when {
+            popupBoost -> NotificationCompat.PRIORITY_MAX
+            highPriority -> NotificationCompat.PRIORITY_HIGH
+            else -> NotificationCompat.PRIORITY_DEFAULT
+        }
+
+        val vibrateKey = if (isGroup) "flutter.notif_group_vibrate" else "flutter.notif_msg_vibrate"
+        val vibrateMode = flutterPrefs.getString(vibrateKey, "Default") ?: "Default"
+        val vibratePattern: LongArray = when (vibrateMode) {
+            "Mati" -> longArrayOf(0L)
+            "Pendek" -> longArrayOf(0, 80)
+            "Panjang" -> longArrayOf(0, 350, 150, 350)
+            else -> longArrayOf(0, 180)
+        }
+
+        val lightKey = if (isGroup) "flutter.notif_group_light" else "flutter.notif_msg_light"
+        val lightPref = flutterPrefs.getString(lightKey, "Putih") ?: "Putih"
+        val ledColor: Int? = when (lightPref) {
+            "Tidak ada" -> null
+            "Merah" -> android.graphics.Color.RED
+            "Kuning" -> android.graphics.Color.YELLOW
+            "Hijau" -> android.graphics.Color.GREEN
+            "Sian" -> android.graphics.Color.CYAN
+            "Biru" -> android.graphics.Color.BLUE
+            "Ungu" -> android.graphics.Color.MAGENTA
+            else -> android.graphics.Color.WHITE
+        }
+
         val builder = NotificationCompat.Builder(this, CHANNEL_MESSAGES)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_laju)
+            .setColor(android.graphics.Color.parseColor("#00C896"))
             .setContentTitle(senderName)
-            .setContentText(preview)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setContentText(displayPreview)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(displayPreview))
+            .setPriority(notifPriority)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setVisibility(
+                if (hidePreview) NotificationCompat.VISIBILITY_PRIVATE else NotificationCompat.VISIBILITY_PUBLIC
+            )
+            .setWhen(System.currentTimeMillis())
+            .setShowWhen(true)
+            .setOnlyAlertOnce(false)
             .setSound(null)
-            .setVibrate(null)
-            .setDefaults(0)
+            .setVibrate(vibratePattern)
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
 
-        nm.notify(conversationId.hashCode(), builder.build())
-        LajuRingtonePlayer.playIncomingMessageAlert(applicationContext, isGroup = isGroup)
+        if (ledColor != null) {
+            builder.setLights(ledColor, 500, 1500)
+        }
+
+        nm.notify(notifId, builder.build())
+        LajuRingtonePlayer.playIncomingMessageAlert(applicationContext, isGroup = isGroup, skipVibrate = true)
     }
 
     private fun showAnnouncementNotification(title: String, content: String) {
+        if (!canPostNotifications()) {
+            return
+        }
+        ensureNotificationChannels()
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
 
         val intent = Intent(this, MainActivity::class.java).apply {
@@ -995,21 +1153,23 @@ class LajuPushService : Service() {
         )
 
         val builder = NotificationCompat.Builder(this, CHANNEL_MESSAGES)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_laju)
+            .setColor(android.graphics.Color.parseColor("#00C896"))
             .setContentTitle("📢 $title")
             .setContentText(content)
             .setStyle(NotificationCompat.BigTextStyle().bigText(content))
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setSound(null)
-            .setVibrate(null)
-            .setDefaults(0)
+            .setVibrate(longArrayOf(0, 140))
+            .setDefaults(NotificationCompat.DEFAULT_LIGHTS)
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
 
         val notifId = (System.currentTimeMillis() % 100000).toInt() + 1000
         nm.notify(notifId, builder.build())
-        LajuRingtonePlayer.playIncomingMessageAlert(applicationContext, isGroup = false)
+        LajuRingtonePlayer.playIncomingMessageAlert(applicationContext, isGroup = false, skipVibrate = true)
     }
 
     private fun declineCallInBackground(callId: String) {
@@ -1017,18 +1177,40 @@ class LajuPushService : Service() {
             try {
                 val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 val baseUrl = prefs.getString(KEY_BASE_URL, "") ?: ""
-                val token = prefs.getString(KEY_TOKEN, "") ?: ""
+                var token = resolveLatestToken(prefs.getString(KEY_TOKEN, "") ?: "")
                 if (baseUrl.isNotEmpty() && token.isNotEmpty()) {
                     val cleanBase = if (baseUrl.endsWith("/")) baseUrl.substring(0, baseUrl.length - 1) else baseUrl
-                    val url = URL("$cleanBase/calls/$callId/reject")
-                    val conn = (url.openConnection() as HttpURLConnection).apply {
-                        requestMethod = "POST"
-                        setRequestProperty("Authorization", "Bearer $token")
-                        connectTimeout = 5000
-                        readTimeout = 5000
+                    val rawBase = if (cleanBase.endsWith("/api/v1")) cleanBase.substring(0, cleanBase.length - 7) else cleanBase
+
+                    fun sendReject(authTok: String): Int {
+                        val url = URL("$rawBase/calls/$callId/reject")
+                        val conn = (url.openConnection() as HttpURLConnection).apply {
+                            requestMethod = "POST"
+                            setRequestProperty("Authorization", "Bearer $authTok")
+                            setRequestProperty("Content-Type", "application/json")
+                            connectTimeout = 7000
+                            readTimeout = 7000
+                            doOutput = true
+                        }
+                        return try {
+                            conn.outputStream.use { os ->
+                                os.write("{}".toByteArray(Charsets.UTF_8))
+                                os.flush()
+                            }
+                            conn.responseCode
+                        } finally {
+                            try { conn.disconnect() } catch (_: Exception) {}
+                        }
                     }
-                    conn.responseCode
-                    conn.disconnect()
+
+                    val code = sendReject(token)
+                    if (code == 401) {
+                        val refreshed = tryRefreshTokenInBackground(rawBase, token)
+                        if (!refreshed.isNullOrEmpty()) {
+                            token = refreshed
+                            sendReject(token)
+                        }
+                    }
                 }
             } catch (_: Exception) {}
         }
@@ -1071,6 +1253,7 @@ class LajuPushService : Service() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) activeInstance = null
         releaseCallWakeLock()
         releaseStreamWakeLock()
         unregisterNetworkCallback()

@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../../../../core/core.dart';
 import '../../settings/domain/data_storage_controller.dart';
 import '../presentation/screens/status_view_screen.dart';
@@ -8,6 +9,44 @@ import '../presentation/screens/status_screen.dart';
 class StatusService {
   StatusService._();
   static final StatusService instance = StatusService._();
+
+  static const String _prefPrivacyMode = 'laju_status_privacy_mode';
+  static const String _prefExcludedIds = 'laju_status_privacy_excluded';
+  static const String _prefAllowedIds = 'laju_status_privacy_allowed';
+
+  String privacyMode = 'contacts'; // 'contacts', 'contacts_except', 'only_share'
+  List<String> excludedUserIds = [];
+  List<String> allowedUserIds = [];
+  Set<String> mutedUserIds = {};
+  bool _privacyLoaded = false;
+
+  Future<void> loadPrivacySettings() async {
+    if (_privacyLoaded) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      privacyMode = prefs.getString(_prefPrivacyMode) ?? 'contacts';
+      excludedUserIds = prefs.getStringList(_prefExcludedIds) ?? [];
+      allowedUserIds = prefs.getStringList(_prefAllowedIds) ?? [];
+      _privacyLoaded = true;
+    } catch (_) {}
+  }
+
+  Future<void> savePrivacySettings({
+    required String mode,
+    List<String>? excludedIds,
+    List<String>? allowedIds,
+  }) async {
+    privacyMode = mode;
+    if (excludedIds != null) excludedUserIds = List<String>.from(excludedIds);
+    if (allowedIds != null) allowedUserIds = List<String>.from(allowedIds);
+    _privacyLoaded = true;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_prefPrivacyMode, privacyMode);
+      await prefs.setStringList(_prefExcludedIds, excludedUserIds);
+      await prefs.setStringList(_prefAllowedIds, allowedUserIds);
+    } catch (_) {}
+  }
 
   /// In-memory cache for TanStack Query-style stale-while-revalidate hydration
   List<StatusStoryItem> cachedMyStatuses = [];
@@ -21,9 +60,14 @@ class StatusService {
     String? caption,
     Color? backgroundColor,
     String? fontStyle,
+    String? privacyModeOverride,
+    List<String>? excludedUserIdsOverride,
+    List<String>? allowedUserIdsOverride,
   }) async {
     try {
+      await loadPrivacySettings();
       String processedContent = content;
+      int sentBytes = content.length;
 
       if (type == 'IMAGE' && !content.startsWith('http') && !content.startsWith('data:image')) {
         // Compress image first for fast, lightweight transfer
@@ -34,6 +78,7 @@ class StatusService {
 
         final file = File(imagePath);
         if (await file.exists()) {
+          sentBytes = await file.length();
           final rawExt = file.path.split('.').last.toLowerCase();
           final mimeType = (rawExt == 'png') ? 'image/png' : 'image/jpeg';
           final fileName = file.path.split(Platform.pathSeparator).last;
@@ -59,6 +104,7 @@ class StatusService {
       } else if (type == 'VIDEO' && !content.startsWith('http') && !content.startsWith('data:video')) {
         final file = File(content);
         if (await file.exists()) {
+          sentBytes = await file.length();
           final fileName = file.path.split(Platform.pathSeparator).last;
           final uploadRes = await ApiClient.instance.postMultipartFile(
             ApiEndpoints.statusUpload,
@@ -92,6 +138,10 @@ class StatusService {
         hexColor = '#${backgroundColor.value.toRadixString(16).padLeft(8, '0').substring(2)}';
       }
 
+      final effectiveMode = privacyModeOverride ?? privacyMode;
+      final effectiveExcluded = excludedUserIdsOverride ?? excludedUserIds;
+      final effectiveAllowed = allowedUserIdsOverride ?? allowedUserIds;
+
       final response = await ApiClient.instance.post(
         ApiEndpoints.status,
         body: {
@@ -100,6 +150,9 @@ class StatusService {
           if (caption != null && caption.isNotEmpty) 'caption': caption,
           if (hexColor != null) 'backgroundColor': hexColor,
           if (fontStyle != null) 'fontStyle': fontStyle,
+          'privacyMode': effectiveMode,
+          if (effectiveMode == 'contacts_except') 'excludedUserIds': effectiveExcluded,
+          if (effectiveMode == 'only_share') 'allowedUserIds': effectiveAllowed,
         },
       );
 
@@ -107,7 +160,7 @@ class StatusService {
         final data = response.rawJson as Map<String, dynamic>;
         final story = _mapStoryItem(data);
         cachedMyStatuses.insert(0, story);
-        DataStorageController.instance.recordStatusSent(bytes: processedContent.length);
+        DataStorageController.instance.recordStatusSent(bytes: sentBytes);
         return story;
       }
     } catch (e) {
@@ -167,6 +220,10 @@ class StatusService {
           }
 
           final lastStory = stories.last;
+          final isMuted = item['isMuted'] == true || (userId != null && mutedUserIds.contains(userId));
+          if (item['isMuted'] == true && userId != null) {
+            mutedUserIds.add(userId);
+          }
           groups.add(
             StatusContactGroup(
               name: username,
@@ -177,6 +234,7 @@ class StatusService {
               storyColor: lastStory.backgroundColor,
               stories: stories,
               isViewed: allViewed,
+              isMuted: isMuted,
             ),
           );
         }
@@ -188,6 +246,62 @@ class StatusService {
       debugPrint('[StatusService] getContactsStatuses error: $e');
     }
     return cachedContactGroups;
+  }
+
+  Future<bool> muteStatusContact(String targetUserId) async {
+    try {
+      final res = await ApiClient.instance.post(ApiEndpoints.statusMuteContact(targetUserId));
+      if (res.isSuccess) {
+        mutedUserIds.add(targetUserId);
+        cachedContactGroups = cachedContactGroups
+            .map((g) => g.userId == targetUserId
+                ? StatusContactGroup(
+                    name: g.name,
+                    userId: g.userId,
+                    avatarUrl: g.avatarUrl,
+                    time: g.time,
+                    storyCount: g.storyCount,
+                    storyColor: g.storyColor,
+                    stories: g.stories,
+                    isViewed: g.isViewed,
+                    isMuted: true,
+                  )
+                : g)
+            .toList();
+        return true;
+      }
+    } catch (e) {
+      debugPrint('[StatusService] muteStatusContact error: $e');
+    }
+    return false;
+  }
+
+  Future<bool> unmuteStatusContact(String targetUserId) async {
+    try {
+      final res = await ApiClient.instance.delete(ApiEndpoints.statusMuteContact(targetUserId));
+      if (res.isSuccess) {
+        mutedUserIds.remove(targetUserId);
+        cachedContactGroups = cachedContactGroups
+            .map((g) => g.userId == targetUserId
+                ? StatusContactGroup(
+                    name: g.name,
+                    userId: g.userId,
+                    avatarUrl: g.avatarUrl,
+                    time: g.time,
+                    storyCount: g.storyCount,
+                    storyColor: g.storyColor,
+                    stories: g.stories,
+                    isViewed: g.isViewed,
+                    isMuted: false,
+                  )
+                : g)
+            .toList();
+        return true;
+      }
+    } catch (e) {
+      debugPrint('[StatusService] unmuteStatusContact error: $e');
+    }
+    return false;
   }
 
   /// Get detailed viewers list for a specific story
@@ -358,6 +472,7 @@ class StatusService {
     final content = json['content'] as String? ?? '';
     final caption = json['caption'] as String?;
     final bgHex = json['backgroundColor'] as String?;
+    final fontStyle = json['fontStyle'] as String?;
     final createdAtStr = json['createdAt'] as String?;
     final expiresAtStr = json['expiresAt'] as String?;
 
@@ -414,6 +529,7 @@ class StatusService {
       text: (isPhoto || isVideo) ? (caption ?? '') : content,
       time: timeStr,
       backgroundColor: bgColor,
+      fontStyle: fontStyle,
       imageAsset: isPhoto ? resolvedMedia : null,
       isPhoto: isPhoto,
       isVideo: isVideo,

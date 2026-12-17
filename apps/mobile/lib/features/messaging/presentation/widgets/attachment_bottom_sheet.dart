@@ -12,6 +12,7 @@ enum AttachmentType {
   location,
   contact,
   sticker,
+  schedule,
 }
 
 class AttachmentResult {
@@ -177,11 +178,21 @@ class AttachmentBottomSheet extends StatelessWidget {
                       );
                     },
                   ),
-                  const Opacity(
-                    opacity: 0.0,
-                    child: IgnorePointer(
-                      child: SizedBox(width: 76, height: 86),
-                    ),
+                  _buildAttachmentOption(
+                    context: context,
+                    icon: Icons.schedule_send_rounded,
+                    label: 'Jadwalkan',
+                    bgColor: const Color(0xFF0EA5E9),
+                    labelColor: labelColor,
+                    onTap: () {
+                      Navigator.pop(
+                        context,
+                        AttachmentResult(
+                          type: AttachmentType.schedule,
+                          title: 'Jadwalkan Pesan',
+                        ),
+                      );
+                    },
                   ),
                   const Opacity(
                     opacity: 0.0,

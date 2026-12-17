@@ -23,6 +23,9 @@ class ChatInputBar extends StatefulWidget {
   final Function(String newText)? onConfirmEdit;
   final ValueChanged<bool>? onTypingChanged;
   final VoidCallback? onStickerTap;
+  final Future<bool> Function(String currentText)? onScheduleMessage;
+  final int scheduledCount;
+  final VoidCallback? onOpenScheduledMessages;
 
   const ChatInputBar({
     super.key,
@@ -37,6 +40,9 @@ class ChatInputBar extends StatefulWidget {
     this.onConfirmEdit,
     this.onTypingChanged,
     this.onStickerTap,
+    this.onScheduleMessage,
+    this.scheduledCount = 0,
+    this.onOpenScheduledMessages,
   });
 
   @override
@@ -289,6 +295,50 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
+                // Pending Scheduled Messages Banner
+                if (widget.scheduledCount > 0 && !_isRecording)
+                  InkWell(
+                    onTap: widget.onOpenScheduledMessages,
+                    child: Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                      margin: const EdgeInsets.fromLTRB(10, 8, 10, 0),
+                      decoration: BoxDecoration(
+                        color: AppColors.primary.withValues(alpha: isDark ? 0.14 : 0.09),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: AppColors.primary.withValues(alpha: 0.3),
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.schedule_rounded, size: 16, color: AppColors.primary),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              '${widget.scheduledCount} pesan terjadwal',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
+                                color: isDark ? Colors.white : const Color(0xFF0F172A),
+                              ),
+                            ),
+                          ),
+                          const Text(
+                            'Kelola',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: AppColors.primary,
+                            ),
+                          ),
+                          const SizedBox(width: 2),
+                          const Icon(Icons.chevron_right_rounded, size: 16, color: AppColors.primary),
+                        ],
+                      ),
+                    ),
+                  ),
+
                 // Editing Message Preview Banner
                 if (widget.editingMessage != null && !_isRecording) ...[
                   Container(
@@ -571,6 +621,16 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
 
                             return GestureDetector(
                               onTap: showSendOrConfirm ? _handleSend : _onMicTap,
+                              onLongPress: (!isEditing && widget.onScheduleMessage != null)
+                                  ? () async {
+                                      final currentText = _controller.text.trim();
+                                      _focusNode.unfocus();
+                                      final scheduled = await widget.onScheduleMessage!(currentText);
+                                      if (scheduled && mounted) {
+                                        _controller.clear();
+                                      }
+                                    }
+                                  : null,
                               child: Container(
                                 width: 44,
                                 height: 44,

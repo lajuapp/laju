@@ -7,9 +7,11 @@ import '../../../../core/core.dart';
 import '../domain/models/conversation_model.dart';
 import 'group_controller.dart';
 import '../../messaging/domain/models/message_model.dart';
+import '../../messaging/domain/models/scheduled_message_model.dart';
 import '../../messaging/presentation/screens/chat_screen.dart';
 import '../../settings/domain/privacy_controller.dart';
 import '../../settings/domain/data_storage_controller.dart';
+import '../../settings/domain/account_controller.dart';
 
 class UserDirectoryItem {
   final String id;
@@ -195,8 +197,20 @@ class ConversationService {
       _handleRealtimeMessageDeleted(convId, msgId);
     };
 
+    ws.onMessageEdited = (convId, msgId, ciphertext) {
+      _handleRealtimeMessageEdited(convId, msgId, ciphertext);
+    };
+
     ws.onMessageRead = (convId, msgId) {
       _handleRealtimeMessageRead(convId, msgId);
+    };
+
+    ws.onLiveLocationUpdated = (payload) {
+      LocationService.instance.applyRemoteLiveLocationUpdate(payload);
+    };
+
+    ws.onLiveLocationStopped = (payload) {
+      LocationService.instance.applyRemoteLiveLocationStopped(payload);
     };
 
     ws.onTyping = (convId, userId, username, isTyping) {
@@ -384,6 +398,41 @@ class ConversationService {
     });
   }
 
+  Future<void> _handleRealtimeMessageEdited(
+    String conversationId,
+    String messageId,
+    String rawCiphertext,
+  ) async {
+    String decryptedText = rawCiphertext;
+    try {
+      final decryptedMap = await _decryptRawMessageMap(
+        {'id': messageId, 'ciphertext': rawCiphertext, 'nonce': 'edit'},
+        conversationId,
+      );
+      decryptedText = (decryptedMap['ciphertext'] as String?) ?? rawCiphertext;
+    } catch (_) {}
+
+    void updateForConv(String cid) {
+      final current = _inMemoryMessages[cid];
+      if (current != null) {
+        final idx = current.indexWhere((m) => m.id == messageId);
+        if (idx != -1) {
+          final updated = current[idx].copyWith(content: decryptedText, isEdited: true);
+          current[idx] = updated;
+          _inMemoryMessages[cid] = current;
+          _realtimeMessageStreamController.add(updated);
+          LocalDatabase.instance.upsertMessages(cid, [updated]).catchError((_) {});
+        }
+      }
+    }
+
+    updateForConv(conversationId);
+    final mapped = _tempToRealConvMap[conversationId];
+    if (mapped != null && mapped != conversationId) {
+      updateForConv(mapped);
+    }
+  }
+
   void _handleRealtimeMessageReaction(
     String conversationId,
     String messageId,
@@ -418,6 +467,29 @@ class ConversationService {
     final mapped = _tempToRealConvMap[conversationId];
     if (mapped != null && mapped != conversationId) {
       updateForConv(mapped);
+    }
+
+    // Emit foreground reaction notification if enabled in Notifications Settings
+    if (action == 'ADD' && userId != ApiClient.instance.userId && !isConversationOpen(conversationId)) {
+      unawaited(() async {
+        try {
+          final conv = (inMemoryConversations ?? conversationsNotifier.value)
+              .cast<ConversationModel?>()
+              .firstWhere((c) => c?.id == conversationId, orElse: () => null);
+          if (conv?.isMuted == true) return;
+          final isGroup = conv?.isGroup == true;
+          final prefs = await SharedPreferences.getInstance();
+          final enabled = prefs.getBool(isGroup ? 'notif_group_reactions' : 'notif_msg_reactions') ?? true;
+          if (!enabled) return;
+          await AppNotificationService.instance.showIncomingMessage(
+            conversationId: conversationId,
+            senderName: conv?.title ?? 'LAJU',
+            message: 'Bereaksi $emoji terhadap pesan',
+            isGroup: isGroup,
+            avatarUrl: conv?.avatarUrl,
+          );
+        } catch (_) {}
+      }());
     }
   }
 
@@ -905,20 +977,51 @@ class ConversationService {
     return null;
   }
 
-  /// Toggles mute status for a conversation and persists to SQLite and memory cache
+  /// Toggles mute status for a conversation, notifies listeners, persists to SQLite, and syncs to backend
   Future<void> toggleMute(String conversationId, bool isMuted) async {
-    if (inMemoryConversations != null) {
-      final idx = inMemoryConversations!.indexWhere((c) => c.id == conversationId);
-      if (idx != -1) {
-        final updated = inMemoryConversations![idx].copyWith(isMuted: isMuted);
-        inMemoryConversations![idx] = updated;
-        await LocalDatabase.instance.upsertConversations([updated]);
-      }
+    final list = inMemoryConversations ??
+        (conversationsNotifier.value.isNotEmpty
+            ? List<ConversationModel>.from(conversationsNotifier.value)
+            : <ConversationModel>[]);
+    final idx = list.indexWhere((c) => c.id == conversationId);
+    if (idx != -1) {
+      final updated = list[idx].copyWith(isMuted: isMuted);
+      await updateConversationLocally(updated);
+    } else {
+      unawaited(syncConversationPreferences(conversationId, isMuted: isMuted));
     }
   }
 
-  /// Updates local state of a conversation (pin, lock, archive, mute, read) and persists to SQLite and memory
-  Future<void> updateConversationLocally(ConversationModel updated) async {
+  /// Syncs per-member conversation preferences (pin, archive, lock, mute, favorite, labels) to backend
+  Future<void> syncConversationPreferences(
+    String conversationId, {
+    bool? isPinned,
+    bool? isArchived,
+    bool? isLocked,
+    bool? isMuted,
+    bool? isFavorite,
+    List<String>? labels,
+  }) async {
+    if (conversationId.isEmpty || conversationId.startsWith('conv-')) return;
+    try {
+      await ApiClient.instance.patch(
+        ApiEndpoints.conversationPreferences(conversationId),
+        body: {
+          if (isPinned != null) 'isPinned': isPinned,
+          if (isArchived != null) 'isArchived': isArchived,
+          if (isLocked != null) 'isLocked': isLocked,
+          if (isMuted != null) 'isMuted': isMuted,
+          if (isFavorite != null) 'isFavorite': isFavorite,
+          if (labels != null) 'labels': labels,
+        },
+      );
+    } catch (e) {
+      debugPrint('[ConversationService] syncConversationPreferences error: $e');
+    }
+  }
+
+  /// Updates local state of a conversation (pin, lock, archive, mute, favorite, labels) and persists to SQLite + backend
+  Future<void> updateConversationLocally(ConversationModel updated, {bool syncBackend = true}) async {
     final list = inMemoryConversations ?? (conversationsNotifier.value.isNotEmpty ? List<ConversationModel>.from(conversationsNotifier.value) : <ConversationModel>[]);
     final idx = list.indexWhere((c) => c.id == updated.id);
     if (idx != -1) {
@@ -930,31 +1033,36 @@ class ConversationService {
     inMemoryConversations = list;
     await LocalDatabase.instance.upsertConversations([updated]);
     conversationsNotifier.value = List.unmodifiable(list);
-  }
-
-  /// Blocks a user locally and adds to blocked list
-  Future<void> blockUser(String userId) async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final blocked = prefs.getStringList('blocked_user_ids') ?? [];
-      if (!blocked.contains(userId)) {
-        blocked.add(userId);
-        await prefs.setStringList('blocked_user_ids', blocked);
-      }
-    } catch (e) {
-      debugPrint('[ConversationService] blockUser error: $e');
+    if (syncBackend && !updated.id.startsWith('conv-')) {
+      unawaited(syncConversationPreferences(
+        updated.id,
+        isPinned: updated.isPinned,
+        isArchived: updated.isArchived,
+        isLocked: updated.isLocked,
+        isMuted: updated.isMuted,
+        isFavorite: updated.isFavorite,
+        labels: updated.labels,
+      ));
     }
   }
 
-  /// Checks if a user is blocked
-  Future<bool> isUserBlocked(String userId) async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final blocked = prefs.getStringList('blocked_user_ids') ?? [];
-      return blocked.contains(userId);
-    } catch (_) {
-      return false;
-    }
+  /// Blocks a user via AccountController + backend API (unified single source of truth)
+  Future<bool> blockUser(String userIdOrName, {String? displayName}) async {
+    final ok = await AccountController.instance.addBlockedContact(
+      displayName ?? userIdOrName,
+      userId: userIdOrName,
+    );
+    return ok;
+  }
+
+  /// Unblocks a user via AccountController + backend API
+  Future<bool> unblockUser(String userIdOrName) async {
+    return AccountController.instance.removeBlockedContact(userIdOrName);
+  }
+
+  /// Checks if a user is blocked via unified AccountController
+  Future<bool> isUserBlocked(String userIdOrName) async {
+    return AccountController.instance.isContactBlocked(userIdOrName);
   }
 
   /// Return conversations from local SQLite cache (offline-safe, instant).
@@ -1297,10 +1405,15 @@ class ConversationService {
           );
 
           final old = cachedMap[convId];
-          final isPinned = old?.isPinned ?? false;
-          final isLocked = old?.isLocked ?? false;
-          final isArchived = old?.isArchived ?? false;
-          final isMuted = old?.isMuted ?? false;
+          final isPinned = item.containsKey('isPinned') ? (item['isPinned'] == true) : (old?.isPinned ?? false);
+          final isLocked = item.containsKey('isLocked') ? (item['isLocked'] == true) : (old?.isLocked ?? false);
+          final isArchived = item.containsKey('isArchived') ? (item['isArchived'] == true) : (old?.isArchived ?? false);
+          final isMuted = item.containsKey('isMuted') ? (item['isMuted'] == true) : (old?.isMuted ?? false);
+          final isFavorite = item.containsKey('isFavorite') ? (item['isFavorite'] == true) : (old?.isFavorite ?? false);
+          final labels = (item['labels'] is List)
+              ? (item['labels'] as List).map((e) => e.toString()).toList()
+              : (old?.labels ?? const <String>[]);
+          final disappearingSeconds = (item['disappearingSeconds'] as num?)?.toInt() ?? old?.disappearingSeconds;
           final isCurOpen = isConversationOpen(convId);
           final unreadCount = (isCurOpen || isOutgoingLatest) ? 0 : (old?.unreadCount ?? 0);
 
@@ -1324,10 +1437,14 @@ class ConversationService {
             isGroup: isGroup,
             isOnline: !isGroup && (item['isOnline'] == true),
             isKeyVerified: true,
+            hasDisappearingMessages: disappearingSeconds != null && disappearingSeconds > 0,
+            disappearingSeconds: disappearingSeconds,
             isPinned: isPinned,
             isLocked: isLocked,
             isArchived: isArchived,
             isMuted: isMuted,
+            isFavorite: isFavorite,
+            labels: labels,
             avatarUrl: avatarUrl ?? old?.avatarUrl,
             safetyNumberPreview: safetyPreview,
             participantUserId: participantUserId,
@@ -1422,6 +1539,8 @@ class ConversationService {
     String? killPin,
     List<String>? authorizedWipeUserIds,
     String? avatarUrl,
+    int? disappearingSeconds,
+    Map<String, dynamic>? permissions,
   }) async {
     final validParticipants = participantUserIds
         .map((id) => id.trim())
@@ -1446,6 +1565,9 @@ class ConversationService {
           if (killPin != null && killPin.isNotEmpty) 'killPin': killPin,
           if (authorizedWipeUserIds != null && authorizedWipeUserIds.isNotEmpty)
             'authorizedWipeUserIds': authorizedWipeUserIds,
+          if (disappearingSeconds != null && disappearingSeconds > 0)
+            'disappearingSeconds': disappearingSeconds,
+          if (permissions != null) 'permissions': permissions,
         },
       );
 
@@ -2150,6 +2272,7 @@ class ConversationService {
       replyTo: isDeletedState ? null : parsedReplyTo,
       reactions: isDeletedState ? const [] : reactionsList,
       isDeleted: isDeletedState,
+      expiresAt: m['expiresAt'] != null ? DateTime.tryParse(m['expiresAt'].toString()) : null,
     );
   }
 
@@ -2621,7 +2744,7 @@ class ConversationService {
     }
   }
 
-  /// Update disappearing messages timer for a specific conversation
+  /// Update disappearing messages timer for a specific conversation (local + backend sync)
   Future<void> updateConversationDisappearingTimer(String conversationId, int? seconds) async {
     final list = List<ConversationModel>.from(inMemoryConversations ?? conversationsNotifier.value);
     final idx = list.indexWhere((c) => c.id == conversationId);
@@ -2634,6 +2757,16 @@ class ConversationService {
       inMemoryConversations = list;
       conversationsNotifier.value = List.unmodifiable(list);
       await LocalDatabase.instance.upsertConversations([updated]);
+    }
+    if (!conversationId.startsWith('conv-')) {
+      try {
+        await ApiClient.instance.patch(
+          ApiEndpoints.conversationById(conversationId),
+          body: {'disappearingSeconds': seconds ?? 0},
+        );
+      } catch (e) {
+        debugPrint('[ConversationService] updateConversationDisappearingTimer sync error: $e');
+      }
     }
   }
 
@@ -2731,11 +2864,16 @@ class ConversationService {
     }
   }
 
-  /// Delete a message for current user only
+  /// Delete a message for current user only (persisted both locally and on backend)
   Future<void> deleteMessageForMe(String messageId, [String? conversationId]) async {
     await LocalDatabase.instance.deleteMessageForMe(messageId);
     if (conversationId != null && _inMemoryMessages.containsKey(conversationId)) {
       _inMemoryMessages[conversationId]!.removeWhere((m) => m.id == messageId);
+    }
+    if (!messageId.startsWith('msg-') && !messageId.startsWith('img-') && !messageId.startsWith('doc-')) {
+      try {
+        await ApiClient.instance.post(ApiEndpoints.messageDeleteForMe(messageId));
+      } catch (_) {}
     }
   }
 
@@ -2908,6 +3046,499 @@ class ConversationService {
       );
     } catch (e) {
       debugPrint('[ConversationService] clearChatForAll backend error: $e');
+    }
+  }
+
+  /// Builds & encrypts an outgoing message payload (including SeaweedFS upload & AES-256-GCM encryption
+  /// for images, videos, documents, audio, stickers, locations, contacts, and replies).
+  Future<({
+    String effectiveConvId,
+    String backendMessageType,
+    EncryptedPayloadResult encryptedPayload,
+    int? disappearingSeconds,
+  })?> _prepareOutgoingEnvelope({
+    required String conversationId,
+    required String text,
+    required String type,
+    String? attachmentPath,
+    String? attachmentName,
+    String? attachmentSize,
+    MessageModel? replyTo,
+  }) async {
+    String payloadCiphertext = text;
+
+    Map<String, dynamic>? replyToMap;
+    if (replyTo != null) {
+      replyToMap = {
+        'id': replyTo.id,
+        'senderName': replyTo.senderName,
+        'content': replyTo.displaySnippet,
+        'contentType': replyTo.contentType.name,
+        if (replyTo.attachmentPath != null) 'attachmentPath': replyTo.attachmentPath,
+        if (replyTo.attachmentName != null) 'attachmentName': replyTo.attachmentName,
+      };
+    }
+
+    if (type == 'STICKER') {
+      payloadCiphertext = jsonEncode({
+        'type': 'sticker',
+        'stickerId': attachmentName ?? text,
+        'assetPath': attachmentPath,
+        'caption': text.trim(),
+        if (replyToMap != null) 'replyTo': replyToMap,
+      });
+    } else if (type == 'STATUS' ||
+        payloadCiphertext.contains('"type":"status_forward"') ||
+        payloadCiphertext.contains('"type": "status_forward"')) {
+      if (replyToMap != null) {
+        try {
+          final parsed = jsonDecode(payloadCiphertext);
+          if (parsed is Map<String, dynamic>) {
+            parsed['replyTo'] = replyToMap;
+            payloadCiphertext = jsonEncode(parsed);
+          }
+        } catch (_) {}
+      }
+    } else if (attachmentPath != null &&
+        (type == 'IMAGE' || type == 'VIDEO' || type == 'AUDIO' || type == 'DOCUMENT')) {
+      try {
+        String effectivePath = attachmentPath;
+        final detectedMime = detectMimeType(effectivePath, fileName: attachmentName);
+        final isImg = type == 'IMAGE' ||
+            isImageFile(attachmentName ?? '') ||
+            isImageFile(effectivePath) ||
+            detectedMime.startsWith('image/');
+        final isVid = type == 'VIDEO' ||
+            (attachmentName ?? '').toLowerCase().endsWith('.mp4') ||
+            effectivePath.toLowerCase().endsWith('.mp4') ||
+            detectedMime.startsWith('video/');
+
+        if (type == 'IMAGE') {
+          effectivePath = await DeviceMediaService.compressImage(attachmentPath);
+        }
+        final file = File(effectivePath);
+        if (await file.exists()) {
+          final mime = isImg
+              ? (detectedMime.startsWith('image/') ? detectedMime : 'image/jpeg')
+              : (isVid
+                  ? (detectedMime.startsWith('video/') ? detectedMime : 'video/mp4')
+                  : (type == 'AUDIO'
+                      ? (detectedMime.startsWith('audio/') ? detectedMime : 'audio/m4a')
+                      : (detectedMime.isNotEmpty ? detectedMime : 'application/octet-stream')));
+
+          final fallbackName = isImg
+              ? 'Foto.jpg'
+              : (isVid ? 'Video.mp4' : (type == 'AUDIO' ? 'voice_note.m4a' : 'Dokumen'));
+          final uploadName = (attachmentName != null && attachmentName.trim().isNotEmpty)
+              ? attachmentName.trim()
+              : fallbackName;
+
+          final fileLen = await file.length();
+          final computedSize = (attachmentSize != null && attachmentSize.trim().isNotEmpty)
+              ? attachmentSize.trim()
+              : (fileLen < 1024 * 1024
+                  ? '${(fileLen / 1024).toStringAsFixed(1)} KB'
+                  : '${(fileLen / (1024 * 1024)).toStringAsFixed(1)} MB');
+
+          String? mediaRef;
+          String? blobId;
+          File fileToUpload = file;
+          File? tempEncryptedFile;
+          String effectiveUploadName = uploadName;
+          String effectiveUploadMime = mime;
+          String? mediaEncKey;
+          String? mediaEncNonce;
+
+          if (LajuE2eeService.instance.isReady && fileLen <= 30 * 1024 * 1024) {
+            try {
+              final plainBytes = await file.readAsBytes();
+              final encMedia = await LajuE2eeService.instance.encryptMediaBytes(plainBytes);
+              final tmpDir = Directory.systemTemp;
+              tempEncryptedFile = File(
+                '${tmpDir.path}/laju_enc_${DateTime.now().microsecondsSinceEpoch}.enc',
+              );
+              await tempEncryptedFile.writeAsBytes(encMedia.encryptedBytes, flush: true);
+              fileToUpload = tempEncryptedFile;
+              effectiveUploadName = 'media_${DateTime.now().millisecondsSinceEpoch}.bin';
+              effectiveUploadMime = 'application/octet-stream';
+              mediaEncKey = encMedia.keyBase64;
+              mediaEncNonce = encMedia.nonceBase64;
+            } catch (e) {
+              debugPrint('[E2EE] Media client-side encryption fallback: $e');
+            }
+          }
+
+          late final ApiResponse uploadRes;
+          try {
+            uploadRes = await ApiClient.instance.postMultipartFile(
+              ApiEndpoints.attachmentMedia,
+              file: fileToUpload,
+              fieldName: 'file',
+              filename: effectiveUploadName,
+              mimeType: effectiveUploadMime,
+              fields: {
+                'filename': effectiveUploadName,
+                'mimeType': effectiveUploadMime,
+              },
+            );
+          } finally {
+            if (tempEncryptedFile != null) {
+              tempEncryptedFile.delete().catchError((_) => tempEncryptedFile!);
+            }
+          }
+
+          if (uploadRes.isSuccess && uploadRes.rawJson is Map) {
+            final resMap = uploadRes.rawJson as Map;
+            mediaRef = resMap['url']?.toString();
+            blobId = resMap['blobId']?.toString();
+          } else if (uploadRes.statusCode == 404 && fileLen <= 512 * 1024) {
+            final bytes = await file.readAsBytes();
+            mediaRef = 'data:$mime;base64,${base64Encode(bytes)}';
+            mediaEncKey = null;
+            mediaEncNonce = null;
+          } else {
+            debugPrint('[ConversationService] Multipart media upload failed (${uploadRes.statusCode}): ${uploadRes.errorMessage}');
+            return null;
+          }
+
+          if (mediaRef == null || mediaRef.isEmpty) {
+            return null;
+          }
+
+          final encFields = <String, dynamic>{
+            if (mediaEncKey != null) 'encKey': mediaEncKey,
+            if (mediaEncNonce != null) 'encNonce': mediaEncNonce,
+          };
+
+          if (isImg) {
+            payloadCiphertext = jsonEncode({
+              'type': 'image',
+              'media': mediaRef,
+              if (blobId != null) 'blobId': blobId,
+              ...encFields,
+              'mimeType': mime,
+              'fileName': attachmentName ?? 'Foto.jpg',
+              'fileSize': computedSize,
+              'caption': text.trim(),
+              if (replyToMap != null) 'replyTo': replyToMap,
+            });
+          } else if (isVid) {
+            payloadCiphertext = jsonEncode({
+              'type': 'video',
+              'media': mediaRef,
+              if (blobId != null) 'blobId': blobId,
+              ...encFields,
+              'mimeType': mime,
+              'fileName': attachmentName ?? 'Video.mp4',
+              'fileSize': computedSize,
+              'caption': text.trim(),
+              if (replyToMap != null) 'replyTo': replyToMap,
+            });
+          } else if (type == 'AUDIO') {
+            payloadCiphertext = jsonEncode({
+              'type': 'audio',
+              'media': mediaRef,
+              if (blobId != null) 'blobId': blobId,
+              ...encFields,
+              'mimeType': mime,
+              'duration': attachmentSize ?? '0:00',
+              'fileName': attachmentName ?? 'Voice Note',
+              'fileSize': computedSize,
+              'caption': text.trim(),
+              if (replyToMap != null) 'replyTo': replyToMap,
+            });
+          } else {
+            payloadCiphertext = jsonEncode({
+              'type': 'document',
+              'media': mediaRef,
+              if (blobId != null) 'blobId': blobId,
+              ...encFields,
+              'mimeType': mime,
+              'fileName': attachmentName ?? 'Dokumen',
+              'fileSize': computedSize,
+              'caption': text.trim(),
+              if (replyToMap != null) 'replyTo': replyToMap,
+            });
+          }
+        } else if (effectivePath.startsWith('http://') ||
+            effectivePath.startsWith('https://') ||
+            effectivePath.startsWith('/attachments/') ||
+            effectivePath.startsWith('admin/media')) {
+          if (isVid) {
+            payloadCiphertext = jsonEncode({
+              'type': 'video',
+              'media': effectivePath,
+              'fileName': attachmentName ?? 'Video.mp4',
+              'fileSize': attachmentSize ?? '',
+              'caption': text.trim(),
+              if (replyToMap != null) 'replyTo': replyToMap,
+            });
+          } else if (isImg) {
+            payloadCiphertext = jsonEncode({
+              'type': 'image',
+              'media': effectivePath,
+              'fileName': attachmentName ?? 'Foto.jpg',
+              'fileSize': attachmentSize ?? '',
+              'caption': text.trim(),
+              if (replyToMap != null) 'replyTo': replyToMap,
+            });
+          }
+        }
+      } catch (e) {
+        debugPrint('[ConversationService] _prepareOutgoingEnvelope media error: $e');
+        return null;
+      }
+    } else if (replyToMap != null) {
+      if (type == 'LOCATION' || payloadCiphertext.startsWith('{')) {
+        try {
+          final parsed = jsonDecode(payloadCiphertext);
+          if (parsed is Map) {
+            parsed['replyTo'] = replyToMap;
+            payloadCiphertext = jsonEncode(parsed);
+          }
+        } catch (_) {
+          payloadCiphertext = jsonEncode({
+            'type': 'reply',
+            'text': text,
+            'replyTo': replyToMap,
+          });
+        }
+      } else {
+        payloadCiphertext = jsonEncode({
+          'type': 'reply',
+          'text': text,
+          'replyTo': replyToMap,
+        });
+      }
+    }
+
+    final backendMessageType = (type == 'IMAGE' ||
+            type == 'VIDEO' ||
+            type == 'STATUS' ||
+            type == 'AUDIO' ||
+            type == 'DOCUMENT' ||
+            type == 'ATTACHMENT' ||
+            type == 'STICKER' ||
+            type == 'CONTACT')
+        ? 'ATTACHMENT'
+        : (type == 'LOCATION' ? 'LOCATION' : 'TEXT');
+
+    String effectiveConvId = _tempToRealConvMap[conversationId] ?? conversationId;
+    if (effectiveConvId.startsWith('conv-')) {
+      final targetUserId = effectiveConvId.substring(5).trim();
+      final resolvedId = await createPersonalConversation(targetUserId);
+      if (resolvedId != null && resolvedId.isNotEmpty) {
+        effectiveConvId = resolvedId;
+      }
+    }
+
+    final convList = inMemoryConversations ?? conversationsNotifier.value;
+    final convMatch = convList.where((c) => c.id == effectiveConvId || c.id == conversationId).toList();
+    final effectiveDisappearingSeconds = (convMatch.isNotEmpty && convMatch.first.disappearingSeconds != null)
+        ? convMatch.first.disappearingSeconds
+        : PrivacyController.instance.disappearingSeconds;
+
+    final encryptedPayload = await _encryptPayloadForConversation(
+      effectiveConvId,
+      payloadCiphertext,
+    );
+
+    return (
+      effectiveConvId: effectiveConvId,
+      backendMessageType: backendMessageType,
+      encryptedPayload: encryptedPayload,
+      disappearingSeconds: effectiveDisappearingSeconds,
+    );
+  }
+
+  /// Schedule an E2EE message (supports text, images, videos, documents, audio, voice notes, locations, contacts, replies)
+  Future<ScheduledMessageModel?> scheduleMessage({
+    required String conversationId,
+    required DateTime scheduledAt,
+    required String text,
+    String? clientMessageId,
+    String? messageType,
+    String? attachmentPath,
+    String? attachmentName,
+    String? attachmentSize,
+    MessageModel? replyTo,
+  }) async {
+    final id = clientMessageId ?? 'sched-${DateTime.now().millisecondsSinceEpoch}';
+    final type = messageType ?? 'TEXT';
+
+    try {
+      final prepared = await _prepareOutgoingEnvelope(
+        conversationId: conversationId,
+        text: text,
+        type: type,
+        attachmentPath: attachmentPath,
+        attachmentName: attachmentName,
+        attachmentSize: attachmentSize,
+        replyTo: replyTo,
+      );
+      if (prepared == null) return null;
+
+      final response = await ApiClient.instance.post(
+        ApiEndpoints.conversationScheduledMessages(prepared.effectiveConvId),
+        body: {
+          'clientMessageId': id,
+          'ciphertext': prepared.encryptedPayload.ciphertext,
+          'nonce': prepared.encryptedPayload.nonce,
+          'messageType': prepared.backendMessageType,
+          'scheduledAt': scheduledAt.toUtc().toIso8601String(),
+          if (prepared.disappearingSeconds != null && prepared.disappearingSeconds! > 0)
+            'expiresInSeconds': prepared.disappearingSeconds,
+        },
+      );
+
+      if (response.isSuccess && response.rawJson is Map) {
+        final raw = Map<String, dynamic>.from(response.rawJson as Map);
+        final realConvId = (raw['conversationId'] as String?) ?? prepared.effectiveConvId;
+        _tempToRealConvMap[conversationId] = realConvId;
+        _tempToRealConvMap[prepared.effectiveConvId] = realConvId;
+
+        final preview = MessageModel(
+          id: raw['id']?.toString() ?? id,
+          clientMessageId: id,
+          conversationId: realConvId,
+          senderName: 'You',
+          content: text.trim(),
+          attachmentPath: attachmentPath,
+          attachmentName: attachmentName,
+          attachmentSize: attachmentSize,
+          replyTo: replyTo,
+          contentType: type == 'STICKER'
+              ? MessageContentType.sticker
+              : (type == 'AUDIO'
+                  ? MessageContentType.voiceNote
+                  : (type == 'IMAGE' || type == 'DOCUMENT' || type == 'VIDEO' || type == 'STATUS'
+                      ? MessageContentType.attachment
+                      : (type == 'LOCATION'
+                          ? MessageContentType.location
+                          : (type == 'CONTACT' ? MessageContentType.contact : MessageContentType.text)))),
+          timestamp: scheduledAt,
+          isOutgoing: true,
+          status: MessageDeliveryStatus.sending,
+        );
+
+        return ScheduledMessageModel(
+          id: raw['id']?.toString() ?? id,
+          conversationId: realConvId,
+          clientMessageId: raw['clientMessageId']?.toString() ?? id,
+          scheduledAt: raw['scheduledAt'] != null
+              ? DateHelper.parseUtc(raw['scheduledAt'].toString())
+              : scheduledAt,
+          status: raw['status']?.toString() ?? 'PENDING',
+          createdAt: raw['createdAt'] != null
+              ? DateHelper.parseUtc(raw['createdAt'].toString())
+              : DateTime.now(),
+          previewMessage: preview,
+          messageType: raw['messageType']?.toString() ?? prepared.backendMessageType,
+        );
+      }
+    } catch (e) {
+      debugPrint('[ConversationService] scheduleMessage error: $e');
+    }
+    return null;
+  }
+
+  /// Fetch all pending scheduled messages for this conversation and decrypt them locally
+  Future<List<ScheduledMessageModel>> fetchScheduledMessages(String conversationId) async {
+    try {
+      final effectiveConvId = _tempToRealConvMap[conversationId] ?? conversationId;
+      final response = await ApiClient.instance.get(
+        ApiEndpoints.conversationScheduledMessages(effectiveConvId),
+      );
+      if (!response.isSuccess || response.rawJson is! List) return [];
+
+      final rawList = response.rawJson as List;
+      final results = <ScheduledMessageModel>[];
+
+      for (final item in rawList) {
+        if (item is! Map) continue;
+        final map = Map<String, dynamic>.from(item);
+        final realConvId = (map['conversationId'] as String?) ?? effectiveConvId;
+        final decryptedMap = await _decryptRawMessageMap(map, realConvId);
+        final parsedPreview = parseMessageFromJson(decryptedMap, realConvId);
+        final schedAt = map['scheduledAt'] != null
+            ? DateHelper.parseUtc(map['scheduledAt'].toString())
+            : DateTime.now();
+        final createdAt = map['createdAt'] != null
+            ? DateHelper.parseUtc(map['createdAt'].toString())
+            : DateTime.now();
+
+        results.add(
+          ScheduledMessageModel(
+            id: map['id']?.toString() ?? '',
+            conversationId: realConvId,
+            clientMessageId: map['clientMessageId']?.toString() ?? '',
+            scheduledAt: schedAt,
+            status: map['status']?.toString() ?? 'PENDING',
+            createdAt: createdAt,
+            previewMessage: parsedPreview.copyWith(isOutgoing: true),
+            messageType: map['messageType']?.toString(),
+          ),
+        );
+      }
+      return results;
+    } catch (e) {
+      debugPrint('[ConversationService] fetchScheduledMessages error: $e');
+      return [];
+    }
+  }
+
+  /// Update scheduled time (and optionally re-encrypted text) of a pending scheduled message
+  Future<bool> updateScheduledMessage({
+    required String scheduledId,
+    required String conversationId,
+    DateTime? scheduledAt,
+    String? newText,
+  }) async {
+    try {
+      final body = <String, dynamic>{};
+      if (scheduledAt != null) {
+        body['scheduledAt'] = scheduledAt.toUtc().toIso8601String();
+      }
+      if (newText != null && newText.trim().isNotEmpty) {
+        final effectiveConvId = _tempToRealConvMap[conversationId] ?? conversationId;
+        final encrypted = await _encryptPayloadForConversation(effectiveConvId, newText.trim());
+        body['ciphertext'] = encrypted.ciphertext;
+        body['nonce'] = encrypted.nonce;
+      }
+      final resp = await ApiClient.instance.patch(
+        ApiEndpoints.scheduledMessageById(scheduledId),
+        body: body,
+      );
+      return resp.isSuccess;
+    } catch (e) {
+      debugPrint('[ConversationService] updateScheduledMessage error: $e');
+      return false;
+    }
+  }
+
+  /// Cancel/delete a pending scheduled message
+  Future<bool> cancelScheduledMessage(String scheduledId) async {
+    try {
+      final resp = await ApiClient.instance.delete(
+        ApiEndpoints.scheduledMessageById(scheduledId),
+      );
+      return resp.isSuccess;
+    } catch (e) {
+      debugPrint('[ConversationService] cancelScheduledMessage error: $e');
+      return false;
+    }
+  }
+
+  /// Send a pending scheduled message immediately
+  Future<bool> sendScheduledMessageNow(String scheduledId) async {
+    try {
+      final resp = await ApiClient.instance.post(
+        ApiEndpoints.scheduledMessageSendNow(scheduledId),
+      );
+      return resp.isSuccess;
+    } catch (e) {
+      debugPrint('[ConversationService] sendScheduledMessageNow error: $e');
+      return false;
     }
   }
 

@@ -13,6 +13,85 @@ class PrivacyScreen extends StatefulWidget {
 }
 
 class _PrivacyScreenState extends State<PrivacyScreen> {
+  Future<List<String>?> _pickExcludedContacts(List<String> currentIds) async {
+    final isDark = ThemeModeController.instance.isDarkMode(context);
+    final contacts = AccountController.instance.savedContacts;
+    final selected = Set<String>.from(currentIds);
+
+    return showModalBottomSheet<List<String>>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: isDark ? AppColors.darkSurface : Colors.white,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) => SafeArea(
+          child: SizedBox(
+            height: MediaQuery.of(ctx).size.height * 0.6,
+            child: Column(
+              children: [
+                const SizedBox(height: 12),
+                Text(
+                  'Pilih Kontak yang Dikecualikan',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                    color: isDark ? Colors.white : const Color(0xFF0F172A),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Expanded(
+                  child: contacts.isEmpty
+                      ? const Center(child: Text('Belum ada kontak tersimpan'))
+                      : ListView.builder(
+                          itemCount: contacts.length,
+                          itemBuilder: (_, i) {
+                            final c = contacts[i];
+                            final checked = selected.contains(c.id);
+                            return CheckboxListTile(
+                              value: checked,
+                              activeColor: AppColors.primary,
+                              title: Text(c.displayName ?? c.username),
+                              subtitle: Text('@${c.username}'),
+                              onChanged: (v) {
+                                setSheetState(() {
+                                  if (v == true) {
+                                    selected.add(c.id);
+                                  } else {
+                                    selected.remove(c.id);
+                                  }
+                                });
+                              },
+                            );
+                          },
+                        ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: SizedBox(
+                    width: double.infinity,
+                    child: ElevatedButton(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: AppColors.primary,
+                        foregroundColor: Colors.black,
+                      ),
+                      onPressed: () => Navigator.pop(ctx, selected.toList()),
+                      child: Text(
+                        'Simpan (${selected.length} dikecualikan)',
+                        style: const TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final isDark = ThemeModeController.instance.isDarkMode(context);
@@ -65,14 +144,25 @@ class _PrivacyScreenState extends State<PrivacyScreen> {
                       _buildPrivacyRow(
                         context,
                         context.tr('lastSeenOnline'),
-                        privacy.lastSeen,
+                        privacy.lastSeen == 'My contacts except...' && privacy.lastSeenExcludedIds.isNotEmpty
+                            ? 'Kecuali ${privacy.lastSeenExcludedIds.length} kontak'
+                            : privacy.lastSeen,
                         isFirst: true,
                         onTap: () {
                           _showSelectionDialog(
                             context.tr('lastSeenOnline'),
                             ['Everyone', 'My contacts', 'My contacts except...', 'Nobody'],
                             privacy.lastSeen,
-                            (val) => privacy.setLastSeen(val),
+                            (val) async {
+                              if (val == 'My contacts except...') {
+                                final excluded = await _pickExcludedContacts(privacy.lastSeenExcludedIds);
+                                if (excluded != null) {
+                                  await privacy.setLastSeen(val, excludedIds: excluded);
+                                }
+                              } else {
+                                await privacy.setLastSeen(val);
+                              }
+                            },
                           );
                         },
                       ),
@@ -80,13 +170,52 @@ class _PrivacyScreenState extends State<PrivacyScreen> {
                       _buildPrivacyRow(
                         context,
                         context.tr('profilePhoto'),
-                        privacy.profilePhoto,
+                        privacy.profilePhoto == 'My contacts except...' && privacy.profilePhotoExcludedIds.isNotEmpty
+                            ? 'Kecuali ${privacy.profilePhotoExcludedIds.length} kontak'
+                            : privacy.profilePhoto,
                         onTap: () {
                           _showSelectionDialog(
                             context.tr('profilePhoto'),
-                            ['Everyone', 'My contacts', 'Nobody'],
+                            ['Everyone', 'My contacts', 'My contacts except...', 'Nobody'],
                             privacy.profilePhoto,
-                            (val) => privacy.setProfilePhoto(val),
+                            (val) async {
+                              if (val == 'My contacts except...') {
+                                final excluded = await _pickExcludedContacts(privacy.profilePhotoExcludedIds);
+                                if (excluded != null) {
+                                  await privacy.setProfilePhoto(val, excludedIds: excluded);
+                                }
+                              } else {
+                                await privacy.setProfilePhoto(val);
+                              }
+                            },
+                          );
+                        },
+                      ),
+                      _buildDivider(isDark),
+                      _buildPrivacyRow(
+                        context,
+                        'Info (About)',
+                        privacy.about,
+                        onTap: () {
+                          _showSelectionDialog(
+                            'Siapa yang dapat melihat Info saya',
+                            ['Everyone', 'My contacts', 'Nobody'],
+                            privacy.about,
+                            (val) => privacy.setAbout(val),
+                          );
+                        },
+                      ),
+                      _buildDivider(isDark),
+                      _buildPrivacyRow(
+                        context,
+                        'Grup (Groups)',
+                        privacy.groups,
+                        onTap: () {
+                          _showSelectionDialog(
+                            'Siapa yang dapat menambahkan saya ke grup',
+                            ['Everyone', 'My contacts', 'Nobody'],
+                            privacy.groups,
+                            (val) => privacy.setGroups(val),
                           );
                         },
                       ),

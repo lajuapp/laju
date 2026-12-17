@@ -1,6 +1,9 @@
+import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../../../../core/core.dart';
 import '../../domain/account_controller.dart';
+import '../../domain/data_storage_controller.dart';
 
 class RequestAccountInfoScreen extends StatefulWidget {
   const RequestAccountInfoScreen({super.key});
@@ -11,34 +14,49 @@ class RequestAccountInfoScreen extends StatefulWidget {
 
 class _RequestAccountInfoScreenState extends State<RequestAccountInfoScreen> {
   bool _autoCreateGroupReport = false;
+  bool _isLoadingReport = false;
 
-  void _showReportPreviewModal(BuildContext context) {
-    final isDark = ThemeModeController.instance.isDarkMode(context);
-    final ctrl = AccountController.instance;
-
-    final accountReportJson = '''
-{
-  "laju_export_version": "1.4.0",
-  "generated_at": "${DateTime.now().toIso8601String()}",
-  "profile": {
-    "username": "${ctrl.userName}",
-    "identity_status": "ACTIVE",
-    "about": "${ctrl.about}",
-    "cryptographic_layer": "Android Keystore / Secure Enclave",
-    "keypair_algorithm": "Ed25519 & Curve25519"
-  },
-  "security": {
-    "two_step_verification": ${ctrl.twoStepVerificationEnabled},
-    "security_notifications": ${ctrl.securityNotificationsEnabled},
-    "passkeys_count": ${ctrl.passkeys.length},
-    "hardware_keystore": "TEE Level-3 Authenticated"
-  },
-  "privacy": {
-    "blocked_contacts_count": ${ctrl.blockedContacts.length},
-    "read_receipts": true,
-    "last_seen_visibility": "contacts"
+  @override
+  void initState() {
+    super.initState();
+    _loadPrefs();
   }
-}''';
+
+  Future<void> _loadPrefs() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getBool('laju_auto_group_report') ?? false;
+      if (mounted) setState(() => _autoCreateGroupReport = saved);
+    } catch (_) {}
+  }
+
+  Future<void> _showReportPreviewModal(BuildContext context) async {
+    if (_isLoadingReport) return;
+    setState(() => _isLoadingReport = true);
+
+    String? accountReportJson;
+    try {
+      final res = await ApiClient.instance.get(ApiEndpoints.userExport);
+      if (res.isSuccess && res.rawJson is Map) {
+        const encoder = JsonEncoder.withIndent('  ');
+        accountReportJson = encoder.convert(res.rawJson);
+      } else if (context.mounted) {
+        LajuToast.error(
+          context,
+          res.errorMessage ?? 'Gagal mengunduh laporan info akun dari server',
+        );
+      }
+    } catch (_) {
+      if (context.mounted) {
+        LajuToast.error(context, 'Gagal terhubung ke server untuk mengekspor info akun');
+      }
+    } finally {
+      if (mounted) setState(() => _isLoadingReport = false);
+    }
+
+    if (accountReportJson == null || !context.mounted) return;
+    final isDark = ThemeModeController.instance.isDarkMode(context);
+    final sizeLabel = DataStorageController.formatBytes(utf8.encode(accountReportJson).length);
 
     showModalBottomSheet(
       context: context,
@@ -89,7 +107,7 @@ class _RequestAccountInfoScreenState extends State<RequestAccountInfoScreen> {
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    'Cryptographically certified JSON archive (ZIP • 2.4 MB)',
+                    'Laporan Info Akun Server (JSON • $sizeLabel)',
                     style: TextStyle(
                       fontSize: 12.5,
                       color: isDark ? AppColors.darkTextSecondary : const Color(0xFF6B7280),
@@ -107,7 +125,7 @@ class _RequestAccountInfoScreenState extends State<RequestAccountInfoScreen> {
                         controller: scrollController,
                         children: [
                           SelectableText(
-                            accountReportJson,
+                            accountReportJson ?? '{}',
                             style: const TextStyle(
                               fontFamily: 'monospace',
                               fontSize: 12.5,
@@ -137,7 +155,7 @@ class _RequestAccountInfoScreenState extends State<RequestAccountInfoScreen> {
                         final fileName = 'laju_account_report_$dateStamp.json';
                         final savedPath = await DeviceMediaService.exportAccountReport(
                           fileName: fileName,
-                          content: accountReportJson,
+                          content: accountReportJson ?? '{}',
                         );
                         if (context.mounted) {
                           if (savedPath != null && savedPath.isNotEmpty) {
@@ -501,12 +519,18 @@ class _RequestAccountInfoScreenState extends State<RequestAccountInfoScreen> {
                           ),
                         ),
                         value: _autoCreateGroupReport,
-                        onChanged: (val) {
+                        onChanged: (val) async {
                           setState(() => _autoCreateGroupReport = val);
-                          LajuToast.info(
-                            context,
-                            '${context.tr('autoCreateChannelsReport')} ${val ? 'enabled' : 'disabled'}',
-                          );
+                          try {
+                            final prefs = await SharedPreferences.getInstance();
+                            await prefs.setBool('laju_auto_group_report', val);
+                          } catch (_) {}
+                          if (context.mounted) {
+                            LajuToast.info(
+                              context,
+                              '${context.tr('autoCreateChannelsReport')} ${val ? 'enabled' : 'disabled'}',
+                            );
+                          }
                         },
                       ),
                     ),

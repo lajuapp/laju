@@ -12,6 +12,7 @@ import '../../../conversations/presentation/widgets/conversation_options_sheet.d
 import '../../../messaging/presentation/screens/chat_screen.dart';
 import '../../../messaging/presentation/screens/group_chat_screen.dart';
 import '../../../calls/presentation/screens/active_call_screen.dart';
+import '../../../calls/presentation/screens/active_group_call_screen.dart';
 import '../../../status/presentation/screens/status_screen.dart';
 import '../../../settings/presentation/screens/settings_screen.dart';
 import '../../../conversations/presentation/screens/new_chat_screen.dart';
@@ -197,6 +198,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (!Platform.isAndroid) return;
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       try {
+        // Request Android 13+ POST_NOTIFICATIONS permission first so message/call banners show reliably
+        final hasNotifPerm = await PushNotificationService.instance.hasNotificationPermission();
+        if (!hasNotifPerm && mounted) {
+          await PushNotificationService.instance.requestNotificationPermission();
+        }
+      } catch (e) {
+        debugPrint('[HomeScreen] _checkNotificationPermission error: $e');
+      }
+
+      try {
         final isIgnored = await PushNotificationService.instance.isIgnoringBatteryOptimizations();
         if (!isIgnored && mounted) {
           await PushNotificationService.instance.requestIgnoreBatteryOptimizations();
@@ -283,6 +294,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               final contactId = (item['contactId'] as String?) ?? (item['contact_id'] as String?);
               final contactPhone = (item['contactPhone'] as String?) ?? (item['contact_phone'] as String?);
               final isVideo = item['isVideo'] == true || item['is_video'] == true;
+              final isGroupCall = item['isGroup'] == true || item['is_group'] == true || item['is_group'] == 1;
               final state = (item['state'] as String?)?.toUpperCase() ?? '';
 
               String status = (item['status'] as String?)?.toLowerCase() ?? 'completed';
@@ -323,6 +335,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 'avatarUrl': avatarUrl,
                 'isVideo': isVideo,
                 'isOutgoing': isOutgoing,
+                'isGroup': isGroupCall,
                 'status': status,
                 'durationSeconds': durationSeconds,
                 'timestamp': timestamp,
@@ -440,8 +453,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         list = list.where((c) => c.isGroup).toList();
         break;
       case 'Favorites':
-        final pinned = list.where((c) => c.isPinned == true).toList();
-        list = pinned.isNotEmpty ? pinned : list.take(2).toList();
+        list = list.where((c) => c.isFavorite == true).toList();
         break;
       default:
         break;
@@ -481,6 +493,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         await ConversationService.instance.updateConversationLocally(updated);
         if (mounted) {
           LajuToast.info(context, newPinned ? 'Chat disematkan ke posisi paling atas' : 'Sematan chat dilepas');
+        }
+        break;
+
+      case ConversationActionType.toggleFavorite:
+        final newFav = !_conversations[index].isFavorite;
+        final updated = _conversations[index].copyWith(isFavorite: newFav);
+        setState(() {
+          _conversations[index] = updated;
+        });
+        await ConversationService.instance.updateConversationLocally(updated);
+        if (mounted) {
+          LajuToast.info(context, newFav ? 'Chat ditambahkan ke Favorit' : 'Chat dihapus dari Favorit');
         }
         break;
 
@@ -533,7 +557,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         break;
 
       case ConversationActionType.addLabel:
-        LajuToast.info(context, 'Label kategori obrolan diperbarui');
+        await _showLabelEditorSheet(_conversations[index]);
         break;
 
       case ConversationActionType.clearChat:
@@ -555,10 +579,121 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       case ConversationActionType.reportContact:
         showReportUserSheet(
           context,
-          reportedUserId: conv.id,
+          reportedUserId: conv.participantUserId ?? conv.id,
           reportedUserName: conv.title,
         );
         break;
+    }
+  }
+
+  Future<void> _showLabelEditorSheet(ConversationModel conv) async {
+    final isDark = ThemeModeController.instance.isDarkMode(context);
+    const presetLabels = ['Penting', 'Kerja', 'Keluarga', 'Klien', 'Tindak Lanjut'];
+    final selected = Set<String>.from(conv.labels);
+    final customCtrl = TextEditingController();
+
+    final saved = await showModalBottomSheet<List<String>>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: isDark ? AppColors.darkSurface : Colors.white,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          final allChoices = {...presetLabels, ...selected}.toList();
+          return Padding(
+            padding: EdgeInsets.fromLTRB(20, 16, 20, 20 + MediaQuery.of(ctx).viewInsets.bottom),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Label Obrolan "${conv.title}"',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                    color: isDark ? Colors.white : const Color(0xFF0F172A),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: allChoices.map((lbl) {
+                    final isOn = selected.contains(lbl);
+                    return FilterChip(
+                      label: Text(lbl),
+                      selected: isOn,
+                      selectedColor: AppColors.primary.withValues(alpha: 0.2),
+                      checkmarkColor: AppColors.primary,
+                      onSelected: (v) {
+                        setSheetState(() {
+                          if (v) {
+                            selected.add(lbl);
+                          } else {
+                            selected.remove(lbl);
+                          }
+                        });
+                      },
+                    );
+                  }).toList(),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: customCtrl,
+                        decoration: const InputDecoration(
+                          hintText: 'Label kustom...',
+                          isDense: true,
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    IconButton(
+                      icon: const Icon(Icons.add_circle_rounded, color: AppColors.primary),
+                      onPressed: () {
+                        final txt = customCtrl.text.trim();
+                        if (txt.isNotEmpty) {
+                          setSheetState(() {
+                            selected.add(txt);
+                            customCtrl.clear();
+                          });
+                        }
+                      },
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                SizedBox(
+                  width: double.infinity,
+                  child: ElevatedButton(
+                    style: ElevatedButton.styleFrom(backgroundColor: AppColors.primary, foregroundColor: Colors.black),
+                    onPressed: () => Navigator.pop(ctx, selected.toList()),
+                    child: const Text('Simpan Label', style: TextStyle(fontWeight: FontWeight.w700)),
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+    customCtrl.dispose();
+
+    if (saved != null && mounted) {
+      final idx = _conversations.indexWhere((c) => c.id == conv.id);
+      if (idx != -1) {
+        final updated = _conversations[idx].copyWith(labels: saved);
+        setState(() => _conversations[idx] = updated);
+        await ConversationService.instance.updateConversationLocally(updated);
+        if (mounted) {
+          LajuToast.success(context, 'Label obrolan disimpan');
+        }
+      }
     }
   }
 
@@ -674,14 +809,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             ),
             onPressed: () async {
               Navigator.pop(dialogCtx);
-              await LocalDatabase.instance.clearMessages(conv.id);
+              await ConversationService.instance.clearChatForMe(conv.id);
               final idx = _conversations.indexWhere((c) => c.id == conv.id);
               if (idx != -1) {
                 final updated = _conversations[idx].copyWith(lastMessage: 'Pesan telah dibersihkan');
                 setState(() {
                   _conversations[idx] = updated;
                 });
-                await ConversationService.instance.updateConversationLocally(updated);
+                await ConversationService.instance.updateConversationLocally(updated, syncBackend: false);
               }
               if (mounted) {
                 LajuToast.info(context, 'Riwayat pesan telah dibersihkan');
@@ -1988,36 +2123,72 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                               color: AppColors.primary,
                             ),
                             onPressed: () {
-                              Navigator.push(
-                                context,
-                                MaterialPageRoute(
-                                  builder: (context) => ActiveCallScreen(
-                                    contactName: name,
-                                    calleeUserId: userId,
-                                    contactPhone: phone,
-                                    avatarUrl: avatarUrl,
-                                    isVideo: isVideo,
-                                    returnToCallsScreen: true,
+                              final isGroupLog = (call['is_group'] as int? ?? 0) == 1 ||
+                                  (ConversationService.instance.inMemoryConversations ?? [])
+                                      .any((c) => c.id == userId && c.isGroup);
+                              if (isGroupLog) {
+                                Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                    builder: (context) => ActiveGroupCallScreen(
+                                      groupName: name,
+                                      initialParticipants: const [],
+                                      isVideo: isVideo,
+                                      conversationId: userId,
+                                      returnToCallsScreen: true,
+                                    ),
                                   ),
-                                ),
-                              ).then((_) => _loadCallLogs());
+                                ).then((_) => _loadCallLogs());
+                              } else {
+                                Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                    builder: (context) => ActiveCallScreen(
+                                      contactName: name,
+                                      calleeUserId: userId,
+                                      contactPhone: phone,
+                                      avatarUrl: avatarUrl,
+                                      isVideo: isVideo,
+                                      returnToCallsScreen: true,
+                                    ),
+                                  ),
+                                ).then((_) => _loadCallLogs());
+                              }
                             },
                           ),
                         ),
                         onTap: () {
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                              builder: (context) => ActiveCallScreen(
-                                contactName: name,
-                                calleeUserId: userId,
-                                contactPhone: phone,
-                                avatarUrl: avatarUrl,
-                                isVideo: isVideo,
-                                returnToCallsScreen: true,
+                          final isGroupLog = (call['is_group'] as int? ?? 0) == 1 ||
+                              (ConversationService.instance.inMemoryConversations ?? [])
+                                  .any((c) => c.id == userId && c.isGroup);
+                          if (isGroupLog) {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (context) => ActiveGroupCallScreen(
+                                  groupName: name,
+                                  initialParticipants: const [],
+                                  isVideo: isVideo,
+                                  conversationId: userId,
+                                  returnToCallsScreen: true,
+                                ),
                               ),
-                            ),
-                          ).then((_) => _loadCallLogs());
+                            ).then((_) => _loadCallLogs());
+                          } else {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (context) => ActiveCallScreen(
+                                  contactName: name,
+                                  calleeUserId: userId,
+                                  contactPhone: phone,
+                                  avatarUrl: avatarUrl,
+                                  isVideo: isVideo,
+                                  returnToCallsScreen: true,
+                                ),
+                              ),
+                            ).then((_) => _loadCallLogs());
+                          }
                         },
                         onLongPress: () {
                           showDialog(

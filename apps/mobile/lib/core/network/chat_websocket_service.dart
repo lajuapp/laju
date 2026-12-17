@@ -38,13 +38,18 @@ class ChatWebSocketService {
   /// Callbacks
   Function(Map<String, dynamic> message)? onNewMessage;
   Function(String conversationId, String messageId)? onMessageDeleted;
+  Function(String conversationId, String messageId, String ciphertext)? onMessageEdited;
   Function(String conversationId, String messageId)? onMessageRead;
   Function(String conversationId, String userId, String? username, bool isTyping)? onTyping;
   Function(String conversationId)? onConversationPurged;
   Function(String conversationId)? onGroupDeleted;
   Function(String conversationId, String messageId, String userId, String emoji, String action)? onMessageReaction;
   Function(Map<String, dynamic> payload)? onCallIncoming;
+  Function(Map<String, dynamic> payload)? onCallEnded;
   Function(Map<String, dynamic> payload)? onStatusUpdate;
+  Function(String conversationId, String scheduledId)? onScheduledMessageSent;
+  Function(Map<String, dynamic> payload)? onLiveLocationUpdated;
+  Function(Map<String, dynamic> payload)? onLiveLocationStopped;
 
   /// Connect to /ws/chat
   Future<void> connect({bool force = false}) async {
@@ -81,6 +86,7 @@ class ChatWebSocketService {
       final socket = await WebSocket.connect(
         uri.toString(),
         headers: {'Authorization': 'Bearer $token'},
+        customClient: ApiClient.instance.createHttpClient(timeout: const Duration(seconds: 8)),
       ).timeout(const Duration(seconds: 8));
 
       // Guard against disconnect() or a newer connect(force: true) firing while awaiting connect
@@ -201,8 +207,38 @@ class ChatWebSocketService {
           onCallIncoming?.call(map);
           break;
 
+        case 'CALL_ENDED':
+        case 'CALL_REJECTED':
+          onCallEnded?.call(map);
+          break;
+
         case 'STATUS_UPDATE':
           onStatusUpdate?.call(map);
+          break;
+
+        case 'SCHEDULED_MESSAGE_SENT':
+          final convId = map['conversationId'] as String? ?? '';
+          final schedId = map['scheduledMessageId'] as String? ?? '';
+          if (convId.isNotEmpty) {
+            onScheduledMessageSent?.call(convId, schedId);
+          }
+          break;
+
+        case 'MESSAGE_EDITED':
+          final convId = map['conversationId'] as String? ?? '';
+          final msgId = map['messageId'] as String? ?? '';
+          final ciphertext = map['ciphertext'] as String? ?? '';
+          if (convId.isNotEmpty && msgId.isNotEmpty) {
+            onMessageEdited?.call(convId, msgId, ciphertext);
+          }
+          break;
+
+        case 'LIVE_LOCATION_UPDATED':
+          onLiveLocationUpdated?.call(map);
+          break;
+
+        case 'LIVE_LOCATION_STOPPED':
+          onLiveLocationStopped?.call(map);
           break;
       }
     } catch (e) {

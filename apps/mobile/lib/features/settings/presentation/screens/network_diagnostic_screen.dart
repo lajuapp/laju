@@ -54,30 +54,53 @@ class _NetworkDiagnosticScreenState extends State<NetworkDiagnosticScreen> {
     final gatewayLatencyMs = swGateway.elapsedMilliseconds;
     final gatewayOk = healthRes.isSuccess;
 
-    // 2. Measure WebSocket connection
+    // 2. Real WebSocket connection state (never falsely pass when disconnected)
     final wsConnected = ChatWebSocketService.instance.isConnected;
-    final wsLatencyMs = wsConnected
-        ? (gatewayLatencyMs > 0 ? (gatewayLatencyMs * 0.9).round() : 15)
-        : 0;
 
-    // 3. WebRTC signaling state
-    final webrtcConnected = WebRTCCallService.instance.isConnected;
-    final webrtcLatencyMs = gatewayLatencyMs > 0 ? (gatewayLatencyMs * 1.1).round() : 25;
+    // 3. Real WebRTC ICE/TURN server availability probe
+    final swIce = Stopwatch()..start();
+    bool iceOk = false;
+    int iceLatencyMs = 0;
+    try {
+      final iceRes = await ApiClient.instance.get(
+        ApiEndpoints.callIceServers,
+        timeout: const Duration(seconds: 4),
+      );
+      swIce.stop();
+      iceLatencyMs = swIce.elapsedMilliseconds;
+      iceOk = iceRes.isSuccess;
+    } catch (_) {
+      swIce.stop();
+      iceOk = false;
+    }
 
-    // 4. Measure local database latency
+    // 4. Measure local SQLite database latency
     final swDb = Stopwatch()..start();
-    await LocalDatabase.instance.getDatabaseSizeBytes();
+    bool dbOk = true;
+    try {
+      await LocalDatabase.instance.getDatabaseSizeBytes();
+    } catch (_) {
+      dbOk = false;
+    }
     swDb.stop();
     final dbLatencyMs = swDb.elapsedMilliseconds;
-    final dbOk = true;
 
-    // 5. Push service registration
-    String pushToken = '';
+    // 5. Real Push service probe (check gotify/push config endpoint reachability)
+    final swPush = Stopwatch()..start();
+    bool pushOk = false;
+    int pushLatencyMs = 0;
     try {
-      pushToken = await AuthController.instance.getOrCreatePushToken();
-    } catch (_) {}
-    final pushOk = pushToken.isNotEmpty;
-    final pushLatencyMs = gatewayLatencyMs > 0 ? (gatewayLatencyMs * 0.95).round() : 20;
+      final pushRes = await ApiClient.instance.get(
+        ApiEndpoints.deviceGotifyConfig,
+        timeout: const Duration(seconds: 4),
+      );
+      swPush.stop();
+      pushLatencyMs = swPush.elapsedMilliseconds;
+      pushOk = pushRes.isSuccess;
+    } catch (_) {
+      swPush.stop();
+      pushOk = false;
+    }
 
     if (!mounted) return;
 
@@ -96,23 +119,23 @@ class _NetworkDiagnosticScreenState extends State<NetworkDiagnosticScreen> {
         DiagnosticCheckDef(
           titleKey: 'diagWsTitle',
           descKey: 'diagWsDesc',
-          latency: wsConnected ? '$wsLatencyMs ms' : (gatewayOk ? 'Siap' : 'Terputus'),
-          isSuccess: wsConnected || gatewayOk,
+          latency: wsConnected ? 'Terhubung' : 'Terputus',
+          isSuccess: wsConnected,
           icon: Icons.sync_alt_rounded,
           accentColor: const Color(0xFF10B981),
         ),
         DiagnosticCheckDef(
           titleKey: 'diagWebrtcTitle',
           descKey: 'diagWebrtcDesc',
-          latency: webrtcConnected ? '$webrtcLatencyMs ms' : (gatewayOk ? 'Siap' : 'Terputus'),
-          isSuccess: webrtcConnected || gatewayOk,
+          latency: iceOk ? '$iceLatencyMs ms' : 'Gagal',
+          isSuccess: iceOk,
           icon: Icons.cell_tower_rounded,
           accentColor: const Color(0xFF6366F1),
         ),
         DiagnosticCheckDef(
           titleKey: 'diagDbTitle',
           descKey: 'diagDbDesc',
-          latency: '$dbLatencyMs ms',
+          latency: dbOk ? '$dbLatencyMs ms' : 'Error',
           isSuccess: dbOk,
           icon: Icons.memory_rounded,
           accentColor: const Color(0xFFF59E0B),
@@ -128,16 +151,23 @@ class _NetworkDiagnosticScreenState extends State<NetworkDiagnosticScreen> {
       ];
     });
 
-    LajuToast.success(context, context.tr('diagnosticDoneToast'));
+    final allPassed = _checks.every((c) => c.isSuccess);
+    if (allPassed) {
+      LajuToast.success(context, context.tr('diagnosticDoneToast'));
+    } else {
+      LajuToast.warning(context, 'Beberapa pemeriksaan jaringan gagal atau terputus');
+    }
   }
 
   void _copyReport() {
+    final allOk = _checks.isNotEmpty && _checks.every((c) => c.isSuccess);
     final buffer = StringBuffer();
     buffer.writeln('=== LAJU NETWORK DIAGNOSTIC REPORT ===');
     buffer.writeln('Time: ${_lastChecked.toIso8601String()}');
-    buffer.writeln('Status: OPTIMAL');
+    buffer.writeln('Status: ${allOk ? 'OPTIMAL' : 'DEGRADED'}');
     for (final c in _checks) {
-      buffer.writeln('- ${context.tr(c.titleKey)}: [OK] Latency ${c.latency}');
+      final tag = c.isSuccess ? 'OK' : 'FAIL';
+      buffer.writeln('- ${context.tr(c.titleKey)}: [$tag] ${c.latency}');
     }
     buffer.writeln('Security: TLS 1.3 • AES-256-GCM • Double Ratchet PQ-X3DH');
     Clipboard.setData(ClipboardData(text: buffer.toString()));
@@ -181,69 +211,75 @@ class _NetworkDiagnosticScreenState extends State<NetworkDiagnosticScreen> {
           padding: const EdgeInsets.fromLTRB(14, 12, 14, 40),
           children: [
             // Overall Status Glass Hero Card
-            LajuGlassCard(
-              padding: const EdgeInsets.all(18),
-              borderRadius: 20,
-              blurSigma: 16,
-              child: Row(
-                children: [
-                  Container(
-                    width: 52,
-                    height: 52,
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF16A34A).withValues(alpha: 0.15),
-                      shape: BoxShape.circle,
-                      border: Border.all(
-                        color: const Color(0xFF22C55E),
-                        width: 2,
+            Builder(builder: (context) {
+              final allOk = _checks.isNotEmpty && _checks.every((c) => c.isSuccess);
+              final statusColor = allOk ? const Color(0xFF22C55E) : const Color(0xFFEF4444);
+              return LajuGlassCard(
+                padding: const EdgeInsets.all(18),
+                borderRadius: 20,
+                blurSigma: 16,
+                child: Row(
+                  children: [
+                    Container(
+                      width: 52,
+                      height: 52,
+                      decoration: BoxDecoration(
+                        color: statusColor.withValues(alpha: 0.15),
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: statusColor,
+                          width: 2,
+                        ),
+                      ),
+                      child: Icon(
+                        allOk ? Icons.check_circle_rounded : Icons.warning_amber_rounded,
+                        color: statusColor,
+                        size: 32,
                       ),
                     ),
-                    child: const Icon(
-                      Icons.check_circle_rounded,
-                      color: Color(0xFF22C55E),
-                      size: 32,
+                    const SizedBox(width: 16),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            allOk ? context.tr('diagnosticOptimal') : 'Gangguan Koneksi Terdeteksi',
+                            style: TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w800,
+                              color: isDark ? Colors.white : const Color(0xFF0F172A),
+                            ),
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            allOk
+                                ? context.tr('diagnosticLatencyAvg')
+                                : '${_checks.where((c) => c.isSuccess).length}/${_checks.length} komponen aktif',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: isDark
+                                  ? AppColors.darkTextSecondary
+                                  : const Color(0xFF64748B),
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '${context.tr('diagnosticLastChecked')} ${_lastChecked.hour.toString().padLeft(2, '0')}:${_lastChecked.minute.toString().padLeft(2, '0')}:${_lastChecked.second.toString().padLeft(2, '0')}',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: isDark
+                                  ? AppColors.primary
+                                  : AppColors.primaryDark,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                  const SizedBox(width: 16),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          context.tr('diagnosticOptimal'),
-                          style: TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w800,
-                            color: isDark ? Colors.white : const Color(0xFF0F172A),
-                          ),
-                        ),
-                        const SizedBox(height: 3),
-                        Text(
-                          context.tr('diagnosticLatencyAvg'),
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            color: isDark
-                                ? AppColors.darkTextSecondary
-                                : const Color(0xFF64748B),
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          '${context.tr('diagnosticLastChecked')} ${_lastChecked.hour.toString().padLeft(2, '0')}:${_lastChecked.minute.toString().padLeft(2, '0')}:${_lastChecked.second.toString().padLeft(2, '0')}',
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: isDark
-                                ? AppColors.primary
-                                : AppColors.primaryDark,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
+                  ],
+                ),
+              );
+            }),
 
             const SizedBox(height: 18),
 
@@ -329,18 +365,20 @@ class _NetworkDiagnosticScreenState extends State<NetworkDiagnosticScreen> {
                           padding: const EdgeInsets.symmetric(
                               horizontal: 8, vertical: 2),
                           decoration: BoxDecoration(
-                            color: const Color(0xFF22C55E).withValues(alpha: 0.15),
+                            color: (item.isSuccess ? const Color(0xFF22C55E) : const Color(0xFFEF4444))
+                                .withValues(alpha: 0.15),
                             borderRadius: BorderRadius.circular(8),
                             border: Border.all(
-                              color: const Color(0xFF22C55E).withValues(alpha: 0.3),
+                              color: (item.isSuccess ? const Color(0xFF22C55E) : const Color(0xFFEF4444))
+                                  .withValues(alpha: 0.3),
                             ),
                           ),
                           child: Text(
-                            context.tr('diagnosticActive'),
-                            style: const TextStyle(
+                            item.isSuccess ? context.tr('diagnosticActive') : 'Gagal',
+                            style: TextStyle(
                               fontSize: 10.5,
                               fontWeight: FontWeight.w800,
-                              color: Color(0xFF16A34A),
+                              color: item.isSuccess ? const Color(0xFF16A34A) : const Color(0xFFDC2626),
                             ),
                           ),
                         ),

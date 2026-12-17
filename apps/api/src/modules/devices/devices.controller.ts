@@ -215,6 +215,15 @@ export class DevicesController implements OnModuleDestroy {
     return this.devicesService.listDevices(userId);
   }
 
+  @Post('link/approve')
+  @UseGuards(JwtAuthGuard)
+  approveLinkedDevice(
+    @CurrentUser('userId') userId: string,
+    @Body() body: { qrPayload: string; deviceName?: string; platform?: string }
+  ) {
+    return this.devicesService.approveLinkedDeviceQr(userId, body);
+  }
+
   @Post(':id/revoke')
   @UseGuards(JwtAuthGuard)
   revoke(

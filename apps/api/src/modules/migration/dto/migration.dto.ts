@@ -40,6 +40,10 @@ export class VerifySasDto {
   @IsString()
   @IsOptional()
   signature?: string;
+
+  @IsString()
+  @IsOptional()
+  encryptedIdentityPayload?: string;
 }
 
 export class CommitMigrationDto {

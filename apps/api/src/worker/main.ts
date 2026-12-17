@@ -101,6 +101,179 @@ async function processOutboxBatch(): Promise<number> {
   }
 }
 
+async function processDueScheduledMessages(): Promise<number> {
+  try {
+    const now = new Date();
+    const stuckCutoff = new Date(now.getTime() - 2 * 60 * 1000);
+    await (prisma as any).scheduledMessage
+      ?.updateMany({
+        where: { status: 'PROCESSING', updatedAt: { lt: stuckCutoff } },
+        data: { status: 'PENDING' },
+      })
+      .catch(() => {});
+
+    const due = await (prisma as any).scheduledMessage?.findMany({
+      where: { status: 'PENDING', scheduledAt: { lte: now } },
+      orderBy: { scheduledAt: 'asc' },
+      take: 25,
+    });
+
+    if (!Array.isArray(due) || due.length === 0) return 0;
+
+    let sentCount = 0;
+    for (const record of due) {
+      const claimed = await (prisma as any).scheduledMessage.updateMany({
+        where: { id: record.id, status: 'PENDING' },
+        data: { status: 'PROCESSING' },
+      });
+      if (!claimed || claimed.count === 0) continue;
+
+      try {
+        const member = await prisma.conversationMember.findFirst({
+          where: { conversationId: record.conversationId, userId: record.senderUserId, leftAt: null },
+        });
+        if (!member) {
+          await (prisma as any).scheduledMessage.update({
+            where: { id: record.id },
+            data: { status: 'FAILED', errorMessage: 'Sender is no longer a member of this conversation' },
+          });
+          continue;
+        }
+
+        const existingMsg = await prisma.message.findUnique({
+          where: {
+            senderDeviceId_clientMessageId: {
+              senderDeviceId: record.senderDeviceId,
+              clientMessageId: record.clientMessageId,
+            },
+          },
+        });
+
+        let createdMessage = existingMsg;
+        if (!createdMessage) {
+          const expiresAt =
+            record.expiresInSeconds && record.expiresInSeconds > 0
+              ? new Date(Date.now() + record.expiresInSeconds * 1000)
+              : null;
+
+          createdMessage = await prisma.$transaction(async (tx) => {
+            const msg = await tx.message.create({
+              data: {
+                conversationId: record.conversationId,
+                senderUserId: record.senderUserId,
+                senderDeviceId: record.senderDeviceId,
+                clientMessageId: record.clientMessageId,
+                ciphertext: record.ciphertext,
+                nonce: record.nonce,
+                messageType: record.messageType || 'TEXT',
+                state: 'SENT',
+                expiresAt,
+              },
+            });
+            await tx.conversationEvent.create({
+              data: {
+                conversationId: record.conversationId,
+                eventType: 'MESSAGE_CREATED',
+                payload: JSON.stringify({
+                  messageId: msg.id,
+                  sequence: msg.sequence,
+                  senderUserId: record.senderUserId,
+                  senderDeviceId: record.senderDeviceId,
+                  messageType: msg.messageType,
+                  createdAt: msg.createdAt,
+                }),
+              },
+            });
+            await tx.conversation.update({
+              where: { id: record.conversationId },
+              data: { updatedAt: new Date() },
+            });
+            return msg;
+          });
+        }
+
+        await (prisma as any).scheduledMessage.update({
+          where: { id: record.id },
+          data: {
+            status: 'SENT',
+            sentMessageId: createdMessage.id,
+            sentAt: new Date(),
+            errorMessage: null,
+          },
+        });
+
+        // Broadcast real-time NEW_MESSAGE / MESSAGE_SYNC / SCHEDULED_MESSAGE_SENT via Redis
+        const [sender, recipientMembers] = await Promise.all([
+          prisma.user.findUnique({ where: { id: record.senderUserId }, select: { username: true } }),
+          prisma.conversationMember.findMany({
+            where: { conversationId: record.conversationId, userId: { not: record.senderUserId }, leftAt: null },
+            select: { userId: true, conversation: { select: { type: true } } },
+          }),
+        ]);
+        const senderName = sender?.username || 'Seseorang';
+        const isGroup = (recipientMembers[0] as any)?.conversation?.type === 'GROUP';
+        const preview =
+          createdMessage.messageType === 'TEXT'
+            ? 'Pesan baru'
+            : `Mengirim ${createdMessage.messageType.toLowerCase()}`;
+
+        const msgPayload = {
+          type: 'NEW_MESSAGE',
+          conversationId: record.conversationId,
+          isGroup,
+          senderName,
+          preview,
+          messageId: createdMessage.id,
+          message: {
+            id: createdMessage.id,
+            conversationId: record.conversationId,
+            senderUserId: createdMessage.senderUserId,
+            senderDeviceId: createdMessage.senderDeviceId,
+            ciphertext: createdMessage.ciphertext,
+            nonce: createdMessage.nonce,
+            messageType: createdMessage.messageType,
+            state: createdMessage.state,
+            createdAt: createdMessage.createdAt,
+            sequence: createdMessage.sequence,
+            senderUser: { id: record.senderUserId, username: senderName },
+          },
+        };
+
+        await redis
+          .publish(`user:${record.senderUserId}`, JSON.stringify({ ...msgPayload, type: 'MESSAGE_SYNC', isSilent: true }))
+          .catch(() => {});
+        await redis
+          .publish(
+            `user:${record.senderUserId}`,
+            JSON.stringify({
+              type: 'SCHEDULED_MESSAGE_SENT',
+              scheduledMessageId: record.id,
+              conversationId: record.conversationId,
+              messageId: createdMessage.id,
+            })
+          )
+          .catch(() => {});
+        for (const m of recipientMembers) {
+          await redis.publish(`user:${m.userId}`, JSON.stringify(msgPayload)).catch(() => {});
+        }
+        sentCount++;
+      } catch (err: any) {
+        logger.error(`Failed to dispatch scheduled message ${record.id}: ${err?.message || err}`);
+        await (prisma as any).scheduledMessage
+          .update({
+            where: { id: record.id },
+            data: { status: 'FAILED', errorMessage: (err?.message || 'Error').substring(0, 500) },
+          })
+          .catch(() => {});
+      }
+    }
+    return sentCount;
+  } catch (err: any) {
+    logger.warn(`Scheduled message worker error: ${err?.message || err}`);
+    return 0;
+  }
+}
+
 async function runPeriodicCleanup() {
   const now = Date.now();
   if (now - lastCleanupAt < CLEANUP_INTERVAL_MS) return;
@@ -181,9 +354,10 @@ async function startWorker() {
 
   while (isRunning) {
     const processedCount = await processOutboxBatch();
+    const scheduledCount = await processDueScheduledMessages();
     await runPeriodicCleanup();
 
-    if (processedCount > 0) {
+    if (processedCount > 0 || scheduledCount > 0) {
       idleDelayMs = 100;
     } else {
       // Adaptive idle backoff (1s -> 2s -> 5s) to eliminate unnecessary DB polling load

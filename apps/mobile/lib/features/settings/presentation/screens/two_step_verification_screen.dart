@@ -185,14 +185,21 @@ class _TwoStepVerificationScreenState extends State<TwoStepVerificationScreen> {
                             if (confirmPinInput.length == 6) {
                               if (confirmPinInput == newPinInput) {
                                 Future.delayed(const Duration(milliseconds: 200), () async {
-                                  await AccountController.instance.setTwoStepVerification(
+                                  final synced = await AccountController.instance.setTwoStepVerification(
                                     true,
                                     pin: confirmPinInput,
                                   );
                                   await AppLockController.instance.setPinCode(confirmPinInput);
                                   if (mounted && sheetCtx.mounted && context.mounted) {
                                     Navigator.pop(sheetCtx);
-                                    LajuToast.success(context, context.tr('pinUpdated'));
+                                    if (synced) {
+                                      LajuToast.success(context, context.tr('pinUpdated'));
+                                    } else {
+                                      LajuToast.warning(
+                                        context,
+                                        'PIN disimpan di perangkat, tetapi sinkronisasi ke server gagal.',
+                                      );
+                                    }
                                   }
                                 });
                               } else {

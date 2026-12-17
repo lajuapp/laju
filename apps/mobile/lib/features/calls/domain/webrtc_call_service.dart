@@ -19,6 +19,17 @@ class WebRTCCallService {
   String? _currentCallId;
   String? _remoteUserId;
   bool _isInitiator = false;
+  bool _isGroupMode = false;
+  bool useLessDataForCalls = false;
+
+  // Multi-peer Full-Mesh WebRTC state (used when _isGroupMode == true)
+  final Map<String, RTCPeerConnection> _groupPeerConnections = {};
+  final Map<String, MediaStream> _groupRemoteStreams = {};
+  final Map<String, RTCVideoRenderer> _groupRemoteRenderers = {};
+  final Map<String, List<RTCIceCandidate>> _groupPendingCandidates = {};
+  final Map<String, bool> _groupHasRemoteDesc = {};
+  final Map<String, bool> _groupRemoteVideoEnabled = {};
+  final Map<String, RTCPeerConnectionState> _groupPeerStates = {};
 
   // WebRTC
   RTCPeerConnection? _peerConnection;
@@ -49,6 +60,21 @@ class WebRTCCallService {
   Function(String errorMsg)? onError;
   Function(Map<String, dynamic> event)? onSignalingEvent;
   Function(bool enabled, bool upgradeRequest)? onRemoteVideoStateChanged;
+  Function(String peerId, RTCVideoRenderer renderer, bool hasVideo)? onGroupPeerStreamReady;
+  Function(String peerId, RTCPeerConnectionState state)? onGroupPeerStateChanged;
+
+  RTCVideoRenderer? remoteRendererForPeer(String peerId) => _groupRemoteRenderers[peerId];
+  bool isPeerVideoReady(String peerId) {
+    final renderer = _groupRemoteRenderers[peerId];
+    final stream = _groupRemoteStreams[peerId];
+    return renderer != null &&
+        renderer.srcObject != null &&
+        stream != null &&
+        stream.getVideoTracks().isNotEmpty &&
+        (_groupRemoteVideoEnabled[peerId] ?? false);
+  }
+  bool isPeerConnected(String peerId) =>
+      _groupPeerStates[peerId] == RTCPeerConnectionState.RTCPeerConnectionStateConnected;
 
   bool get isConnected => _wsConnected;
   bool get hasPeerConnection => _peerConnection != null;
@@ -120,12 +146,14 @@ class WebRTCCallService {
     required String callId,
     required bool isInitiator,
     String? remoteUserId,
+    bool isGroup = false,
   }) async {
     _currentCallId = callId;
     _isInitiator = isInitiator;
     _remoteUserId = remoteUserId;
+    _isGroupMode = isGroup;
     await _connectWebSocket();
-    if (_isInitiator && _peerConnection != null) {
+    if (!_isGroupMode && _isInitiator && _peerConnection != null) {
       ensureOfferCreatedAndSent();
     }
   }
@@ -145,6 +173,7 @@ class WebRTCCallService {
       _ws = await WebSocket.connect(
         wsUrl,
         headers: {'Authorization': 'Bearer $token'},
+        customClient: ApiClient.instance.createHttpClient(timeout: const Duration(seconds: 8)),
       ).timeout(const Duration(seconds: 8));
       _wsConnected = true;
       debugPrint('[WebRTC] Signaling WebSocket connected');
@@ -186,16 +215,35 @@ class WebRTCCallService {
 
       switch (type) {
         case 'CONNECTED':
+          if (!_isGroupMode && _isInitiator) {
+            ensureOfferCreatedAndSent(forceResend: true);
+          }
+          break;
+
         case 'PEER_JOINED':
         case 'CALL_ACCEPTED':
-          if (_isInitiator) {
+          final peerId = (data['userId'] ?? data['participantId'])?.toString();
+          final myId = ApiClient.instance.userId;
+          if (_isGroupMode && peerId != null && peerId.isNotEmpty && peerId != myId) {
+            unawaited(_createAndSendGroupOffer(peerId));
+          } else if (!_isGroupMode && _isInitiator) {
             ensureOfferCreatedAndSent(forceResend: true);
+          }
+          break;
+
+        case 'PEER_LEFT':
+        case 'CALL_PARTICIPANT_REJECTED':
+          final leftPeerId = (data['userId'] ?? data['participantId'])?.toString();
+          if (_isGroupMode && leftPeerId != null && leftPeerId.isNotEmpty) {
+            unawaited(_disposeGroupPeer(leftPeerId));
           }
           break;
 
         case 'CALL_ENDED':
         case 'CALL_REJECTED':
-          onCallEnded?.call();
+          if (!_isGroupMode || type == 'CALL_ENDED') {
+            onCallEnded?.call();
+          }
           break;
 
         case 'RESTART_ICE':
@@ -340,6 +388,52 @@ class WebRTCCallService {
       return;
     }
 
+    // If this signal is targeted to another specific user in a group mesh, ignore it
+    final targetUserId = payload['targetUserId']?.toString() ?? data['targetUserId']?.toString();
+    if (_isGroupMode &&
+        targetUserId != null &&
+        targetUserId.isNotEmpty &&
+        myUserId != null &&
+        myUserId.isNotEmpty &&
+        targetUserId != myUserId) {
+      return;
+    }
+
+    // Group full-mesh signaling routing (keyed by fromUserId)
+    if (_isGroupMode && fromUserId != null && fromUserId.isNotEmpty) {
+      if (type == 'VIDEO_STATE_CHANGED') {
+        final inner = payload['payload'] is Map
+            ? Map<String, dynamic>.from(payload['payload'] as Map)
+            : payload;
+        final enabled = inner['videoEnabled'] == true;
+        _groupRemoteVideoEnabled[fromUserId] = enabled;
+        final r = _groupRemoteRenderers[fromUserId];
+        if (r != null) {
+          onGroupPeerStreamReady?.call(fromUserId, r, enabled);
+        }
+        return;
+      }
+      final meshSigKey = 'mesh-$fromUserId-$type-${json.encode(payload['sdp'] ?? payload['candidate'] ?? '')}';
+      if (_processedSignalKeys.contains(meshSigKey)) return;
+      _processedSignalKeys.add(meshSigKey);
+      if (type == 'WEBRTC_OFFER' && payload['sdp'] != null) {
+        final sdpMap = payload['sdp'] is Map ? payload['sdp'] : json.decode(payload['sdp'].toString());
+        unawaited(_handleGroupRemoteOffer(fromUserId, RTCSessionDescription(sdpMap['sdp'], sdpMap['type'])));
+        return;
+      } else if (type == 'WEBRTC_ANSWER' && payload['sdp'] != null) {
+        final sdpMap = payload['sdp'] is Map ? payload['sdp'] : json.decode(payload['sdp'].toString());
+        unawaited(_handleGroupRemoteAnswer(fromUserId, RTCSessionDescription(sdpMap['sdp'], sdpMap['type'])));
+        return;
+      } else if (type == 'ICE_CANDIDATE' && payload['candidate'] != null) {
+        final cMap = payload['candidate'] is Map ? payload['candidate'] : json.decode(payload['candidate'].toString());
+        unawaited(_handleGroupRemoteIceCandidate(
+          fromUserId,
+          RTCIceCandidate(cMap['candidate'], cMap['sdpMid'], cMap['sdpMLineIndex']),
+        ));
+        return;
+      }
+    }
+
     // Handle control events (e.g., VIDEO_STATE_CHANGED) with seq/ts deduplication
     if (type == 'VIDEO_STATE_CHANGED') {
       final inner = payload['payload'] is Map
@@ -468,9 +562,9 @@ class WebRTCCallService {
               'optional': [
                 {'minWidth': '320'},
                 {'minHeight': '240'},
-                {'maxWidth': '1280'},
-                {'maxHeight': '720'},
-                {'maxFrameRate': '30'},
+                {'maxWidth': useLessDataForCalls ? '640' : '1280'},
+                {'maxHeight': useLessDataForCalls ? '360' : '720'},
+                {'maxFrameRate': useLessDataForCalls ? '15' : '30'},
               ],
             } : false,
           };
@@ -620,7 +714,8 @@ class WebRTCCallService {
           updated = '$updated;usedtx=1';
         }
         if (!updated.contains('maxaveragebitrate=')) {
-          updated = '$updated;maxaveragebitrate=32000';
+          final maxBitrate = useLessDataForCalls ? '16000' : '32000';
+          updated = '$updated;maxaveragebitrate=$maxBitrate';
         }
         return updated;
       },
@@ -1038,6 +1133,183 @@ class WebRTCCallService {
     Helper.setSpeakerphoneOn(speaker);
   }
 
+  // ── Multi-Peer Full-Mesh Helpers (Group Calls) ───────────────────────────
+
+  Future<RTCPeerConnection> _getOrCreateGroupPeer(String peerId) async {
+    final existing = _groupPeerConnections[peerId];
+    if (existing != null) return existing;
+
+    final iceConfig = await _resolveIceConfiguration();
+    final pc = await createPeerConnection(iceConfig);
+    _groupPeerConnections[peerId] = pc;
+    _groupHasRemoteDesc[peerId] = false;
+    _groupPendingCandidates[peerId] = [];
+
+    final renderer = RTCVideoRenderer();
+    await renderer.initialize();
+    _groupRemoteRenderers[peerId] = renderer;
+
+    if (_localStream != null) {
+      for (final track in _localStream!.getTracks()) {
+        await pc.addTrack(track, _localStream!);
+      }
+    }
+
+    pc.onTrack = (RTCTrackEvent event) async {
+      MediaStream? stream = event.streams.isNotEmpty
+          ? event.streams.first
+          : _groupRemoteStreams[peerId];
+      stream ??= await createLocalMediaStream('remote_$peerId');
+      if (!stream.getTracks().any((t) => t.id == event.track.id)) {
+        await stream.addTrack(event.track);
+      }
+      _groupRemoteStreams[peerId] = stream;
+      if (event.track.kind == 'video') {
+        _groupRemoteVideoEnabled[peerId] = true;
+      }
+      final r = _groupRemoteRenderers[peerId];
+      if (r != null) {
+        r.srcObject = null;
+        r.srcObject = stream;
+        onGroupPeerStreamReady?.call(peerId, r, _groupRemoteVideoEnabled[peerId] ?? false);
+      }
+      onCallConnected?.call();
+    };
+
+    pc.onIceCandidate = (RTCIceCandidate candidate) {
+      if (candidate.candidate != null) {
+        _sendSignal('ice_candidate', {
+          'callId': _currentCallId,
+          'targetUserId': peerId,
+          'candidate': {
+            'candidate': candidate.candidate,
+            'sdpMid': candidate.sdpMid,
+            'sdpMLineIndex': candidate.sdpMLineIndex,
+          },
+        });
+      }
+    };
+
+    pc.onConnectionState = (RTCPeerConnectionState state) {
+      _groupPeerStates[peerId] = state;
+      onGroupPeerStateChanged?.call(peerId, state);
+      if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
+        connectionStateNotifier.value = state;
+        onCallConnected?.call();
+      }
+    };
+
+    return pc;
+  }
+
+  Future<void> _createAndSendGroupOffer(String peerId) async {
+    try {
+      final pc = await _getOrCreateGroupPeer(peerId);
+      final offer = await pc.createOffer(_offerConstraints);
+      final optSdp = _optimizeSdp(offer.sdp ?? '');
+      final finalOffer = RTCSessionDescription(optSdp, offer.type);
+      await pc.setLocalDescription(finalOffer);
+      _sendSignal('webrtc_offer', {
+        'callId': _currentCallId,
+        'targetUserId': peerId,
+        'sdp': {'sdp': finalOffer.sdp, 'type': finalOffer.type},
+      });
+    } catch (e) {
+      debugPrint('[WebRTC][Mesh] createOffer error for $peerId: $e');
+    }
+  }
+
+  Future<void> _handleGroupRemoteOffer(String peerId, RTCSessionDescription offer) async {
+    try {
+      final pc = await _getOrCreateGroupPeer(peerId);
+      await pc.setRemoteDescription(offer);
+      _groupHasRemoteDesc[peerId] = true;
+      final queued = _groupPendingCandidates[peerId] ?? const [];
+      for (final c in queued) {
+        await pc.addCandidate(c).catchError((_) {});
+      }
+      _groupPendingCandidates[peerId]?.clear();
+      final answer = await pc.createAnswer(_offerConstraints);
+      final optSdp = _optimizeSdp(answer.sdp ?? '');
+      final finalAnswer = RTCSessionDescription(optSdp, answer.type);
+      await pc.setLocalDescription(finalAnswer);
+      _sendSignal('webrtc_answer', {
+        'callId': _currentCallId,
+        'targetUserId': peerId,
+        'sdp': {'sdp': finalAnswer.sdp, 'type': finalAnswer.type},
+      });
+    } catch (e) {
+      debugPrint('[WebRTC][Mesh] handleOffer error for $peerId: $e');
+    }
+  }
+
+  Future<void> _handleGroupRemoteAnswer(String peerId, RTCSessionDescription answer) async {
+    final pc = _groupPeerConnections[peerId];
+    if (pc == null) return;
+    try {
+      await pc.setRemoteDescription(answer);
+      _groupHasRemoteDesc[peerId] = true;
+      final queued = _groupPendingCandidates[peerId] ?? const [];
+      for (final c in queued) {
+        await pc.addCandidate(c).catchError((_) {});
+      }
+      _groupPendingCandidates[peerId]?.clear();
+    } catch (e) {
+      debugPrint('[WebRTC][Mesh] handleAnswer error for $peerId: $e');
+    }
+  }
+
+  Future<void> _handleGroupRemoteIceCandidate(String peerId, RTCIceCandidate candidate) async {
+    final pc = _groupPeerConnections[peerId];
+    if (pc == null || !(_groupHasRemoteDesc[peerId] ?? false)) {
+      _groupPendingCandidates.putIfAbsent(peerId, () => []).add(candidate);
+      return;
+    }
+    try {
+      await pc.addCandidate(candidate);
+    } catch (_) {}
+  }
+
+  Future<void> _disposeGroupPeer(String peerId) async {
+    try {
+      await _groupPeerConnections.remove(peerId)?.close();
+    } catch (_) {}
+    try {
+      await _groupRemoteStreams.remove(peerId)?.dispose();
+    } catch (_) {}
+    try {
+      await _groupRemoteRenderers.remove(peerId)?.dispose();
+    } catch (_) {}
+    _groupPendingCandidates.remove(peerId);
+    _groupHasRemoteDesc.remove(peerId);
+    _groupRemoteVideoEnabled.remove(peerId);
+    _groupPeerStates.remove(peerId);
+  }
+
+  /// Queries real WebRTC transport stats (bytesSent + bytesReceived) across active peer connections.
+  Future<({int bytesSent, int bytesReceived})> getTransferredBytes() async {
+    int sent = 0;
+    int received = 0;
+    final pcs = <RTCPeerConnection>[
+      if (_peerConnection != null) _peerConnection!,
+      ..._groupPeerConnections.values,
+    ];
+    for (final pc in pcs) {
+      try {
+        final reports = await pc.getStats();
+        for (final report in reports) {
+          final v = report.values;
+          if (report.type == 'outbound-rtp') {
+            sent += int.tryParse('${v['bytesSent'] ?? 0}') ?? 0;
+          } else if (report.type == 'inbound-rtp') {
+            received += int.tryParse('${v['bytesReceived'] ?? 0}') ?? 0;
+          }
+        }
+      } catch (_) {}
+    }
+    return (bytesSent: sent, bytesReceived: received);
+  }
+
   // ── Cleanup ───────────────────────────────────────────────────────────────
 
   Future<void> dispose() async {
@@ -1047,6 +1319,7 @@ class WebRTCCallService {
     _wsConnected = false;
     _currentCallId = null;
     _remoteUserId = null;
+    _isGroupMode = false;
     _hasRemoteDescription = false;
     _pendingIceCandidates.clear();
     _processedSignalKeys.clear();
@@ -1061,6 +1334,10 @@ class WebRTCCallService {
     _lastProcessedAnswerSdp = null;
     _localDescription = null;
     _pendingRemoteOffer = null;
+
+    for (final peerId in List<String>.from(_groupPeerConnections.keys)) {
+      await _disposeGroupPeer(peerId);
+    }
 
     try {
       await _ws?.close();

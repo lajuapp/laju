@@ -63,6 +63,9 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
     ChatWebSocketService.instance.onCallIncoming = (_) {
       checkForIncomingCalls();
     };
+    ChatWebSocketService.instance.onCallEnded = (payload) {
+      _handleRemoteCallTerminated(payload);
+    };
   }
   static final CallSessionController instance = CallSessionController._();
 
@@ -316,6 +319,7 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
     required List<String> initialParticipants,
     required bool isVideo,
     String? conversationId,
+    List<String>? participantUserIds,
   }) async {
     _stopCallAudio();
     _playCallTone('stop');
@@ -369,13 +373,20 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
       debugPrint('[CallSessionController] Group call local media init error: $e');
     });
 
-    if (conversationId != null && conversationId.isNotEmpty) {
-      _dispatchGroupCallToBackend(conversationId, isVideo: effectiveIsVideo);
+    _contactUserId = conversationId;
+    if ((conversationId != null && conversationId.isNotEmpty) ||
+        (participantUserIds != null && participantUserIds.isNotEmpty)) {
+      _dispatchGroupCallToBackend(
+        conversationId,
+        isVideo: effectiveIsVideo,
+        participantUserIds: participantUserIds,
+        groupName: groupName,
+      );
     } else {
-      // Connect to WebRTC signaling gateway for group call room
       WebRTCCallService.instance.connectSignaling(
         callId: _callId!,
         isInitiator: true,
+        isGroup: true,
       );
     }
 
@@ -753,6 +764,8 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
     _systemNotifChannel.invokeMethod('setLockscreenActive', {'active': false}).catchError((_) {});
 
     if (curCallId != null) {
+      _handledCallIds.add(curCallId);
+      _systemNotifChannel.invokeMethod('markCallHandled', {'callId': curCallId}).catchError((_) {});
       _dispatchEndCallToBackend(curCallId);
     }
   }
@@ -783,14 +796,18 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
         avatarUrl: resolvedAvatar,
         isVideo: _isVideo,
         isOutgoing: _isOutgoing,
+        isGroup: _isGroup,
         status: status,
         durationSeconds: duration ?? _durationSeconds,
         timestamp: DateTime.now().millisecondsSinceEpoch,
       );
 
+      final rtcBytes = await WebRTCCallService.instance.getTransferredBytes();
       DataStorageController.instance.recordCallStats(
         durationSeconds: duration ?? _durationSeconds,
         isVideo: _isVideo,
+        actualBytesSent: rtcBytes.bytesSent,
+        actualBytesReceived: rtcBytes.bytesReceived,
       );
     } catch (e) {
       debugPrint('[CallSessionController] insertCallLog error: $e');
@@ -836,13 +853,20 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
     } catch (_) {}
   }
 
-  void _dispatchGroupCallToBackend(String conversationId, {bool isVideo = false}) async {
+  void _dispatchGroupCallToBackend(
+    String? conversationId, {
+    bool isVideo = false,
+    List<String>? participantUserIds,
+    String? groupName,
+  }) async {
     try {
       if (ApiClient.instance.authToken != null) {
         final resp = await ApiClient.instance.post(
           ApiEndpoints.callGroup,
           body: {
-            'conversationId': conversationId,
+            if (conversationId != null && conversationId.isNotEmpty) 'conversationId': conversationId,
+            if (participantUserIds != null && participantUserIds.isNotEmpty) 'participantUserIds': participantUserIds,
+            if (groupName != null && groupName.isNotEmpty) 'groupName': groupName,
             'isVideo': isVideo,
           },
         );
@@ -854,20 +878,26 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
           WebRTCCallService.instance.connectSignaling(
             callId: realId,
             isInitiator: true,
-          ).catchError((_) {});
-        } else {
-          WebRTCCallService.instance.connectSignaling(
-            callId: _callId!,
-            isInitiator: true,
+            isGroup: true,
           ).catchError((_) {});
         }
       }
-    } catch (e) {
-      debugPrint('[CallSessionController] _dispatchGroupCallToBackend error: $e');
-      WebRTCCallService.instance.connectSignaling(
-        callId: _callId!,
-        isInitiator: true,
-      ).catchError((_) {});
+    } catch (_) {}
+  }
+
+  Future<bool> inviteParticipantToGroupCall(String targetUserIdOrUsername) async {
+    final cid = _callId;
+    if (cid == null || cid.startsWith('group-') || cid.startsWith('call-')) {
+      return false;
+    }
+    try {
+      final resp = await ApiClient.instance.post(
+        ApiEndpoints.callInvite(cid),
+        body: {'targetUserId': targetUserIdOrUsername},
+      );
+      return resp.isSuccess;
+    } catch (_) {
+      return false;
     }
   }
 
@@ -1144,6 +1174,7 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
     required String? conversationId,
     required bool isVideo,
     String? callerName,
+    bool pushActiveScreen = true,
   }) async {
     _cancelRingingTimeoutTimer();
     LajuSoundService.stopRingtone();
@@ -1208,6 +1239,7 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
     WebRTCCallService.instance.connectSignaling(
       callId: incomingCallId,
       isInitiator: false,
+      isGroup: true,
     ).catchError((_) {});
 
     notifyListeners();
@@ -1216,17 +1248,19 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
       await ApiClient.instance.post(ApiEndpoints.callAccept(incomingCallId));
     } catch (_) {}
 
-    AppNavigation.navigatorKey.currentState?.push(
-      MaterialPageRoute(
-        builder: (_) => ActiveGroupCallScreen(
-          groupName: groupName,
-          initialParticipants: callerName != null ? [callerName] : [],
-          isVideo: effectiveIsVideo,
-          conversationId: conversationId,
-          returnToCallsScreen: false,
+    if (pushActiveScreen) {
+      AppNavigation.navigatorKey.currentState?.push(
+        MaterialPageRoute(
+          builder: (_) => ActiveGroupCallScreen(
+            groupName: groupName,
+            initialParticipants: callerName != null ? [callerName] : [],
+            isVideo: effectiveIsVideo,
+            conversationId: conversationId,
+            returnToCallsScreen: false,
+          ),
         ),
-      ),
-    );
+      );
+    }
   }
 
   Future<void> answerIncomingCall(
@@ -1236,6 +1270,7 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
     String? callerId,
     String? callerPhone,
     String? avatarUrl,
+    bool pushActiveScreen = true,
   }) async {
     _cancelRingingTimeoutTimer();
     LajuSoundService.stopRingtone();
@@ -1313,18 +1348,100 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
       await ApiClient.instance.post(ApiEndpoints.callAccept(incomingCallId));
     } catch (_) {}
 
-    AppNavigation.navigatorKey.currentState?.push(
-      MaterialPageRoute(
-        builder: (_) => ActiveCallScreen(
-          contactName: callerName,
-          isVideo: effectiveIsVideo,
-          calleeUserId: callerId,
-          contactPhone: callerPhone,
-          avatarUrl: _avatarUrl,
-          returnToCallsScreen: false,
+    if (pushActiveScreen) {
+      AppNavigation.navigatorKey.currentState?.push(
+        MaterialPageRoute(
+          builder: (_) => ActiveCallScreen(
+            contactName: callerName,
+            isVideo: effectiveIsVideo,
+            calleeUserId: callerId,
+            contactPhone: callerPhone,
+            avatarUrl: _avatarUrl,
+            returnToCallsScreen: false,
+          ),
         ),
-      ),
-    );
+      );
+    }
+  }
+
+  void _handleRemoteCallTerminated(Map<dynamic, dynamic> payload) {
+    final terminatedCallId = (payload['callId'] ?? payload['id'])?.toString() ?? '';
+    final eventType = (payload['type'] ?? payload['action'])?.toString().toUpperCase() ?? '';
+    if (terminatedCallId.isNotEmpty) {
+      _handledCallIds.add(terminatedCallId);
+      _systemNotifChannel.invokeMethod('markCallHandled', {'callId': terminatedCallId}).catchError((_) {});
+    }
+
+    final matchesRinging = terminatedCallId.isEmpty ||
+        terminatedCallId == _lastRingingCallId ||
+        terminatedCallId == _currentIncomingCallId;
+    if (matchesRinging && !_isActive) {
+      _cancelRingingTimeoutTimer();
+      _lastRingingCallId = null;
+      _lastRingingCallerName = null;
+      _lastRingingCallerId = null;
+      _lastRingingCallerPhone = null;
+      _lastRingingCallerAvatar = null;
+      _currentIncomingCallId = null;
+      _status = eventType.contains('REJECT') ? CallStatus.rejected : CallStatus.ended;
+      AppNotificationService.instance.dismissAll();
+      LajuSoundService.stopRingtone();
+      _playCallTone('stop');
+      _systemNotifChannel.invokeMethod('cancelNotification', {'id': 9999}).catchError((_) {});
+      _systemNotifChannel.invokeMethod('setLockscreenActive', {'active': false}).catchError((_) {});
+      notifyListeners();
+      return;
+    }
+
+    if (_isActive && terminatedCallId.isNotEmpty && terminatedCallId == _callId) {
+      if (eventType.contains('REJECT') && _status != CallStatus.rejected) {
+        _status = CallStatus.rejected;
+        _playCallTone('busy');
+        notifyListeners();
+        _saveCallLog(status: 'rejected');
+        Future.delayed(const Duration(milliseconds: 1200), () {
+          if (_callId == terminatedCallId && _isActive) {
+            endCall();
+          }
+        });
+      } else {
+        endCall();
+      }
+    }
+  }
+
+  Future<bool> _verifyCallStillRingingOnBackend(String callId) async {
+    if (ApiClient.instance.authToken == null ||
+        callId.isEmpty ||
+        callId.startsWith('call-') ||
+        callId.startsWith('group-')) {
+      return true;
+    }
+    try {
+      final resp = await ApiClient.instance.get(ApiEndpoints.callById(callId));
+      if (resp.statusCode == 404) {
+        return false;
+      }
+      if (resp.isSuccess && resp.rawJson is Map) {
+        final state = (resp.rawJson['state'] as String?)?.toUpperCase() ?? '';
+        if (state == 'ENDED' || state == 'REJECTED' || state == 'CONNECTED') {
+          return false;
+        }
+        final participants = resp.rawJson['participants'] as List?;
+        final myId = ApiClient.instance.userId;
+        if (participants != null && myId != null && myId.isNotEmpty) {
+          for (final p in participants) {
+            if (p is Map && p['userId'] == myId) {
+              final pState = (p['state'] as String?)?.toUpperCase() ?? '';
+              if (pState == 'REJECTED' || pState == 'CONNECTED' || p['leftAt'] != null) {
+                return false;
+              }
+            }
+          }
+        }
+      }
+    } catch (_) {}
+    return true;
   }
 
   Future<void> declineIncomingCall(
@@ -1340,11 +1457,15 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
     _status = CallStatus.idle;
     _declinedCallId = incomingCallId;
     _handledCallIds.add(incomingCallId);
+    if (_currentIncomingCallId == incomingCallId) {
+      _currentIncomingCallId = null;
+    }
     _lastRingingCallId = null;
     _lastRingingCallerName = null;
     _lastRingingCallerId = null;
     _lastRingingCallerPhone = null;
     _lastRingingCallerAvatar = null;
+    _systemNotifChannel.invokeMethod('markCallHandled', {'callId': incomingCallId}).catchError((_) {});
     _systemNotifChannel.invokeMethod('cancelNotification', {'id': 9999}).catchError((_) {});
     _systemNotifChannel.invokeMethod('cancelAll').catchError((_) {});
     _systemNotifChannel.invokeMethod('setLockscreenActive', {'active': false}).catchError((_) {});
@@ -1373,7 +1494,11 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
       timestamp: DateTime.now().millisecondsSinceEpoch,
     );
     try {
-      await ApiClient.instance.post(ApiEndpoints.callReject(incomingCallId));
+      final resp = await ApiClient.instance.post(ApiEndpoints.callReject(incomingCallId));
+      if (!resp.isSuccess) {
+        await Future.delayed(const Duration(milliseconds: 500));
+        await ApiClient.instance.post(ApiEndpoints.callReject(incomingCallId));
+      }
     } catch (_) {}
     notifyListeners();
   }
@@ -1387,9 +1512,16 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
     final callerPhone = payload['callerPhone'] as String?;
     final callerAvatar = (payload['avatarUrl'] as String?) ?? _resolveAvatar(callerId, callerPhone, callerName);
 
+    if (action == 'ended' || action == 'rejected') {
+      _handleRemoteCallTerminated({'callId': callId ?? '', 'action': action});
+      return;
+    }
+
     // If user is currently in another active call, reject incoming call as busy
     if (_isActive && _status == CallStatus.connected) {
-      if (action == 'incoming_call' && callId != null && callId != _callId) {
+      if (action == 'incoming_call' && callId != null && callId != _callId && !_handledCallIds.contains(callId)) {
+        _handledCallIds.add(callId);
+        _systemNotifChannel.invokeMethod('markCallHandled', {'callId': callId}).catchError((_) {});
         try {
           ApiClient.instance.post(ApiEndpoints.callReject(callId));
         } catch (_) {}
@@ -1398,68 +1530,7 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     if (callId != null && callId.isNotEmpty) {
-      final isForeground = WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
-      final fromSystemIntent = payload['fromSystemIntent'] == true;
-
-      if (action == 'incoming_call' && isForeground && !fromSystemIntent) {
-        _lastRingingCallId = callId;
-        _lastRingingCallerName = callerName;
-        _lastRingingCallerId = callerId;
-        _lastRingingCallerPhone = callerPhone;
-        _lastRingingCallerAvatar = callerAvatar;
-        _lastRingingIsVideo = isVideo;
-        _status = CallStatus.ringing;
-
-        _startRingingTimeoutTimer(callId, callerName: callerName, isVideo: isVideo);
-
-        AppNotificationService.instance.showIncomingCall(
-          callerName: callerName,
-          isVideo: isVideo,
-          avatarUrl: callerAvatar,
-          onAccept: () {
-            _cancelRingingTimeoutTimer();
-            answerIncomingCall(
-              callId,
-              callerName: callerName,
-              isVideo: isVideo,
-              callerId: callerId,
-              callerPhone: callerPhone,
-              avatarUrl: callerAvatar,
-            );
-          },
-          onDecline: () {
-            _cancelRingingTimeoutTimer();
-            declineIncomingCall(
-              callId,
-              callerName: callerName,
-              isVideo: isVideo,
-              callerId: callerId,
-              callerPhone: callerPhone,
-              avatarUrl: callerAvatar,
-            );
-          },
-        );
-      } else if (action == 'incoming_call') {
-        _startRingingTimeoutTimer(callId, callerName: callerName, isVideo: isVideo);
-        showIncomingCallScreen(
-          callId: callId,
-          callerName: callerName,
-          isVideo: isVideo,
-          callerId: callerId,
-          callerPhone: callerPhone,
-          avatarUrl: callerAvatar,
-        );
-      } else if (action == 'answer') {
-        _cancelRingingTimeoutTimer();
-        await answerIncomingCall(
-          callId,
-          callerName: callerName,
-          isVideo: isVideo,
-          callerId: callerId,
-          callerPhone: callerPhone,
-          avatarUrl: callerAvatar,
-        );
-      } else if (action == 'decline') {
+      if (action == 'decline') {
         _cancelRingingTimeoutTimer();
         await declineIncomingCall(
           callId,
@@ -1469,6 +1540,106 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
           callerPhone: callerPhone,
           avatarUrl: callerAvatar,
         );
+        return;
+      }
+
+      if (action == 'answer') {
+        if (_handledCallIds.contains(callId) || callId == _declinedCallId) {
+          _systemNotifChannel.invokeMethod('cancelNotification', {'id': 9999}).catchError((_) {});
+          return;
+        }
+        final stillRinging = await _verifyCallStillRingingOnBackend(callId);
+        if (!stillRinging) {
+          _handledCallIds.add(callId);
+          _systemNotifChannel.invokeMethod('markCallHandled', {'callId': callId}).catchError((_) {});
+          _systemNotifChannel.invokeMethod('cancelNotification', {'id': 9999}).catchError((_) {});
+          return;
+        }
+        _cancelRingingTimeoutTimer();
+        await answerIncomingCall(
+          callId,
+          callerName: callerName,
+          isVideo: isVideo,
+          callerId: callerId,
+          callerPhone: callerPhone,
+          avatarUrl: callerAvatar,
+        );
+        return;
+      }
+
+      if (action == 'incoming_call') {
+        // Strict deduplication: never re-show an already declined, ended, or currently ringing call
+        if (_handledCallIds.contains(callId) ||
+            callId == _declinedCallId ||
+            callId == _callId ||
+            callId == _lastRingingCallId ||
+            callId == _currentIncomingCallId) {
+          _systemNotifChannel.invokeMethod('cancelNotification', {'id': 9999}).catchError((_) {});
+          return;
+        }
+
+        // Verify with backend that the call is genuinely still active/ringing before displaying UI
+        final stillRinging = await _verifyCallStillRingingOnBackend(callId);
+        if (!stillRinging || _isActive || _handledCallIds.contains(callId) || callId == _declinedCallId) {
+          _handledCallIds.add(callId);
+          _systemNotifChannel.invokeMethod('markCallHandled', {'callId': callId}).catchError((_) {});
+          _systemNotifChannel.invokeMethod('cancelNotification', {'id': 9999}).catchError((_) {});
+          _systemNotifChannel.invokeMethod('setLockscreenActive', {'active': false}).catchError((_) {});
+          return;
+        }
+
+        final isForeground = WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+        final fromSystemIntent = payload['fromSystemIntent'] == true;
+
+        _lastRingingCallId = callId;
+        _lastRingingCallerName = callerName;
+        _lastRingingCallerId = callerId;
+        _lastRingingCallerPhone = callerPhone;
+        _lastRingingCallerAvatar = callerAvatar;
+        _lastRingingIsVideo = isVideo;
+        _status = CallStatus.ringing;
+
+        if (isForeground && !fromSystemIntent) {
+          _startRingingTimeoutTimer(callId, callerName: callerName, isVideo: isVideo);
+
+          AppNotificationService.instance.showIncomingCall(
+            callerName: callerName,
+            isVideo: isVideo,
+            avatarUrl: callerAvatar,
+            onAccept: () {
+              _cancelRingingTimeoutTimer();
+              answerIncomingCall(
+                callId,
+                callerName: callerName,
+                isVideo: isVideo,
+                callerId: callerId,
+                callerPhone: callerPhone,
+                avatarUrl: callerAvatar,
+              );
+            },
+            onDecline: () {
+              _cancelRingingTimeoutTimer();
+              declineIncomingCall(
+                callId,
+                callerName: callerName,
+                isVideo: isVideo,
+                callerId: callerId,
+                callerPhone: callerPhone,
+                avatarUrl: callerAvatar,
+              );
+            },
+          );
+        } else {
+          _startRingingTimeoutTimer(callId, callerName: callerName, isVideo: isVideo);
+          showIncomingCallScreen(
+            callId: callId,
+            callerName: callerName,
+            isVideo: isVideo,
+            callerId: callerId,
+            callerPhone: callerPhone,
+            avatarUrl: callerAvatar,
+          );
+        }
       }
     }
   }

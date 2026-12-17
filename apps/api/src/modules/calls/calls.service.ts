@@ -158,6 +158,20 @@ export class CallsService implements OnModuleInit, OnModuleDestroy {
         throw new ConflictException('Pengguna sedang dalam panggilan lain (Sibuk)');
       }
 
+      // 1b. Enforce block status between caller and callee
+      const blockExists = await (tx as any).blockedUser?.findFirst?.({
+        where: {
+          OR: [
+            { blockerId: callerUserId, blockedId: resolvedCalleeUserId },
+            { blockerId: resolvedCalleeUserId, blockedId: callerUserId }
+          ]
+        },
+        select: { id: true }
+      }).catch(() => null);
+      if (blockExists) {
+        throw new ForbiddenException('Tidak dapat memanggil kontak yang diblokir');
+      }
+
       // 2. Check if caller is already in another call
       const callerActiveCall = await tx.callParticipant.findFirst({
         where: {
@@ -341,37 +355,76 @@ export class CallsService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  async createGroupCall(callerUserId: string, callerDeviceId: string, conversationId: string, isVideo?: boolean) {
-    if (!conversationId) {
-      throw new BadRequestException('ID percakapan grup tidak valid');
-    }
+  async createGroupCall(
+    callerUserId: string,
+    callerDeviceId: string,
+    conversationId?: string,
+    isVideo?: boolean,
+    participantUserIds?: string[],
+    customGroupName?: string
+  ) {
+    let otherMembers: Array<{ userId: string; user: { id: string; username: string; devices: any[] } }> = [];
+    let groupName = customGroupName || 'Panggilan Grup';
+    const effectiveConvId = conversationId?.trim() || '';
 
-    const conversation = await this.prisma.conversation.findUnique({
-      where: { id: conversationId },
-      include: {
-        members: {
-          where: { leftAt: null },
-          include: {
-            user: {
-              include: {
-                devices: {
-                  where: { status: 'ACTIVE' },
-                  orderBy: { lastSeenAt: 'desc' }
+    if (effectiveConvId) {
+      const conversation = await this.prisma.conversation.findUnique({
+        where: { id: effectiveConvId },
+        include: {
+          members: {
+            where: { leftAt: null },
+            include: {
+              user: {
+                include: {
+                  devices: {
+                    where: { status: 'ACTIVE' },
+                    orderBy: { lastSeenAt: 'desc' }
+                  }
                 }
               }
             }
           }
         }
+      });
+
+      if (!conversation) {
+        throw new NotFoundException('Grup tidak ditemukan');
       }
-    });
 
-    if (!conversation) {
-      throw new NotFoundException('Grup tidak ditemukan');
-    }
+      const isMember = conversation.members.some((m) => m.userId === callerUserId);
+      if (!isMember) {
+        throw new ForbiddenException('Bukan anggota dari grup ini');
+      }
 
-    const isMember = conversation.members.some((m) => m.userId === callerUserId);
-    if (!isMember) {
-      throw new ForbiddenException('Bukan anggota dari grup ini');
+      otherMembers = conversation.members.filter((m) => m.userId !== callerUserId) as any;
+      groupName = conversation.title || groupName;
+    } else if (Array.isArray(participantUserIds) && participantUserIds.length > 0) {
+      const cleaned = Array.from(new Set(participantUserIds.map((s) => s.trim()).filter(Boolean)));
+      const users = await this.prisma.user.findMany({
+        where: {
+          AND: [
+            { id: { not: callerUserId } },
+            {
+              OR: [
+                { id: { in: cleaned } },
+                { username: { in: cleaned, mode: 'insensitive' } }
+              ]
+            }
+          ]
+        },
+        include: {
+          devices: {
+            where: { status: 'ACTIVE' },
+            orderBy: { lastSeenAt: 'desc' }
+          }
+        }
+      });
+      if (users.length === 0) {
+        throw new BadRequestException('Tidak ada peserta valid untuk panggilan grup');
+      }
+      otherMembers = users.map((u) => ({ userId: u.id, user: u as any }));
+    } else {
+      throw new BadRequestException('ID percakapan grup atau daftar peserta harus diisi');
     }
 
     const caller = await this.prisma.user.findUnique({
@@ -406,8 +459,6 @@ export class CallsService implements OnModuleInit, OnModuleDestroy {
         }
       });
 
-      const otherMembers = conversation.members.filter((m) => m.userId !== callerUserId);
-
       for (const member of otherMembers) {
         const memberDevice = member.user.devices[0];
         let safeMemberDeviceId = memberDevice?.id || `dev-${member.userId.substring(0, 8)}`;
@@ -428,14 +479,15 @@ export class CallsService implements OnModuleInit, OnModuleDestroy {
         } catch (_) {}
       }
 
-      const groupName = conversation.title || 'Panggilan Grup';
       await this.redis.set(
         `call:${call.id}:meta`,
         JSON.stringify({
           isVideo: !!isVideo,
           isGroup: true,
-          conversationId,
-          groupName
+          conversationId: effectiveConvId || null,
+          groupName,
+          callerUserId,
+          safeCallerDeviceId
         }),
         'EX',
         3600
@@ -444,7 +496,7 @@ export class CallsService implements OnModuleInit, OnModuleDestroy {
       const incomingPayload = {
         type: 'CALL_INCOMING',
         callId: call.id,
-        conversationId,
+        conversationId: effectiveConvId || '',
         groupName,
         isGroup: true,
         initiatorId: callerUserId,
@@ -476,12 +528,103 @@ export class CallsService implements OnModuleInit, OnModuleDestroy {
 
       return {
         ...call,
-        conversationId,
+        conversationId: effectiveConvId || null,
         groupName,
         isGroup: true,
         isVideo: !!isVideo
       };
     });
+  }
+
+  async inviteParticipant(callerUserId: string, callId: string, targetUserIdOrUsername: string) {
+    const call = await this.prisma.call.findUnique({
+      where: { id: callId },
+      include: { participants: true }
+    });
+    if (!call || call.state === 'ENDED' || call.state === 'REJECTED') {
+      throw new BadRequestException('Panggilan sudah berakhir');
+    }
+    const callerPart = call.participants.find((p) => p.userId === callerUserId);
+    if (!callerPart) {
+      throw new ForbiddenException('Anda bukan peserta panggilan ini');
+    }
+
+    const target = await this.prisma.user.findFirst({
+      where: {
+        OR: [
+          { id: targetUserIdOrUsername },
+          { username: { equals: targetUserIdOrUsername, mode: 'insensitive' } }
+        ]
+      },
+      include: {
+        devices: { where: { status: 'ACTIVE' }, orderBy: { lastSeenAt: 'desc' } }
+      }
+    });
+    if (!target) {
+      throw new NotFoundException('Kontak tidak ditemukan');
+    }
+
+    const existing = call.participants.find((p) => p.userId === target.id);
+    if (existing) {
+      await this.prisma.callParticipant.update({
+        where: { id: existing.id },
+        data: { state: 'RINGING', leftAt: null, joinedAt: new Date() }
+      });
+    } else {
+      const devId = target.devices[0]?.id || `dev-${target.id.substring(0, 8)}-${Date.now().toString(36)}`;
+      await this.prisma.callParticipant.create({
+        data: {
+          callId,
+          userId: target.id,
+          deviceId: devId,
+          state: 'RINGING',
+          joinedAt: new Date()
+        }
+      });
+    }
+
+    let meta: any = {};
+    try {
+      const metaStr = await this.redis.get(`call:${callId}:meta`);
+      if (metaStr) meta = JSON.parse(metaStr);
+    } catch (_) {}
+
+    const inviter = await this.prisma.user.findUnique({
+      where: { id: callerUserId },
+      select: { username: true }
+    });
+
+    const incomingPayload = {
+      type: 'CALL_INCOMING',
+      callId,
+      conversationId: meta.conversationId || '',
+      groupName: meta.groupName || 'Panggilan Grup',
+      isGroup: true,
+      initiatorId: callerUserId,
+      initiatorName: inviter?.username || 'Kontak',
+      isVideo: !!meta.isVideo
+    };
+    const incomingStr = JSON.stringify(incomingPayload);
+    await Promise.all([
+      this.redis.publish(`user:${target.id}`, incomingStr).catch(() => {}),
+      this.redis.publish(`call:user:${target.id}`, incomingStr).catch(() => {})
+    ]);
+
+    if (this.gotifyService) {
+      const pushToken = target.devices[0]?.pushToken;
+      this.gotifyService.sendPushNotification({
+        targetToken: pushToken || undefined,
+        title: `${meta.groupName || 'Panggilan Grup'}: Undangan dari ${inviter?.username || 'Kontak'}`,
+        message: meta.isVideo ? 'Panggilan Video Grup Masuk' : 'Panggilan Suara Grup Masuk',
+        conversationId: callId,
+        priority: 8
+      }).catch(() => {});
+    }
+
+    return {
+      success: true,
+      invitedUser: { id: target.id, username: target.username }
+    };
   }
 
   async acceptCall(calleeUserId: string, calleeDeviceId: string, callId: string) {
@@ -558,13 +701,78 @@ export class CallsService implements OnModuleInit, OnModuleDestroy {
   async rejectCall(userId: string, callId: string) {
     const participant = await this.prisma.callParticipant.findFirst({
       where: { callId, userId },
-      select: { id: true }
+      select: { id: true, userId: true }
     });
     if (!participant) {
       throw new ForbiddenException('Not a participant in this call');
     }
 
-    // Atomic conditional state transition: only reject while INITIATED or RINGING
+    const allParticipants =
+      (await this.prisma.callParticipant.findMany({
+        where: { callId },
+        select: { id: true, userId: true, state: true, leftAt: true }
+      })) || [];
+
+    let isGroup = allParticipants.length > 2;
+    try {
+      const metaStr = await this.redis.get(`call:${callId}:meta`);
+      if (metaStr) {
+        const meta = JSON.parse(metaStr);
+        if (meta.isGroup === true) isGroup = true;
+      }
+    } catch (_) {}
+
+    if (isGroup) {
+      // In a group call, rejecting only declines for this participant unless nobody else remains active/ringing
+      await this.prisma.callParticipant.updateMany({
+        where: { callId, userId, leftAt: null },
+        data: { state: 'REJECTED', leftAt: new Date() }
+      });
+
+      const remaining = await this.prisma.callParticipant.findMany({
+        where: {
+          callId,
+          userId: { not: userId },
+          state: { in: ['INITIATED', 'RINGING', 'CONNECTED'] },
+          leftAt: null
+        }
+      });
+
+      // Notify room & caller that this participant declined
+      const declPayload = JSON.stringify({
+        type: 'CALL_PARTICIPANT_REJECTED',
+        callId,
+        userId
+      });
+      await this.redis.publish(`call:${callId}`, declPayload).catch(() => {});
+      this.callGateway?.notifyCallRoom(callId, { type: 'CALL_PARTICIPANT_REJECTED', callId, userId });
+
+      // Notify this rejecting user's own devices to clear incoming banner
+      const selfClear = JSON.stringify({ type: 'CALL_REJECTED', callId, userId });
+      await Promise.all([
+        this.redis.publish(`call:user:${userId}`, selfClear).catch(() => {}),
+        this.redis.publish(`user:${userId}`, selfClear).catch(() => {}),
+      ]);
+
+      // Only end the whole call if only 1 (or 0) participant (the initiator alone) remains with nobody else ringing/connected
+      const callRecord = await this.prisma.call.findUnique({ where: { id: callId } });
+      const othersBesidesInitiator = remaining.filter((p) => p.userId !== callRecord?.initiatorId);
+      if (othersBesidesInitiator.length === 0) {
+        await this.prisma.call.updateMany({
+          where: { id: callId, state: { in: ['INITIATED', 'RINGING'] } },
+          data: { state: 'REJECTED', endedAt: new Date() }
+        });
+        if (callRecord?.initiatorId) {
+          await Promise.all([
+            this.redis.publish(`call:user:${callRecord.initiatorId}`, selfClear).catch(() => {}),
+            this.redis.publish(`user:${callRecord.initiatorId}`, selfClear).catch(() => {}),
+          ]);
+        }
+      }
+      return { success: true, isGroup: true };
+    }
+
+    // 1-on-1 call: atomic conditional state transition: only reject while INITIATED or RINGING
     const transitioned = await this.prisma.$transaction(async (tx) => {
       const updated = await tx.call.updateMany({
         where: {
@@ -594,12 +802,8 @@ export class CallsService implements OnModuleInit, OnModuleDestroy {
     await this.redis.publish(`call:${callId}`, rejectedStr).catch(() => {});
 
     try {
-      const participants = await this.prisma.callParticipant.findMany({
-        where: { callId },
-        select: { userId: true }
-      });
       await Promise.all(
-        participants.flatMap((p) => [
+        allParticipants.flatMap((p) => [
           this.redis.publish(`call:user:${p.userId}`, rejectedStr).catch(() => {}),
           this.redis.publish(`user:${p.userId}`, rejectedStr).catch(() => {}),
         ])
@@ -1198,7 +1402,7 @@ export class CallsService implements OnModuleInit, OnModuleDestroy {
         userId,
         state: 'RINGING',
         call: {
-          state: 'INITIATED',
+          state: { in: ['INITIATED', 'CONNECTED'] },
           startedAt: { gte: ringingCutoff }
         }
       },

@@ -106,19 +106,34 @@ class _ReportUserSheetState extends State<ReportUserSheet> {
     HapticFeedback.mediumImpact();
 
     try {
-      if (ApiClient.instance.authToken != null) {
-        await ApiClient.instance.post(
-          ApiEndpoints.userReport,
-          body: {
-            'reportedUserId': widget.reportedUserId,
-            'category': _selectedCategory,
-            'reason': reason,
-          },
-        );
+      if (ApiClient.instance.authToken == null) {
+        if (mounted) {
+          LajuToast.error(context, 'Anda harus masuk untuk mengirim laporan');
+        }
+        return;
+      }
+
+      final response = await ApiClient.instance.post(
+        ApiEndpoints.userReport,
+        body: {
+          'reportedUserId': widget.reportedUserId,
+          'category': _selectedCategory,
+          'reason': reason,
+        },
+      );
+
+      if (!response.isSuccess) {
+        if (mounted) {
+          LajuToast.error(context, response.errorMessage ?? 'Gagal mengirim laporan ke server');
+        }
+        return;
       }
 
       if (_alsoBlockContact) {
-        await AccountController.instance.addBlockedContact(widget.reportedUserName);
+        await AccountController.instance.addBlockedContact(
+          widget.reportedUserName,
+          userId: widget.reportedUserId,
+        );
       }
 
       if (mounted) {
@@ -127,14 +142,8 @@ class _ReportUserSheetState extends State<ReportUserSheet> {
         widget.onReportSuccess?.call();
       }
     } catch (e) {
-      // Fallback local report
-      if (_alsoBlockContact) {
-        await AccountController.instance.addBlockedContact(widget.reportedUserName);
-      }
       if (mounted) {
-        Navigator.pop(context);
-        LajuToast.success(context, context.tr('reportSuccessDesc'));
-        widget.onReportSuccess?.call();
+        LajuToast.error(context, 'Gagal mengirim laporan. Periksa koneksi internet Anda.');
       }
     } finally {
       if (mounted) {

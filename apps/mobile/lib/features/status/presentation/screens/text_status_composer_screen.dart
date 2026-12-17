@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../../../core/core.dart';
+import '../../domain/status_service.dart';
 import 'status_view_screen.dart';
 
 class TextStatusComposerScreen extends StatefulWidget {
@@ -28,10 +29,16 @@ class _TextStatusComposerScreenState extends State<TextStatusComposerScreen> {
   int _colorIndex = 0;
   int _fontIndex = 0;
   bool _hasText = false;
+  String _privacyMode = StatusService.instance.privacyMode;
 
   @override
   void initState() {
     super.initState();
+    StatusService.instance.loadPrivacySettings().then((_) {
+      if (mounted) {
+        setState(() => _privacyMode = StatusService.instance.privacyMode);
+      }
+    });
     _textController.addListener(() {
       final hasText = _textController.text.trim().isNotEmpty;
       if (hasText != _hasText) {
@@ -100,6 +107,7 @@ class _TextStatusComposerScreenState extends State<TextStatusComposerScreen> {
       text: text,
       time: 'Just now',
       backgroundColor: _palette[_colorIndex],
+      fontStyle: _fontFamilies[_fontIndex],
     );
 
     Navigator.pop(context, story);
@@ -177,28 +185,46 @@ class _TextStatusComposerScreenState extends State<TextStatusComposerScreen> {
               padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
               child: Row(
                 children: [
-                  // Privacy Indicator Pill
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.35),
-                      borderRadius: BorderRadius.circular(20),
-                      border: Border.all(color: Colors.white24, width: 1),
-                    ),
-                    child: const Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.lock_rounded, size: 13, color: AppColors.primary),
-                        SizedBox(width: 6),
-                        Text(
-                          'Status (Kontak Saya)',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
+                  // Interactive Privacy Selector Pill
+                  GestureDetector(
+                    onTap: () {
+                      HapticFeedback.selectionClick();
+                      final next = _privacyMode == 'contacts'
+                          ? 'contacts_except'
+                          : (_privacyMode == 'contacts_except' ? 'only_share' : 'contacts');
+                      setState(() => _privacyMode = next);
+                      StatusService.instance.savePrivacySettings(mode: next);
+                      final label = next == 'contacts'
+                          ? 'Kontak Saya'
+                          : (next == 'contacts_except' ? 'Kontak Kecuali...' : 'Hanya Bagikan Dengan...');
+                      LajuToast.info(context, 'Privasi status: $label');
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: 0.35),
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(color: Colors.white24, width: 1),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.lock_rounded, size: 13, color: AppColors.primary),
+                          const SizedBox(width: 6),
+                          Text(
+                            _privacyMode == 'contacts'
+                                ? 'Status (Kontak Saya)'
+                                : (_privacyMode == 'contacts_except'
+                                    ? 'Status (Kecuali ${StatusService.instance.excludedUserIds.length})'
+                                    : 'Status (Hanya ${StatusService.instance.allowedUserIds.length})'),
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
                   const Spacer(),

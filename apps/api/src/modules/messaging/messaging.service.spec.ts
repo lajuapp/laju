@@ -1,7 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { MessagingService } from './messaging.service';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service';
-import { ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { MessageType } from '@secure-messenger/shared-types';
 
 describe('MessagingService', () => {
@@ -31,6 +31,14 @@ describe('MessagingService', () => {
       },
       outboxEvent: {
         create: jest.fn()
+      },
+      scheduledMessage: {
+        findUnique: jest.fn(),
+        findMany: jest.fn().mockResolvedValue([]),
+        count: jest.fn().mockResolvedValue(0),
+        create: jest.fn(),
+        update: jest.fn(),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 })
       },
       $transaction: jest.fn((cb) => cb(prisma))
     };
@@ -108,5 +116,92 @@ describe('MessagingService', () => {
     expect(prisma.conversationEvent.create).toHaveBeenCalled();
     expect(prisma.conversation.update).toHaveBeenCalled();
     expect(prisma.outboxEvent.create).not.toHaveBeenCalled();
+  });
+
+  it('should schedule a future E2EE message (including attachments)', async () => {
+    prisma.conversationMember.findFirst.mockResolvedValue({ id: 'mem1', userId: 'user1' });
+    prisma.scheduledMessage.findUnique.mockResolvedValue(null);
+    prisma.scheduledMessage.count.mockResolvedValue(0);
+
+    const futureIso = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+    const createdScheduled = {
+      id: 'sched-1',
+      conversationId: 'conv1',
+      senderUserId: 'user1',
+      senderDeviceId: 'dev1',
+      clientMessageId: 'sched-client-1',
+      ciphertext: 'enc-attachment-json',
+      nonce: 'nonce-abc',
+      messageType: MessageType.ATTACHMENT,
+      scheduledAt: new Date(futureIso),
+      status: 'PENDING'
+    };
+    prisma.scheduledMessage.create.mockResolvedValue(createdScheduled);
+
+    const res = await service.scheduleMessage('user1', 'dev1', 'conv1', {
+      clientMessageId: 'sched-client-1',
+      ciphertext: 'enc-attachment-json',
+      nonce: 'nonce-abc',
+      messageType: MessageType.ATTACHMENT,
+      scheduledAt: futureIso
+    });
+
+    expect(res).toBe(createdScheduled);
+    expect(prisma.scheduledMessage.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('should reject scheduling a message in the past', async () => {
+    prisma.conversationMember.findFirst.mockResolvedValue({ id: 'mem1', userId: 'user1' });
+    const pastIso = new Date(Date.now() - 60 * 1000).toISOString();
+
+    await expect(
+      service.scheduleMessage('user1', 'dev1', 'conv1', {
+        clientMessageId: 'sched-past',
+        ciphertext: 'enc-data',
+        nonce: 'nonce-123',
+        scheduledAt: pastIso
+      })
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('should atomically claim and dispatch due scheduled messages', async () => {
+    const dueRow = {
+      id: 'sched-due-1',
+      conversationId: 'conv1',
+      senderUserId: 'user1',
+      senderDeviceId: 'dev1',
+      clientMessageId: 'sched-client-due',
+      ciphertext: 'enc-data',
+      nonce: 'nonce-due',
+      messageType: MessageType.TEXT,
+      expiresInSeconds: null,
+      scheduledAt: new Date(Date.now() - 5000),
+      status: 'PENDING'
+    };
+    prisma.scheduledMessage.findMany.mockResolvedValue([dueRow]);
+    prisma.scheduledMessage.updateMany.mockResolvedValue({ count: 1 });
+    prisma.conversationMember.findFirst.mockResolvedValue({ id: 'mem1', userId: 'user1' });
+    prisma.message.findUnique.mockResolvedValue(null);
+    prisma.message.create.mockResolvedValue({
+      id: 'sent-msg-1',
+      conversationId: 'conv1',
+      sequence: 2,
+      ciphertext: 'enc-data',
+      nonce: 'nonce-due',
+      messageType: MessageType.TEXT,
+      createdAt: new Date()
+    });
+    prisma.conversationEvent.create.mockResolvedValue({ id: 'evt-2' });
+    prisma.scheduledMessage.update.mockResolvedValue({ ...dueRow, status: 'SENT', sentMessageId: 'sent-msg-1' });
+
+    const dispatched = await service.processDueScheduledMessages();
+    expect(dispatched).toBe(1);
+    expect(prisma.message.create).toHaveBeenCalledTimes(1);
+    expect(prisma.scheduledMessage.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'sched-due-1' },
+        data: expect.objectContaining({ status: 'SENT', sentMessageId: 'sent-msg-1' })
+      })
+    );
   });
 });

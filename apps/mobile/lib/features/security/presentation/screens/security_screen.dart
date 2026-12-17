@@ -10,6 +10,7 @@ import 'device_migration_screen.dart';
 import 'backup_identity_screen.dart';
 import 'package:laju_mobile/features/settings/presentation/screens/passkeys_screen.dart';
 import 'package:laju_mobile/features/settings/domain/account_controller.dart';
+import 'package:laju_mobile/features/settings/domain/privacy_controller.dart';
 
 class SecurityScreen extends StatefulWidget {
   const SecurityScreen({super.key});
@@ -19,7 +20,7 @@ class SecurityScreen extends StatefulWidget {
 }
 
 class _SecurityScreenState extends State<SecurityScreen> {
-  bool _securityNotifications = true;
+  bool get _securityNotifications => AccountController.instance.securityNotificationsEnabled;
 
   @override
   Widget build(BuildContext context) {
@@ -150,8 +151,10 @@ class _SecurityScreenState extends State<SecurityScreen> {
                       trailing: Switch.adaptive(
                         value: _securityNotifications,
                         activeColor: AppColors.primary,
-                        onChanged: (val) {
-                          setState(() => _securityNotifications = val);
+                        onChanged: (val) async {
+                          await AccountController.instance.setSecurityNotifications(val);
+                          if (!mounted) return;
+                          setState(() {});
                           if (val) {
                             LajuToast.success(context, 'Notifikasi keamanan aktif');
                           } else {
@@ -159,8 +162,10 @@ class _SecurityScreenState extends State<SecurityScreen> {
                           }
                         },
                       ),
-                      onTap: () {
-                        setState(() => _securityNotifications = !_securityNotifications);
+                      onTap: () async {
+                        final next = !_securityNotifications;
+                        await AccountController.instance.setSecurityNotifications(next);
+                        if (mounted) setState(() {});
                       },
                     ),
                     _buildInnerDivider(isDark),
@@ -217,14 +222,21 @@ class _SecurityScreenState extends State<SecurityScreen> {
                       icon: Icons.timer_outlined,
                       iconColor: const Color(0xFFF59E0B),
                       title: 'Pesan Sementara',
-                      subtitle: 'Pesan terhapus otomatis setelah batas waktu',
-                      onTap: () {
-                        Navigator.push(
+                      subtitle: 'Timer default: ${PrivacyController.instance.defaultDisappearingTimer}',
+                      onTap: () async {
+                        final selected = await Navigator.push<String>(
                           context,
                           MaterialPageRoute(
-                            builder: (context) => const DisappearingMessagesScreen(initialTimer: 'Off'),
+                            builder: (context) => DisappearingMessagesScreen(
+                              initialTimer: PrivacyController.instance.defaultDisappearingTimer,
+                            ),
                           ),
                         );
+                        if (selected != null && mounted) {
+                          await PrivacyController.instance.setDefaultDisappearingTimer(selected);
+                          setState(() {});
+                          LajuToast.success(context, 'Timer pesan sementara default: $selected');
+                        }
                       },
                     ),
                   ],
@@ -665,8 +677,9 @@ class _SecurityScreenState extends State<SecurityScreen> {
                                             MaterialPageRoute(
                                               builder: (context) => KeyVerificationScreen(
                                                 contactName: name,
+                                                peerUserId: u.id,
                                                 safetyNumber: SafetyNumberHelper.deriveSafetyNumber(
-                                                  name,
+                                                  u.id,
                                                   ApiClient.instance.userId ?? 'me',
                                                 ),
                                               ),

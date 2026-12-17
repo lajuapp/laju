@@ -145,17 +145,11 @@ class _LinkedDevicesScreenState extends State<LinkedDevicesScreen> {
           LajuToast.success(context, 'Akses perangkat ${device.name} berhasil dicabut');
           _loadDevices();
         } else if (mounted) {
-          setState(() {
-            _devices.removeWhere((d) => d.id == device.id);
-          });
-          LajuToast.success(context, 'Perangkat berhasil dinonaktifkan');
+          LajuToast.error(context, res.errorMessage ?? 'Gagal mencabut akses perangkat di server');
         }
       } catch (_) {
         if (mounted) {
-          setState(() {
-            _devices.removeWhere((d) => d.id == device.id);
-          });
-          LajuToast.success(context, 'Perangkat berhasil dinonaktifkan');
+          LajuToast.error(context, 'Gagal menghubungi server untuk mencabut perangkat');
         }
       }
     }
@@ -166,12 +160,30 @@ class _LinkedDevicesScreenState extends State<LinkedDevicesScreen> {
     Navigator.push(
       context,
       MaterialPageRoute(
-        builder: (context) => LajuQrScannerScreen(
+        builder: (scannerCtx) => LajuQrScannerScreen(
           title: 'Tautkan Perangkat',
           promptText: 'Posisikan kode QR di layar perangkat lain ke dalam bingkai',
-          onScan: (scanned) {
+          onScan: (scanned) async {
+            Navigator.pop(scannerCtx);
+            if (!mounted) return;
             LajuToast.info(context, 'Menghubungkan perangkat baru...');
-            _loadDevices();
+            try {
+              final res = await ApiClient.instance.post(
+                ApiEndpoints.deviceLinkApprove,
+                body: {'qrPayload': scanned},
+              );
+              if (!mounted) return;
+              if (res.isSuccess) {
+                LajuToast.success(context, 'Perangkat berhasil ditautkan!');
+                _loadDevices();
+              } else {
+                LajuToast.error(context, res.errorMessage ?? 'Kode QR penautan tidak valid atau kedaluwarsa');
+              }
+            } catch (_) {
+              if (mounted) {
+                LajuToast.error(context, 'Gagal menautkan perangkat. Periksa koneksi Anda.');
+              }
+            }
           },
         ),
       ),

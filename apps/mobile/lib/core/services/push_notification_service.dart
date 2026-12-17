@@ -180,6 +180,24 @@ class PushNotificationService {
     }
   }
 
+  Future<bool> hasNotificationPermission() async {
+    try {
+      final res = await _systemNotifChannel.invokeMethod<bool>('hasNotificationPermission');
+      return res ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<bool> requestNotificationPermission() async {
+    try {
+      final res = await _systemNotifChannel.invokeMethod<bool>('requestNotificationPermission');
+      return res ?? true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<bool> isIgnoringBatteryOptimizations() async {
     try {
       final res = await _systemNotifChannel.invokeMethod<bool>('isIgnoringBatteryOptimizations');

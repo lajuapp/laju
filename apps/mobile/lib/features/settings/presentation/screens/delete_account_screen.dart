@@ -93,12 +93,29 @@ class _DeleteAccountScreenState extends State<DeleteAccountScreen> {
               Navigator.pop(ctx); // Close dialog
               await Future.delayed(const Duration(milliseconds: 150));
               try {
-                await ApiClient.instance.delete(
+                final res = await ApiClient.instance.delete(
                   ApiEndpoints.currentUser,
                   body: {'reason': _selectedReason},
                 );
-              } catch (_) {}
-              AccountController.instance.resetAccount();
+                if (!res.isSuccess) {
+                  if (mounted) {
+                    LajuToast.error(
+                      context,
+                      res.errorMessage ?? 'Gagal menghapus akun di server. Silakan coba lagi.',
+                    );
+                  }
+                  return;
+                }
+              } catch (_) {
+                if (mounted) {
+                  LajuToast.error(
+                    context,
+                    'Tidak dapat terhubung ke server untuk menghapus akun. Periksa koneksi internet Anda.',
+                  );
+                }
+                return;
+              }
+              await AccountController.instance.resetAccount();
               AuthController.instance.logout();
               AppNavigation.navigatorKey.currentState?.pushAndRemoveUntil(
                 MaterialPageRoute(builder: (context) => const WelcomeScreen()),

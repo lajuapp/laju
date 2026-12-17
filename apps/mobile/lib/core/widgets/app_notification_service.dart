@@ -115,25 +115,30 @@ class AppNotificationService extends ChangeNotifier {
     final popupSetting = prefs.getString('notif_msg_popup') ?? 'Tanpa popup';
     final highPriority = prefs.getBool(isGroup ? 'notif_group_high_priority' : 'notif_msg_high_priority') ?? true;
 
+    final hidePreview = AppLockController.instance.isAppLockEnabled &&
+        !AppLockController.instance.showNotificationPreview;
+    final displayMessage = hidePreview ? 'Pesan baru terenkripsi' : message;
+    final effectiveQuickReply = hidePreview ? null : onQuickReply;
+
     final shouldShowPopup = popupSetting == 'Selalu tampilkan popup' || popupSetting == 'Hanya saat layar aktif';
 
     if (shouldShowPopup) {
       _currentPopupNotification = InAppNotificationItem(
         id: 'msg-popup-${DateTime.now().millisecondsSinceEpoch}',
         title: senderName,
-        message: message,
+        message: displayMessage,
         senderName: senderName,
         conversationId: conversationId,
         avatarUrl: avatarUrl,
         isPopup: true,
         onTap: onOpenChat,
-        onQuickReply: onQuickReply,
+        onQuickReply: effectiveQuickReply,
       );
       notifyListeners();
     } else if (highPriority) {
       showNotification(
         title: senderName,
-        message: message,
+        message: displayMessage,
         senderName: senderName,
         avatarUrl: avatarUrl,
         conversationId: conversationId,
@@ -175,15 +180,22 @@ class AppNotificationService extends ChangeNotifier {
     );
     notifyListeners();
 
-    try {
-      LajuSoundService.playRingtone('Panggilan Masuk');
-      LajuSoundService.triggerVibrate('Panjang');
-    } catch (_) {
+    unawaited(Future<void>(() async {
       try {
-        HapticFeedback.vibrate();
-        SystemSound.play(SystemSoundType.alert);
-      } catch (_) {}
-    }
+        final prefs = await SharedPreferences.getInstance();
+        final callRingtone = prefs.getString('notif_call_ringtone') ?? 'Panggilan Masuk';
+        final callVibrate = prefs.getString('notif_call_vibrate') ?? 'Panjang';
+        LajuSoundService.playRingtone(callRingtone);
+        if (callVibrate != 'Mati') {
+          LajuSoundService.triggerVibrate(callVibrate);
+        }
+      } catch (_) {
+        try {
+          HapticFeedback.vibrate();
+          SystemSound.play(SystemSoundType.alert);
+        } catch (_) {}
+      }
+    }));
 
     // Safety timeout: automatically dismiss and silence ringing after 40s if unhandled
     _dismissTimer = Timer(const Duration(seconds: 40), () {

@@ -192,12 +192,16 @@ class _PasskeysScreenState extends State<PasskeysScreen> {
 
                     if (authOk) {
                       HapticFeedback.heavyImpact();
-                      await AccountController.instance.addPasskey(
+                      final created = await AccountController.instance.addPasskey(
                         'Kunci Pas $bioLabel',
-                        '$deviceModel (Hardware TEE / FIDO2)',
+                        deviceModel,
                       );
                       if (context.mounted) {
-                        LajuToast.success(context, context.tr('passkeyCreated'));
+                        if (created) {
+                          LajuToast.success(context, context.tr('passkeyCreated'));
+                        } else {
+                          LajuToast.error(context, 'Gagal mendaftarkan kunci pas ke server. Periksa koneksi Anda.');
+                        }
                       }
                     } else {
                       if (context.mounted) {

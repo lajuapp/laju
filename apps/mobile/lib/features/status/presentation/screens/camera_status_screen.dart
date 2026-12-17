@@ -1,10 +1,13 @@
+import 'dart:async';
 import 'dart:io';
-import 'dart:math' as math;
 import 'dart:ui' as ui;
+import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import '../../../../core/core.dart';
+import '../../../../core/services/voice_note_service.dart';
+import '../../domain/status_service.dart';
 import 'status_view_screen.dart';
 import 'status_privacy_contact_picker_screen.dart';
 import 'video_status_composer_screen.dart';
@@ -24,8 +27,22 @@ class CameraStatusScreen extends StatefulWidget {
 }
 
 class _CameraStatusScreenState extends State<CameraStatusScreen>
-    with TickerProviderStateMixin {
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   final GlobalKey _previewKey = GlobalKey();
+
+  // Live CameraX / AVFoundation controller
+  List<CameraDescription> _cameras = [];
+  CameraController? _cameraController;
+  bool _isCameraInitializing = false;
+  bool _isTakingPicture = false;
+  bool _isRecordingVideo = false;
+  bool _isUploading = false;
+  String? _cameraError;
+  double _minZoom = 1.0;
+  double _maxZoom = 5.0;
+  int _recordSeconds = 0;
+  DateTime? _recordingStartedAt;
+  Timer? _recordTimer;
 
   bool _isCaptured = false;
   String? _capturedFilePath;
@@ -73,6 +90,16 @@ class _CameraStatusScreenState extends State<CameraStatusScreen>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    StatusService.instance.loadPrivacySettings().then((_) {
+      if (mounted) {
+        setState(() {
+          _privacyMode = StatusService.instance.privacyMode;
+          _excludedContactIds = Set<String>.from(StatusService.instance.excludedUserIds);
+          _onlyShareContactIds = Set<String>.from(StatusService.instance.allowedUserIds);
+        });
+      }
+    });
     if (widget.initialPhotoPath != null) {
       _capturedFilePath = widget.initialPhotoPath;
       _isCaptured = true;
@@ -89,10 +116,150 @@ class _CameraStatusScreenState extends State<CameraStatusScreen>
       vsync: this,
       duration: const Duration(milliseconds: 400),
     );
+    if (!_isCaptured) {
+      _initLiveCamera();
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final controller = _cameraController;
+    if (controller == null || !controller.value.isInitialized) return;
+    if (state == AppLifecycleState.inactive || state == AppLifecycleState.paused) {
+      if (!_isRecordingVideo) {
+        _disposeCameraController();
+      }
+    } else if (state == AppLifecycleState.resumed) {
+      if (!_isCaptured && _cameraController == null) {
+        _initLiveCamera();
+      }
+    }
+  }
+
+  Future<void> _disposeCameraController() async {
+    final old = _cameraController;
+    _cameraController = null;
+    if (old != null) {
+      try {
+        await old.dispose();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _initLiveCamera({bool? useFront}) async {
+    if (_isCameraInitializing) return;
+    _isCameraInitializing = true;
+    if (mounted) {
+      setState(() {
+        _cameraError = null;
+      });
+    }
+
+    try {
+      bool hasPerm = await DeviceMediaService.hasCameraPermission();
+      if (!hasPerm) {
+        hasPerm = await DeviceMediaService.requestCameraPermission();
+      }
+      if (!hasPerm) {
+        if (mounted) {
+          setState(() {
+            _cameraError = 'Izin kamera belum diberikan. Izinkan kamera untuk melihat pratinjau langsung.';
+          });
+        }
+        return;
+      }
+
+      if (_cameras.isEmpty) {
+        _cameras = await availableCameras();
+      }
+      if (_cameras.isEmpty) {
+        if (mounted) {
+          setState(() {
+            _cameraError = 'Kamera tidak ditemukan pada perangkat ini.';
+          });
+        }
+        return;
+      }
+
+      final wantFront = useFront ?? _isFrontCamera;
+      final targetDirection = wantFront ? CameraLensDirection.front : CameraLensDirection.back;
+      final selectedCam = _cameras.firstWhere(
+        (c) => c.lensDirection == targetDirection,
+        orElse: () => _cameras.first,
+      );
+
+      await _disposeCameraController();
+
+      // Enable audio when mic permission is available (for hold-to-record video), otherwise video-only first
+      bool enableAudio = false;
+      try {
+        enableAudio = await VoiceNoteService.instance.hasPermission();
+      } catch (_) {}
+
+      final controller = CameraController(
+        selectedCam,
+        ResolutionPreset.high,
+        enableAudio: enableAudio,
+        imageFormatGroup: ImageFormatGroup.jpeg,
+      );
+
+      await controller.initialize();
+      if (!mounted) {
+        await controller.dispose();
+        return;
+      }
+
+      double minZ = 1.0;
+      double maxZ = 4.0;
+      try {
+        minZ = await controller.getMinZoomLevel();
+        maxZ = await controller.getMaxZoomLevel();
+      } catch (_) {}
+
+      try {
+        await controller.setFlashMode(_resolveFlashMode());
+      } catch (_) {}
+
+      _cameraController = controller;
+      if (mounted) {
+        setState(() {
+          _minZoom = minZ;
+          _maxZoom = maxZ;
+          _zoomLevel = _zoomLevel.clamp(minZ, maxZ);
+          _isFrontCamera = selectedCam.lensDirection == CameraLensDirection.front;
+          _cameraError = null;
+        });
+      }
+    } catch (e) {
+      debugPrint('[CameraStatusScreen] _initLiveCamera error: $e');
+      if (mounted) {
+        setState(() {
+          _cameraError = 'Gagal membuka pratinjau kamera. Anda dapat mencoba lagi atau gunakan Kamera HP.';
+        });
+      }
+    } finally {
+      _isCameraInitializing = false;
+      if (mounted) setState(() {});
+    }
+  }
+
+  FlashMode _resolveFlashMode() {
+    switch (_flashMode) {
+      case 'on':
+        return FlashMode.always;
+      case 'auto':
+        return FlashMode.auto;
+      case 'off':
+      default:
+        return FlashMode.off;
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _recordTimer?.cancel();
+    _disposeCameraController();
     _focusAnimController.dispose();
     _shutterFlashController.dispose();
     _flipAnimController.dispose();
@@ -102,6 +269,15 @@ class _CameraStatusScreenState extends State<CameraStatusScreen>
 
   void _onTapViewfinder(TapDownDetails details) {
     HapticFeedback.selectionClick();
+    final size = MediaQuery.of(context).size;
+    final dx = (details.localPosition.dx / size.width).clamp(0.0, 1.0);
+    final dy = (details.localPosition.dy / size.height).clamp(0.0, 1.0);
+    final controller = _cameraController;
+    if (controller != null && controller.value.isInitialized) {
+      controller.setFocusPoint(Offset(dx, dy)).catchError((_) {});
+      controller.setExposurePoint(Offset(dx, dy)).catchError((_) {});
+    }
+
     setState(() {
       _focusOffset = details.localPosition;
       _showFocusReticle = true;
@@ -119,23 +295,132 @@ class _CameraStatusScreenState extends State<CameraStatusScreen>
 
   Future<void> _openSystemCamera() async {
     HapticFeedback.mediumImpact();
+    // Release CameraX before handing hardware to external System Camera intent
+    await _disposeCameraController();
     final path = await DeviceMediaService.openCamera();
     if (path != null && mounted && File(path).existsSync()) {
       setState(() {
         _capturedFilePath = path;
         _isCaptured = true;
       });
+    } else if (mounted && !_isCaptured) {
+      _initLiveCamera();
+    }
+  }
+
+  Future<void> _retakePhoto() async {
+    HapticFeedback.selectionClick();
+    setState(() {
+      _isCaptured = false;
+      _capturedFilePath = null;
+      _isCropMode = false;
+      _rotationTurns = 0;
+      _cropAspectRatio = null;
+      _photoText = null;
+    });
+    await _initLiveCamera();
+  }
+
+  Future<void> _startVideoRecording() async {
+    if (_isRecordingVideo || _isTakingPicture) return;
+    final controller = _cameraController;
+    if (controller == null || !controller.value.isInitialized) {
+      await _recordVideo();
+      return;
+    }
+
+    HapticFeedback.heavyImpact();
+    try {
+      // Request audio permission if needed so recorded video has sound
+      final hasMic = await VoiceNoteService.instance.hasPermission();
+      if (!hasMic) {
+        final granted = await VoiceNoteService.instance.requestPermission();
+        if (granted && !controller.enableAudio) {
+          await _initLiveCamera(useFront: _isFrontCamera);
+        }
+      }
+      final activeCtrl = _cameraController;
+      if (activeCtrl == null || !activeCtrl.value.isInitialized) {
+        await _recordVideo();
+        return;
+      }
+
+      await activeCtrl.startVideoRecording();
+      _recordingStartedAt = DateTime.now();
+      setState(() {
+        _isRecordingVideo = true;
+        _recordSeconds = 0;
+      });
+      _recordTimer?.cancel();
+      _recordTimer = Timer.periodic(const Duration(seconds: 1), (t) {
+        if (!mounted || !_isRecordingVideo) {
+          t.cancel();
+          return;
+        }
+        setState(() => _recordSeconds++);
+        if (_recordSeconds >= 60) {
+          _stopVideoRecording();
+        }
+      });
+    } catch (e) {
+      debugPrint('[CameraStatusScreen] startVideoRecording error: $e');
+      await _recordVideo();
+    }
+  }
+
+  Future<void> _stopVideoRecording() async {
+    if (!_isRecordingVideo) return;
+    _recordTimer?.cancel();
+    _recordTimer = null;
+    final startedAt = _recordingStartedAt;
+    setState(() => _isRecordingVideo = false);
+
+    final controller = _cameraController;
+    if (controller == null || !controller.value.isRecordingVideo) return;
+
+    try {
+      final xFile = await controller.stopVideoRecording();
+      final durationMs = startedAt != null
+          ? DateTime.now().difference(startedAt).inMilliseconds.clamp(500, 60000)
+          : (_recordSeconds * 1000).clamp(1000, 60000);
+
+      if (!mounted) return;
+      if (File(xFile.path).existsSync()) {
+        await _disposeCameraController();
+        if (!mounted) return;
+        final result = await Navigator.push<StatusStoryItem>(
+          context,
+          MaterialPageRoute(
+            builder: (_) => VideoStatusComposerScreen(
+              videoPath: xFile.path,
+              durationMs: durationMs,
+            ),
+          ),
+        );
+        if (result != null && mounted) {
+          Navigator.pop(context, result);
+        } else if (mounted && !_isCaptured) {
+          _initLiveCamera();
+        }
+      }
+    } catch (e) {
+      debugPrint('[CameraStatusScreen] stopVideoRecording error: $e');
     }
   }
 
   Future<void> _recordVideo() async {
     HapticFeedback.heavyImpact();
+    await _disposeCameraController();
     final res = await DeviceMediaService.openVideoCamera();
-    if (res == null || !mounted) return;
+    if (res == null || !mounted) {
+      if (mounted && !_isCaptured) _initLiveCamera();
+      return;
+    }
 
     if (res['error'] == 'DURATION_EXCEEDED') {
       final sec = (res['durationSeconds'] as num?)?.toInt() ?? 60;
       LajuToast.warning(context, 'Durasi video maksimal $sec detik');
+      if (mounted && !_isCaptured) _initLiveCamera();
       return;
     }
 
@@ -156,6 +441,8 @@ class _CameraStatusScreenState extends State<CameraStatusScreen>
       );
       if (result != null && mounted) {
         Navigator.pop(context, result);
+      } else if (mounted && !_isCaptured) {
+        _initLiveCamera();
       }
     }
   }
@@ -168,6 +455,8 @@ class _CameraStatusScreenState extends State<CameraStatusScreen>
       if (widget.isForChatAttachment) {
         Navigator.pop(context, path);
       } else {
+        await _disposeCameraController();
+        if (!mounted) return;
         setState(() {
           _capturedFilePath = path;
           _isCaptured = true;
@@ -187,41 +476,72 @@ class _CameraStatusScreenState extends State<CameraStatusScreen>
         _flashMode = 'off';
       }
     });
+    _cameraController?.setFlashMode(_resolveFlashMode()).catchError((_) {});
   }
 
-  void _toggleCamera() {
+  Future<void> _toggleCamera() async {
     HapticFeedback.mediumImpact();
+    final nextFront = !_isFrontCamera;
     if (_isFrontCamera) {
       _flipAnimController.reverse();
     } else {
       _flipAnimController.forward();
     }
     setState(() {
-      _isFrontCamera = !_isFrontCamera;
+      _isFrontCamera = nextFront;
     });
+    if (!_isCaptured) {
+      await _initLiveCamera(useFront: nextFront);
+    }
   }
 
   void _onDoubleTap() {
     HapticFeedback.lightImpact();
-    setState(() {
-      if (_zoomLevel == 1.0) {
-        _zoomLevel = 2.0;
-      } else {
-        _zoomLevel = 1.0;
-      }
-    });
+    final target = (_zoomLevel - 1.0).abs() < 0.2 ? 2.0 : 1.0;
+    _setZoom(target);
   }
 
   void _setZoom(double zoom) {
     HapticFeedback.selectionClick();
+    final clamped = zoom.clamp(_minZoom, _maxZoom);
     setState(() {
-      _zoomLevel = zoom;
+      _zoomLevel = clamped;
     });
+    _cameraController?.setZoomLevel(clamped).catchError((_) {});
   }
 
   Future<void> _takePicture() async {
+    if (_isTakingPicture || _isRecordingVideo) return;
+    final controller = _cameraController;
+    if (controller == null || !controller.value.isInitialized) {
+      await _openSystemCamera();
+      return;
+    }
+
+    _isTakingPicture = true;
     HapticFeedback.heavyImpact();
-    await _openSystemCamera();
+    try {
+      _shutterFlashController.forward(from: 0.0).then((_) {
+        if (mounted) _shutterFlashController.reverse();
+      });
+      await controller.setFlashMode(_resolveFlashMode()).catchError((_) {});
+      final XFile photo = await controller.takePicture();
+      if (mounted && File(photo.path).existsSync()) {
+        await _disposeCameraController();
+        if (!mounted) return;
+        setState(() {
+          _capturedFilePath = photo.path;
+          _isCaptured = true;
+        });
+      }
+    } catch (e) {
+      debugPrint('[CameraStatusScreen] takePicture error: $e');
+      if (mounted) {
+        await _openSystemCamera();
+      }
+    } finally {
+      _isTakingPicture = false;
+    }
   }
 
   String _getPrivacyLabel() {
@@ -673,55 +993,81 @@ class _CameraStatusScreenState extends State<CameraStatusScreen>
   }
 
   Future<void> _sendStory() async {
+    if (_isUploading) return;
     if (_capturedFilePath == null || !File(_capturedFilePath!).existsSync()) {
       LajuToast.error(context, 'Silakan ambil foto terlebih dahulu');
       return;
     }
     HapticFeedback.mediumImpact();
+    setState(() => _isUploading = true);
 
-    String finalImagePath = _capturedFilePath!;
+    try {
+      String finalImagePath = _capturedFilePath!;
 
-    // If photo was rotated, cropped, or has text overlay, bake it into a rendered image file
-    final bool hasEdits = _rotationTurns != 0 ||
-        _cropAspectRatio != null ||
-        (_photoText != null && _photoText!.trim().isNotEmpty);
+      // If photo was rotated, cropped, or has text overlay, bake it into a rendered image file
+      final bool hasEdits = _rotationTurns != 0 ||
+          _cropAspectRatio != null ||
+          (_photoText != null && _photoText!.trim().isNotEmpty);
 
-    if (hasEdits) {
-      try {
-        final boundary = _previewKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
-        if (boundary != null) {
-          final uiImage = await boundary.toImage(pixelRatio: 2.0);
-          final byteData = await uiImage.toByteData(format: ui.ImageByteFormat.png);
-          if (byteData != null) {
-            final directory = File(_capturedFilePath!).parent;
-            final editedFile = File('${directory.path}/edited_${DateTime.now().millisecondsSinceEpoch}.png');
-            await editedFile.writeAsBytes(byteData.buffer.asUint8List());
-            finalImagePath = editedFile.path;
+      if (hasEdits) {
+        try {
+          final boundary = _previewKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
+          if (boundary != null) {
+            final uiImage = await boundary.toImage(pixelRatio: 2.0);
+            final byteData = await uiImage.toByteData(format: ui.ImageByteFormat.png);
+            if (byteData != null) {
+              final directory = File(_capturedFilePath!).parent;
+              final editedFile = File('${directory.path}/edited_${DateTime.now().millisecondsSinceEpoch}.png');
+              await editedFile.writeAsBytes(byteData.buffer.asUint8List());
+              finalImagePath = editedFile.path;
+            }
           }
+        } catch (e) {
+          debugPrint('[CameraStatusScreen] Error baking edited photo: $e');
         }
-      } catch (e) {
-        debugPrint('[CameraStatusScreen] Error baking edited photo: $e');
+      }
+
+      final caption = _captionController.text.trim();
+
+      if (widget.isForChatAttachment) {
+        if (mounted) Navigator.pop(context, finalImagePath);
+        return;
+      }
+
+      // Always upload photo status directly to backend so friends receive it immediately
+      final effectiveCaption = caption.isNotEmpty
+          ? caption
+          : (_photoText?.trim().isNotEmpty == true ? _photoText!.trim() : null);
+
+      await StatusService.instance.savePrivacySettings(
+        mode: _privacyMode,
+        excludedIds: _excludedContactIds.toList(),
+        allowedIds: _onlyShareContactIds.toList(),
+      );
+      final posted = await StatusService.instance.postStatus(
+        type: 'IMAGE',
+        content: finalImagePath,
+        caption: effectiveCaption,
+        backgroundColor: Colors.black,
+        privacyModeOverride: _privacyMode,
+        excludedUserIdsOverride: _excludedContactIds.toList(),
+        allowedUserIdsOverride: _onlyShareContactIds.toList(),
+      );
+
+      if (!mounted) return;
+      if (posted != null) {
+        Navigator.pop(context, posted);
+      } else {
+        setState(() => _isUploading = false);
+        LajuToast.error(context, 'Gagal mengirim status foto. Periksa koneksi internet Anda.');
+      }
+    } catch (e) {
+      debugPrint('[CameraStatusScreen] _sendStory error: $e');
+      if (mounted) {
+        setState(() => _isUploading = false);
+        LajuToast.error(context, 'Gagal mengirim status foto.');
       }
     }
-
-    final caption = _captionController.text.trim();
-
-    if (widget.isForChatAttachment) {
-      Navigator.pop(context, finalImagePath);
-      return;
-    }
-
-    final story = StatusStoryItem(
-      text: caption.isNotEmpty
-          ? caption
-          : (_photoText?.isNotEmpty == true ? _photoText! : 'Foto Kamera'),
-      time: 'Baru saja',
-      backgroundColor: Colors.black,
-      isPhoto: true,
-      imageAsset: finalImagePath,
-    );
-
-    Navigator.pop(context, story);
   }
 
   @override
@@ -736,6 +1082,91 @@ class _CameraStatusScreenState extends State<CameraStatusScreen>
     );
   }
 
+  Widget _buildLiveCameraFeed(List<Color> lensGradient) {
+    final controller = _cameraController;
+    if (controller != null && controller.value.isInitialized) {
+      final previewSize = controller.value.previewSize;
+      if (previewSize != null) {
+        return SizedBox.expand(
+          child: FittedBox(
+            fit: BoxFit.cover,
+            child: SizedBox(
+              width: previewSize.height,
+              height: previewSize.width,
+              child: CameraPreview(controller),
+            ),
+          ),
+        );
+      }
+      return SizedBox.expand(child: CameraPreview(controller));
+    }
+
+    return Container(
+      decoration: BoxDecoration(
+        gradient: RadialGradient(
+          center: Alignment.center,
+          radius: 1.2,
+          colors: [
+            lensGradient[1].withValues(alpha: 0.85),
+            lensGradient[0],
+          ],
+        ),
+      ),
+      child: Center(
+        child: _cameraError != null
+            ? Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 32),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.videocam_off_rounded, color: Colors.white54, size: 48),
+                    const SizedBox(height: 12),
+                    Text(
+                      _cameraError!,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: Colors.white70, fontSize: 13.5, height: 1.4),
+                    ),
+                    const SizedBox(height: 16),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        OutlinedButton(
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: Colors.white,
+                            side: const BorderSide(color: Colors.white38),
+                          ),
+                          onPressed: () => _initLiveCamera(),
+                          child: const Text('Coba Lagi'),
+                        ),
+                        const SizedBox(width: 10),
+                        ElevatedButton(
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: AppColors.primary,
+                            foregroundColor: Colors.black,
+                          ),
+                          onPressed: _openSystemCamera,
+                          child: const Text('Kamera HP'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              )
+            : const Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  CircularProgressIndicator(color: AppColors.primary, strokeWidth: 2.5),
+                  SizedBox(height: 12),
+                  Text(
+                    'Membuka kamera...',
+                    style: TextStyle(color: Colors.white70, fontSize: 13),
+                  ),
+                ],
+              ),
+      ),
+    );
+  }
+
   // ==========================================
   // 1. WhatsApp / Modern Camera Viewfinder
   // ==========================================
@@ -744,153 +1175,114 @@ class _CameraStatusScreenState extends State<CameraStatusScreen>
 
     return Stack(
       children: [
-        // Camera Viewport & Tap-to-Focus Area
+        // Live Camera Viewport & Tap-to-Focus Area
         Positioned.fill(
           child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
             onTapDown: _onTapViewfinder,
             onDoubleTap: _onDoubleTap,
-            child: AnimatedBuilder(
-              animation: _flipAnimController,
-              builder: (context, child) {
-                final angle = _flipAnimController.value * math.pi;
-                return Transform(
-                  alignment: Alignment.center,
-                  transform: Matrix4.identity()
-                    ..setEntry(3, 2, 0.001)
-                    ..rotateY(angle),
-                  child: child,
-                );
-              },
-              child: AnimatedScale(
-                scale: _zoomLevel,
-                duration: const Duration(milliseconds: 250),
-                curve: Curves.easeOutCubic,
-                child: Container(
-                  decoration: BoxDecoration(
-                    gradient: RadialGradient(
-                      center: Alignment.center,
-                      radius: 1.2,
-                      colors: [
-                        lensGradient[1].withValues(alpha: 0.85),
-                        lensGradient[0],
-                      ],
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                _buildLiveCameraFeed(lensGradient),
+
+                // Night mode subtle brightness overlay
+                if (_selectedMode == 'MALAM')
+                  IgnorePointer(
+                    child: Container(
+                      color: const Color(0xFF065F46).withValues(alpha: 0.08),
                     ),
                   ),
-                  child: Stack(
-                    fit: StackFit.expand,
+
+                // Rule of Thirds Grid Lines (Subtle Framing)
+                IgnorePointer(
+                  child: Column(
                     children: [
-                      // Rule of Thirds Grid Lines (Subtle Framing)
-                      Positioned.fill(
-                        child: Column(
-                          children: [
-                            const Spacer(),
-                            Container(height: 0.6, color: Colors.white.withValues(alpha: 0.15)),
-                            const Spacer(),
-                            Container(height: 0.6, color: Colors.white.withValues(alpha: 0.15)),
-                            const Spacer(),
-                          ],
-                        ),
-                      ),
-                      Positioned.fill(
-                        child: Row(
-                          children: [
-                            const Spacer(),
-                            Container(width: 0.6, color: Colors.white.withValues(alpha: 0.15)),
-                            const Spacer(),
-                            Container(width: 0.6, color: Colors.white.withValues(alpha: 0.15)),
-                            const Spacer(),
-                          ],
-                        ),
-                      ),
-
-                      // Center Crosshair / Viewfinder Reticle
-                      Center(
-                        child: Container(
-                          width: 44,
-                          height: 44,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            border: Border.all(
-                              color: Colors.white.withValues(alpha: 0.25),
-                              width: 1.2,
-                            ),
-                          ),
-                          child: Center(
-                            child: Container(
-                              width: 4,
-                              height: 4,
-                              decoration: const BoxDecoration(
-                                shape: BoxShape.circle,
-                                color: Colors.white54,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-
-                      // Front Camera Mirror / Selfie Indicator
-                      if (_isFrontCamera)
-                        Positioned(
-                          top: 100,
-                          left: 0,
-                          right: 0,
-                          child: Center(
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
-                              decoration: BoxDecoration(
-                                color: Colors.black54,
-                                borderRadius: BorderRadius.circular(16),
-                                border: Border.all(color: Colors.white24, width: 0.8),
-                              ),
-                              child: const Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(Icons.face_retouching_natural_rounded, size: 14, color: AppColors.primary),
-                                  SizedBox(width: 6),
-                                  Text(
-                                    'Kamera Depan • Natural Tone',
-                                    style: TextStyle(fontSize: 11, color: Colors.white, fontWeight: FontWeight.w600),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-
-                      // Animated Tap-to-Focus Reticle
-                      if (_showFocusReticle && _focusOffset != null)
-                        Positioned(
-                          left: _focusOffset!.dx - 36,
-                          top: _focusOffset!.dy - 36,
-                          child: ScaleTransition(
-                            scale: Tween<double>(begin: 1.35, end: 1.0).animate(
-                              CurvedAnimation(parent: _focusAnimController, curve: Curves.easeOutBack),
-                            ),
-                            child: Container(
-                              width: 72,
-                              height: 72,
-                              decoration: BoxDecoration(
-                                border: Border.all(color: Colors.amberAccent, width: 1.6),
-                                borderRadius: BorderRadius.circular(4),
-                              ),
-                              child: Stack(
-                                children: [
-                                  Align(
-                                    alignment: Alignment.centerRight,
-                                    child: Padding(
-                                      padding: const EdgeInsets.only(right: 2),
-                                      child: Icon(Icons.wb_sunny_rounded, size: 14, color: Colors.amberAccent.withValues(alpha: 0.8)),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
+                      const Spacer(),
+                      Container(height: 0.6, color: Colors.white.withValues(alpha: 0.14)),
+                      const Spacer(),
+                      Container(height: 0.6, color: Colors.white.withValues(alpha: 0.14)),
+                      const Spacer(),
                     ],
                   ),
                 ),
-              ),
+                IgnorePointer(
+                  child: Row(
+                    children: [
+                      const Spacer(),
+                      Container(width: 0.6, color: Colors.white.withValues(alpha: 0.14)),
+                      const Spacer(),
+                      Container(width: 0.6, color: Colors.white.withValues(alpha: 0.14)),
+                      const Spacer(),
+                    ],
+                  ),
+                ),
+
+                // Recording Timer Pill
+                if (_isRecordingVideo)
+                  Positioned(
+                    top: MediaQuery.of(context).padding.top + 64,
+                    left: 0,
+                    right: 0,
+                    child: Center(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: Colors.redAccent.withValues(alpha: 0.9),
+                          borderRadius: BorderRadius.circular(20),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(Icons.fiber_manual_record, color: Colors.white, size: 12),
+                            const SizedBox(width: 6),
+                            Text(
+                              '0:${_recordSeconds.toString().padLeft(2, '0')} / 1:00',
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 13,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+
+                // Animated Tap-to-Focus Reticle
+                if (_showFocusReticle && _focusOffset != null)
+                  Positioned(
+                    left: _focusOffset!.dx - 36,
+                    top: _focusOffset!.dy - 36,
+                    child: IgnorePointer(
+                      child: ScaleTransition(
+                        scale: Tween<double>(begin: 1.35, end: 1.0).animate(
+                          CurvedAnimation(parent: _focusAnimController, curve: Curves.easeOutBack),
+                        ),
+                        child: Container(
+                          width: 72,
+                          height: 72,
+                          decoration: BoxDecoration(
+                            border: Border.all(color: Colors.amberAccent, width: 1.6),
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: Stack(
+                            children: [
+                              Align(
+                                alignment: Alignment.centerRight,
+                                child: Padding(
+                                  padding: const EdgeInsets.only(right: 2),
+                                  child: Icon(Icons.wb_sunny_rounded, size: 14, color: Colors.amberAccent.withValues(alpha: 0.8)),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
             ),
           ),
         ),
@@ -1024,9 +1416,22 @@ class _CameraStatusScreenState extends State<CameraStatusScreen>
                 children: ['STATUS', 'FOTO', 'MALAM'].map((mode) {
                   final isSel = _selectedMode == mode;
                   return GestureDetector(
-                    onTap: () {
+                    onTap: () async {
                       HapticFeedback.selectionClick();
                       setState(() => _selectedMode = mode);
+                      final ctrl = _cameraController;
+                      if (ctrl != null && ctrl.value.isInitialized) {
+                        try {
+                          if (mode == 'MALAM') {
+                            final maxExp = await ctrl.getMaxExposureOffset();
+                            await ctrl.setExposureMode(ExposureMode.auto);
+                            await ctrl.setExposureOffset((maxExp * 0.65).clamp(0.0, maxExp));
+                          } else {
+                            await ctrl.setExposureMode(ExposureMode.auto);
+                            await ctrl.setExposureOffset(0.0);
+                          }
+                        } catch (_) {}
+                      }
                     },
                     child: Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
@@ -1067,22 +1472,28 @@ class _CameraStatusScreenState extends State<CameraStatusScreen>
                       ),
                     ),
 
-                    // Big Circular Camera Shutter Button (Tap = Photo, Long Press = Video)
+                    // Big Circular Camera Shutter Button (Tap = Photo, Hold = Video)
                     GestureDetector(
-                      onTap: _takePicture,
-                      onLongPress: _recordVideo,
-                      child: Container(
-                        width: 80,
-                        height: 80,
+                      onTap: _isRecordingVideo ? _stopVideoRecording : _takePicture,
+                      onLongPressStart: (_) => _startVideoRecording(),
+                      onLongPressEnd: (_) => _stopVideoRecording(),
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 180),
+                        width: _isRecordingVideo ? 88 : 80,
+                        height: _isRecordingVideo ? 88 : 80,
                         padding: const EdgeInsets.all(4),
                         decoration: BoxDecoration(
                           shape: BoxShape.circle,
-                          border: Border.all(color: Colors.white, width: 4),
+                          border: Border.all(
+                            color: _isRecordingVideo ? Colors.redAccent : Colors.white,
+                            width: 4,
+                          ),
                         ),
                         child: Container(
-                          decoration: const BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: Colors.white,
+                          decoration: BoxDecoration(
+                            shape: _isRecordingVideo ? BoxShape.rectangle : BoxShape.circle,
+                            borderRadius: _isRecordingVideo ? BorderRadius.circular(14) : null,
+                            color: _isRecordingVideo ? Colors.redAccent : Colors.white,
                           ),
                         ),
                       ),
@@ -1143,7 +1554,7 @@ class _CameraStatusScreenState extends State<CameraStatusScreen>
               ),
               IconButton(
                 icon: const Icon(Icons.refresh_rounded, color: Colors.white, size: 24),
-                onPressed: _openSystemCamera,
+                onPressed: _retakePhoto,
                 tooltip: 'Ambil Ulang Foto',
               ),
               const Spacer(),
@@ -1359,8 +1770,17 @@ class _CameraStatusScreenState extends State<CameraStatusScreen>
                   FloatingActionButton(
                     heroTag: 'fab_send_cam_status',
                     backgroundColor: AppColors.primary,
-                    onPressed: _sendStory,
-                    child: const Icon(Icons.send_rounded, color: Colors.black, size: 22),
+                    onPressed: _isUploading ? null : _sendStory,
+                    child: _isUploading
+                        ? const SizedBox(
+                            width: 22,
+                            height: 22,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2.5,
+                              valueColor: AlwaysStoppedAnimation<Color>(Colors.black),
+                            ),
+                          )
+                        : const Icon(Icons.send_rounded, color: Colors.black, size: 22),
                   ),
                 ],
               ),

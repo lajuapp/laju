@@ -112,7 +112,7 @@ class GroupSettingsScreen extends StatelessWidget {
                   itemCount: group.members.length,
                   itemBuilder: (context, index) {
                     final member = group.members[index];
-                    final isOwner = member.id == 'm-you';
+                    final isOwner = member.isOwner || member.id == group.creatorId || member.id == 'm-you';
 
                     return CheckboxListTile(
                       activeColor: AppColors.primary,

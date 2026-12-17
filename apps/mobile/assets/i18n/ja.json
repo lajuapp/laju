@@ -848,7 +848,7 @@
   "remoteCameraOff": "相手のカメラはオフです",
   "cameraPermissionRequired": "ビデオ通話に切り替えるにはカメラの権限が必要です",
   "cameraStartFailed": "カメラを起動できませんでした。もう一度お試しください。",
-  "lajuVerifyMenuTitle": "LAJU Verify・連携アプリ",
+  "lajuVerifyMenuTitle": "連携アプリ",
   "lajuVerifyNotifPrefix": "認証コード：",
   "lajuVerifyOfficialChannelSub": "公式認証済みOTP・セキュリティチャネル",
   "lajuVerifyConnectedApps": "連携アプリ",

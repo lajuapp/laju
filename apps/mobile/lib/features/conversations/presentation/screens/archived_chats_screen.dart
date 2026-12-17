@@ -7,6 +7,9 @@ import '../widgets/conversation_options_sheet.dart';
 import '../../../messaging/presentation/screens/chat_screen.dart';
 import '../../../messaging/presentation/screens/group_chat_screen.dart';
 
+import '../../domain/group_controller.dart';
+import '../../../settings/domain/account_controller.dart';
+
 class ArchivedChatsScreen extends StatefulWidget {
   const ArchivedChatsScreen({super.key});
 
@@ -81,12 +84,94 @@ class _ArchivedChatsScreenState extends State<ArchivedChatsScreen> {
     final action = await ConversationOptionsSheet.show(context, conversation: conv);
     if (action == null || !mounted) return;
 
-    if (action == ConversationActionType.toggleArchive) {
-      await _unarchiveChat(conv);
-    } else if (action == ConversationActionType.deleteChat) {
-      _showDeleteChatConfirmation(conv);
-    } else {
-      _loadArchivedChats();
+    switch (action) {
+      case ConversationActionType.toggleArchive:
+        await _unarchiveChat(conv);
+        break;
+      case ConversationActionType.togglePin:
+        final updated = conv.copyWith(isPinned: !conv.isPinned);
+        await ConversationService.instance.updateConversationLocally(updated);
+        if (mounted) {
+          LajuToast.info(context, updated.isPinned ? 'Chat disematkan' : 'Sematan dilepas');
+          _loadArchivedChats();
+        }
+        break;
+      case ConversationActionType.toggleFavorite:
+        final updated = conv.copyWith(isFavorite: !conv.isFavorite);
+        await ConversationService.instance.updateConversationLocally(updated);
+        if (mounted) {
+          LajuToast.info(context, updated.isFavorite ? 'Ditambahkan ke Favorit' : 'Dihapus dari Favorit');
+          _loadArchivedChats();
+        }
+        break;
+      case ConversationActionType.lockChat:
+        final updated = conv.copyWith(isLocked: !conv.isLocked, isArchived: false);
+        await ConversationService.instance.updateConversationLocally(updated);
+        if (mounted) {
+          LajuToast.info(context, updated.isLocked ? 'Chat dikunci' : 'Kunci chat dibuka');
+          _loadArchivedChats();
+        }
+        break;
+      case ConversationActionType.toggleMute:
+        final updated = conv.copyWith(isMuted: !conv.isMuted);
+        await ConversationService.instance.updateConversationLocally(updated);
+        if (mounted) {
+          LajuToast.info(context, updated.isMuted ? 'Notifikasi obrolan dibisukan' : 'Notifikasi obrolan aktif');
+          _loadArchivedChats();
+        }
+        break;
+      case ConversationActionType.toggleRead:
+        final updated = conv.copyWith(unreadCount: conv.unreadCount > 0 ? 0 : 1);
+        await ConversationService.instance.updateConversationLocally(updated);
+        _loadArchivedChats();
+        break;
+      case ConversationActionType.clearChat:
+        await ConversationService.instance.clearChatForMe(conv.id);
+        if (mounted) {
+          LajuToast.info(context, 'Riwayat pesan dibersihkan');
+          _loadArchivedChats();
+        }
+        break;
+      case ConversationActionType.deleteChat:
+        _showDeleteChatConfirmation(conv);
+        break;
+      case ConversationActionType.exitGroup:
+        final ok = await ConversationService.instance.leaveGroup(conv.id);
+        if (mounted) {
+          if (ok) {
+            GroupController.instance.removeGroup(conv.id);
+            await LocalDatabase.instance.deleteConversation(conv.id);
+            LajuToast.info(context, 'Anda keluar dari grup "${conv.title}"');
+          } else {
+            LajuToast.error(context, 'Gagal keluar dari grup');
+          }
+          _loadArchivedChats();
+        }
+        break;
+      case ConversationActionType.blockContact:
+        final ok = await AccountController.instance.addBlockedContact(
+          conv.title,
+          userId: conv.participantUserId,
+        );
+        if (mounted) {
+          if (ok) {
+            LajuToast.info(context, '${conv.title} telah diblokir');
+          } else {
+            LajuToast.error(context, 'Gagal memblokir kontak');
+          }
+          _loadArchivedChats();
+        }
+        break;
+      case ConversationActionType.reportContact:
+        showReportUserSheet(
+          context,
+          reportedUserId: conv.participantUserId ?? conv.id,
+          reportedUserName: conv.title,
+        );
+        break;
+      case ConversationActionType.addLabel:
+        LajuToast.info(context, 'Buka arsip terlebih dahulu untuk mengatur label');
+        break;
     }
   }
 

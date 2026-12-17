@@ -848,7 +848,7 @@
   "remoteCameraOff": "Kamera lawan bicara nonaktif",
   "cameraPermissionRequired": "Izin kamera diperlukan untuk beralih ke panggilan video",
   "cameraStartFailed": "Gagal membuka kamera. Silakan coba lagi.",
-  "lajuVerifyMenuTitle": "LAJU Verify & Aplikasi Terhubung",
+  "lajuVerifyMenuTitle": "Connected Apps",
   "lajuVerifyNotifPrefix": "Kode verifikasi untuk",
   "lajuVerifyOfficialChannelSub": "Kanal resmi terverifikasi untuk OTP & keamanan",
   "lajuVerifyConnectedApps": "Aplikasi Terhubung",

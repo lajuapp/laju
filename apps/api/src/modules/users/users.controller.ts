@@ -12,7 +12,7 @@ import {
   UseGuards
 } from '@nestjs/common';
 import { UsersService } from './users.service';
-import { UpdateUserProfileDto, SearchUsersQueryDto } from './dto/users.dto';
+import { UpdateUserProfileDto, UpdatePrivacyDto, BlockUserDto, SyncContactDto, SearchUsersQueryDto } from './dto/users.dto';
 import { CreateUserReportDto, ReviewUserReportDto } from './dto/reports.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { AdminAuthGuard } from '../../common/guards/admin-auth.guard';
@@ -37,6 +37,81 @@ export class UsersController {
     @Body() dto: UpdateUserProfileDto
   ) {
     return this.usersService.updateProfile(userId, dto);
+  }
+
+  @Get('me/privacy')
+  @UseGuards(JwtAuthGuard)
+  getPrivacy(@CurrentUser('userId') userId: string) {
+    return this.usersService.getPrivacySettings(userId);
+  }
+
+  @Patch('me/privacy')
+  @UseGuards(JwtAuthGuard)
+  updatePrivacy(
+    @CurrentUser('userId') userId: string,
+    @Body() dto: UpdatePrivacyDto
+  ) {
+    return this.usersService.updatePrivacySettings(userId, dto);
+  }
+
+  @Get('me/export')
+  @UseGuards(JwtAuthGuard)
+  exportAccountInfo(@CurrentUser('userId') userId: string) {
+    return this.usersService.exportAccountInfo(userId);
+  }
+
+  @Post('me/qr-reset')
+  @UseGuards(JwtAuthGuard)
+  resetQrVersion(@CurrentUser('userId') userId: string) {
+    return this.usersService.resetQrVersion(userId);
+  }
+
+  @Get('blocked')
+  @UseGuards(JwtAuthGuard)
+  listBlockedUsers(@CurrentUser('userId') userId: string) {
+    return this.usersService.listBlockedUsers(userId);
+  }
+
+  @Post('blocked')
+  @UseGuards(JwtAuthGuard)
+  blockUser(
+    @CurrentUser('userId') userId: string,
+    @Body() dto: BlockUserDto
+  ) {
+    return this.usersService.blockUser(userId, dto.targetUserId);
+  }
+
+  @Delete('blocked/:targetUserId')
+  @UseGuards(JwtAuthGuard)
+  unblockUser(
+    @CurrentUser('userId') userId: string,
+    @Param('targetUserId') targetUserId: string
+  ) {
+    return this.usersService.unblockUser(userId, targetUserId);
+  }
+
+  @Get('contacts')
+  @UseGuards(JwtAuthGuard)
+  listContacts(@CurrentUser('userId') userId: string) {
+    return this.usersService.listContacts(userId);
+  }
+
+  @Post('contacts')
+  @UseGuards(JwtAuthGuard)
+  upsertContact(
+    @CurrentUser('userId') userId: string,
+    @Body() dto: SyncContactDto
+  ) {
+    return this.usersService.upsertContact(userId, dto);
+  }
+
+  @Delete('contacts/:contactUserId')
+  @UseGuards(JwtAuthGuard)
+  removeContact(
+    @CurrentUser('userId') userId: string,
+    @Param('contactUserId') contactUserId: string
+  ) {
+    return this.usersService.removeContact(userId, contactUserId);
   }
 
   @Delete('me')
@@ -106,15 +181,18 @@ export class UsersController {
   @UseGuards(JwtAuthGuard)
   createSupportTicket(
     @CurrentUser('userId') userId: string,
-    @Body() body: { subject: string; message: string; category?: string; appVersion?: string }
+    @Body() body: { subject: string; message: string; category?: string; appVersion?: string; diagnostics?: Record<string, any> }
   ) {
     return this.usersService.createSupportTicket(userId, body);
   }
 
   @Get(':id')
   @UseGuards(JwtAuthGuard)
-  getUserById(@Param('id') id: string) {
-    return this.usersService.getUserById(id);
+  getUserById(
+    @CurrentUser('userId') requesterId: string,
+    @Param('id') id: string
+  ) {
+    return this.usersService.getUserById(id, requesterId);
   }
 }
 

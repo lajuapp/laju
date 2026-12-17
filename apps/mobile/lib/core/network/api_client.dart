@@ -68,6 +68,56 @@ class ApiClient {
     ..connectionTimeout = const Duration(seconds: 15)
     ..badCertificateCallback = kDebugMode ? (cert, host, port) => true : null;
 
+  bool _proxyEnabled = false;
+  String _proxyHost = '';
+  int _proxyPort = 0;
+  String? _proxySecret;
+
+  bool get isProxyEnabled => _proxyEnabled && _proxyHost.isNotEmpty && _proxyPort > 0;
+
+  void configureProxy({
+    required bool enabled,
+    required String host,
+    required int port,
+    String? secret,
+  }) {
+    _proxyEnabled = enabled;
+    _proxyHost = host.trim();
+    _proxyPort = port;
+    _proxySecret = secret?.trim();
+    _applyProxyToClient(_httpClient);
+  }
+
+  void _applyProxyToClient(HttpClient client) {
+    if (_proxyEnabled && _proxyHost.isNotEmpty && _proxyPort > 0) {
+      final hostPort = '$_proxyHost:$_proxyPort';
+      client.findProxy = (uri) => 'PROXY $hostPort';
+      if (_proxySecret != null && _proxySecret!.isNotEmpty) {
+        final parts = _proxySecret!.split(':');
+        final user = parts.first;
+        final pass = parts.length > 1 ? parts.sublist(1).join(':') : '';
+        client.addProxyCredentials(
+          _proxyHost,
+          _proxyPort,
+          '',
+          HttpClientBasicCredentials(user, pass),
+        );
+      }
+    } else {
+      client.findProxy = (uri) => 'DIRECT';
+    }
+  }
+
+  /// Creates an HttpClient honoring the active LAJU proxy configuration
+  /// (usable by WebSocket.connect, E2EE media downloads, etc.).
+  HttpClient createHttpClient({Duration timeout = const Duration(seconds: 15)}) {
+    final c = HttpClient()
+      ..connectionTimeout = timeout
+      ..badCertificateCallback = kDebugMode ? (cert, host, port) => true : null;
+    _applyProxyToClient(c);
+    return c;
+  }
+
   String? _authToken;
   String? _deviceId;
   String? _userId;

@@ -71,78 +71,121 @@ class _SystemStatusScreenState extends State<SystemStatusScreen> {
     _refreshStatus();
   }
 
+  List<Map<String, dynamic>> _incidents = [];
+
   Future<void> _refreshStatus() async {
     setState(() {
       _isRefreshing = true;
     });
 
     try {
+      final sw = Stopwatch()..start();
       final res = await ApiClient.instance.get(ApiEndpoints.health);
+      sw.stop();
       final isSuccess = res.isSuccess;
-      String dbStatus = 'up';
-      String redisStatus = 'up';
+      String dbStatus = 'down';
+      String redisStatus = 'down';
+      int dbLatency = sw.elapsedMilliseconds;
+      int redisLatency = sw.elapsedMilliseconds;
+      int uptimeSecs = 0;
+      List<Map<String, dynamic>> incidents = [];
 
-      if (isSuccess && res.rawJson is Map && res.rawJson['services'] is Map) {
-        final services = res.rawJson['services'] as Map;
-        dbStatus = services['database']?.toString() ?? 'up';
-        redisStatus = services['redis']?.toString() ?? 'up';
+      if (isSuccess && res.rawJson is Map) {
+        final raw = res.rawJson as Map;
+        if (raw['services'] is Map) {
+          final services = raw['services'] as Map;
+          dbStatus = services['database']?.toString() ?? 'down';
+          redisStatus = services['redis']?.toString() ?? 'down';
+        }
+        if (raw['latenciesMs'] is Map) {
+          final lat = raw['latenciesMs'] as Map;
+          dbLatency = (lat['database'] as num?)?.toInt() ?? dbLatency;
+          redisLatency = (lat['redis'] as num?)?.toInt() ?? redisLatency;
+        }
+        uptimeSecs = (raw['uptimeSeconds'] as num?)?.toInt() ?? 0;
+        if (raw['incidents'] is List) {
+          incidents = (raw['incidents'] as List)
+              .whereType<Map>()
+              .map((m) => Map<String, dynamic>.from(m))
+              .toList();
+        }
       }
 
       final isDbNormal = dbStatus == 'up';
       final isRedisNormal = redisStatus == 'up';
+      final wsConnected = ChatWebSocketService.instance.isConnected;
+      final e2eeReady = LajuE2eeService.instance.isReady;
       final isHealthy = isSuccess && isDbNormal && isRedisNormal;
+      final uptimeLabel = uptimeSecs > 3600
+          ? '${uptimeSecs ~/ 3600}j ${(uptimeSecs % 3600) ~/ 60}m'
+          : (uptimeSecs > 0 ? '${uptimeSecs ~/ 60}m ${uptimeSecs % 60}d' : '${sw.elapsedMilliseconds} ms');
 
       if (!mounted) return;
 
       setState(() {
         _isAllHealthy = isHealthy;
         _isRefreshing = false;
+        _incidents = incidents;
         _services = [
           ServiceStatusDef(
             nameKey: 'sysServiceAuth',
-            uptime: isHealthy ? '100%' : '98.5%',
-            statusKey: isHealthy ? 'sysNormal' : 'sysDegraded',
+            uptime: isSuccess ? '${sw.elapsedMilliseconds} ms' : 'Offline',
+            statusKey: isSuccess ? 'sysNormal' : 'sysDegraded',
             icon: Icons.key_rounded,
           ),
           ServiceStatusDef(
             nameKey: 'sysServiceOutbox',
-            uptime: isRedisNormal ? '99.99%' : '95.0%',
+            uptime: isRedisNormal ? '$redisLatency ms' : 'Down',
             statusKey: isRedisNormal ? 'sysNormal' : 'sysDegraded',
             icon: Icons.sync_lock_rounded,
           ),
           ServiceStatusDef(
             nameKey: 'sysServiceWebrtc',
-            uptime: isHealthy ? '99.98%' : '97.2%',
-            statusKey: isHealthy ? 'sysNormal' : 'sysDegraded',
+            uptime: wsConnected ? 'Terhubung' : (isHealthy ? 'Siap' : 'Terputus'),
+            statusKey: (wsConnected || isHealthy) ? 'sysNormal' : 'sysDegraded',
             icon: Icons.phone_locked_rounded,
           ),
           ServiceStatusDef(
             nameKey: 'sysServiceMedia',
-            uptime: isHealthy ? '100%' : '99.0%',
-            statusKey: isHealthy ? 'sysNormal' : 'sysDegraded',
+            uptime: isDbNormal ? '$dbLatency ms' : 'Down',
+            statusKey: isDbNormal ? 'sysNormal' : 'sysDegraded',
             icon: Icons.attachment_rounded,
           ),
           ServiceStatusDef(
             nameKey: 'sysServicePush',
-            uptime: isHealthy ? '100%' : '99.5%',
+            uptime: isSuccess ? 'Uptime $uptimeLabel' : 'Offline',
             statusKey: isHealthy ? 'sysNormal' : 'sysDegraded',
             icon: Icons.notifications_active_rounded,
           ),
           ServiceStatusDef(
             nameKey: 'sysServiceAntiSpam',
-            uptime: isDbNormal ? '100%' : '98.0%',
-            statusKey: isDbNormal ? 'sysNormal' : 'sysDegraded',
+            uptime: e2eeReady ? 'E2EE Aktif' : 'Belum Siap',
+            statusKey: (isDbNormal && e2eeReady) ? 'sysNormal' : 'sysDegraded',
             icon: Icons.security_rounded,
           ),
         ];
       });
 
-      LajuToast.success(context, context.tr('systemRefreshedToast'));
+      if (isHealthy) {
+        LajuToast.success(context, context.tr('systemRefreshedToast'));
+      } else {
+        LajuToast.warning(context, 'Sebagian layanan mengalami gangguan atau tidak dapat dijangkau');
+      }
     } catch (_) {
       if (mounted) {
         setState(() {
+          _isAllHealthy = false;
           _isRefreshing = false;
+          _services = _services
+              .map((s) => ServiceStatusDef(
+                    nameKey: s.nameKey,
+                    uptime: 'Offline',
+                    statusKey: 'sysDegraded',
+                    icon: s.icon,
+                  ))
+              .toList();
         });
+        LajuToast.error(context, 'Gagal menghubungi server status LAJU');
       }
     }
   }
@@ -326,8 +369,10 @@ class _SystemStatusScreenState extends State<SystemStatusScreen> {
                         Container(
                           width: 9,
                           height: 9,
-                          decoration: const BoxDecoration(
-                            color: Color(0xFF22C55E),
+                          decoration: BoxDecoration(
+                            color: s.statusKey == 'sysNormal'
+                                ? const Color(0xFF22C55E)
+                                : const Color(0xFFEF4444),
                             shape: BoxShape.circle,
                           ),
                         ),
@@ -359,40 +404,78 @@ class _SystemStatusScreenState extends State<SystemStatusScreen> {
               padding: const EdgeInsets.all(16),
               borderRadius: 20,
               blurSigma: 16,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      const Icon(
-                        Icons.check_circle_rounded,
-                        color: Color(0xFF22C55E),
-                        size: 18,
-                      ),
-                      const SizedBox(width: 8),
-                      Text(
-                        context.tr('systemNoIncidents'),
-                        style: TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w700,
-                          color: isDark ? Colors.white : const Color(0xFF0F172A),
+              child: _incidents.isEmpty
+                  ? Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            const Icon(
+                              Icons.check_circle_rounded,
+                              color: Color(0xFF22C55E),
+                              size: 18,
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              context.tr('systemNoIncidents'),
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w700,
+                                color: isDark ? Colors.white : const Color(0xFF0F172A),
+                              ),
+                            ),
+                          ],
                         ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    context.tr('systemNoIncidentsDesc'),
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      color: isDark
-                          ? AppColors.darkTextSecondary
-                          : const Color(0xFF64748B),
-                      height: 1.4,
+                        const SizedBox(height: 8),
+                        Text(
+                          context.tr('systemNoIncidentsDesc'),
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: isDark
+                                ? AppColors.darkTextSecondary
+                                : const Color(0xFF64748B),
+                            height: 1.4,
+                          ),
+                        ),
+                      ],
+                    )
+                  : Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: _incidents.map((inc) {
+                        return Padding(
+                          padding: const EdgeInsets.only(bottom: 10),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  const Icon(Icons.warning_amber_rounded, color: Color(0xFFF59E0B), size: 18),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      inc['title']?.toString() ?? 'Insiden Sistem',
+                                      style: TextStyle(
+                                        fontSize: 13.5,
+                                        fontWeight: FontWeight.w700,
+                                        color: isDark ? Colors.white : const Color(0xFF0F172A),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                '${inc['severity'] ?? ''} • ${inc['description'] ?? ''}',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: isDark ? AppColors.darkTextSecondary : const Color(0xFF64748B),
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      }).toList(),
                     ),
-                  ),
-                ],
-              ),
             ),
           ],
         ),

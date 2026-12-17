@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../../../../core/core.dart';
 import '../../../lock/presentation/screens/app_lock_screen.dart';
+import '../../domain/account_controller.dart';
 
 class BiometricSettingsScreen extends StatefulWidget {
   const BiometricSettingsScreen({super.key});
@@ -102,8 +103,9 @@ class _BiometricSettingsScreenState extends State<BiometricSettingsScreen> {
 
     if (newPin != null && newPin.length == 6) {
       await _lockCtrl.setPinCode(newPin);
+      await AccountController.instance.setTwoStepVerification(true, pin: newPin);
       if (context.mounted) {
-        LajuToast.success(context, 'PIN berhasil diperbarui!');
+        LajuToast.success(context, 'PIN berhasil diperbarui dan disinkronkan!');
       }
     }
   }

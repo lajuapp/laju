@@ -479,6 +479,7 @@ class _UserProfileScreenState extends State<UserProfileScreen> {
                   MaterialPageRoute(
                     builder: (context) => KeyVerificationScreen(
                       contactName: widget.contactName,
+                      peerUserId: _resolvedUserId ?? widget.userId,
                       safetyNumber: _resolvedSafetyNumber,
                     ),
                   ),
@@ -815,6 +816,7 @@ class _UserProfileScreenState extends State<UserProfileScreen> {
                               MaterialPageRoute(
                                 builder: (context) => KeyVerificationScreen(
                                   contactName: widget.contactName,
+                                  peerUserId: _resolvedUserId ?? widget.userId,
                                   safetyNumber: _resolvedSafetyNumber,
                                 ),
                               ),

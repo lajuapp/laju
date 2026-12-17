@@ -482,7 +482,7 @@ class LajuE2eeService {
       final resolvedUrl = resolveMediaUrl(mediaUrl);
       if (resolvedUrl.isEmpty) return null;
       final uri = Uri.parse(resolvedUrl);
-      final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+      final client = ApiClient.instance.createHttpClient(timeout: const Duration(seconds: 15));
       try {
         final req = await client.getUrl(uri).timeout(const Duration(seconds: 30));
         final token = ApiClient.instance.authToken;

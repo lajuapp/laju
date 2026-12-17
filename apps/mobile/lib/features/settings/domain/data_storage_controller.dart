@@ -6,6 +6,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
 import '../../../core/services/local_database.dart';
 import '../../../core/services/laju_media_cache_manager.dart';
+import '../../../core/network/api_client.dart';
+import '../../../core/config/env_config.dart';
+import '../../calls/domain/webrtc_call_service.dart';
 import '../../conversations/domain/conversation_service.dart';
 
 class ChatStorageItem {
@@ -69,10 +72,31 @@ class DataStorageController extends ChangeNotifier {
 
   DateTime _networkStatsResetDate = DateTime.now();
 
-  // Auto-Download Settings
+  // Auto-Download & Call Data Saver Settings
   Set<String> _mobileDataTypes = {'photos'};
   Set<String> _wifiTypes = {'photos', 'audio', 'videos', 'documents'};
   Set<String> _roamingTypes = <String>{};
+  bool _useLessDataForCalls = false;
+
+  bool get useLessDataForCalls => _useLessDataForCalls;
+
+  /// Checks whether auto-download is enabled for a media category ('photos', 'audio', 'videos', 'documents').
+  bool shouldAutoDownload(String mediaType, {bool isWifi = true, bool isRoaming = false}) {
+    final normalized = mediaType.toLowerCase();
+    if (isRoaming) return _roamingTypes.contains(normalized);
+    if (isWifi) return _wifiTypes.contains(normalized);
+    return _mobileDataTypes.contains(normalized);
+  }
+
+  Future<void> setUseLessDataForCalls(bool value) async {
+    _useLessDataForCalls = value;
+    WebRTCCallService.instance.useLessDataForCalls = value;
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('laju_use_less_data_calls', value);
+    } catch (_) {}
+  }
 
   // Proxy Settings
   bool _useProxy = false;
@@ -87,12 +111,22 @@ class DataStorageController extends ChangeNotifier {
     try {
       final prefs = await SharedPreferences.getInstance();
 
-      // Proxy Settings
+      // Proxy Settings — wire directly to ApiClient & WebSocket clients
       _useProxy = prefs.getBool('laju_use_proxy') ?? false;
       _proxyHost = prefs.getString('laju_proxy_host') ?? 'proxy.laju.internal';
       _proxyPort = prefs.getInt('laju_proxy_port') ?? 1080;
       _proxySecret = prefs.getString('laju_proxy_secret') ?? '';
-      _proxyStatus = _useProxy ? 'connected' : 'disconnected';
+      _proxyStatus = _useProxy ? 'connecting' : 'disconnected';
+      ApiClient.instance.configureProxy(
+        enabled: _useProxy,
+        host: _proxyHost,
+        port: _proxyPort,
+        secret: _proxySecret,
+      );
+
+      // Call Data Saver
+      _useLessDataForCalls = prefs.getBool('laju_use_less_data_calls') ?? false;
+      WebRTCCallService.instance.useLessDataForCalls = _useLessDataForCalls;
 
       // Auto-download Settings
       final mobileList = prefs.getStringList('laju_mobile_data_types');
@@ -103,6 +137,11 @@ class DataStorageController extends ChangeNotifier {
 
       final roamingList = prefs.getStringList('laju_roaming_types');
       if (roamingList != null) _roamingTypes = Set.from(roamingList);
+
+      // Gate automatic background media preloads by user auto-download policy
+      LajuMediaCacheManager.instance.autoDownloadChecker = (mediaType) {
+        return shouldAutoDownload(mediaType);
+      };
 
       // Network Stats Loading
       final hasSeeded = prefs.getBool('laju_net_has_seeded') ?? false;
@@ -416,12 +455,26 @@ class DataStorageController extends ChangeNotifier {
     _persistNetworkStats();
   }
 
-  void recordCallStats({required int durationSeconds, required bool isVideo}) {
+  void recordCallStats({
+    required int durationSeconds,
+    required bool isVideo,
+    int? actualBytesSent,
+    int? actualBytesReceived,
+  }) {
     _callsCount += 1;
-    final ratePerSec = isVideo ? 120 * 1024 : 25 * 1024;
-    final bytesUsed = durationSeconds * ratePerSec;
-    _callsBytesSent += bytesUsed ~/ 2;
-    _callsBytesReceived += bytesUsed ~/ 2;
+    final hasRealStats = (actualBytesSent != null && actualBytesSent > 0) ||
+        (actualBytesReceived != null && actualBytesReceived > 0);
+    if (hasRealStats) {
+      _callsBytesSent += actualBytesSent ?? 0;
+      _callsBytesReceived += actualBytesReceived ?? 0;
+    } else {
+      final ratePerSec = isVideo
+          ? (_useLessDataForCalls ? 45 * 1024 : 120 * 1024)
+          : (_useLessDataForCalls ? 14 * 1024 : 25 * 1024);
+      final bytesUsed = durationSeconds * ratePerSec;
+      _callsBytesSent += bytesUsed ~/ 2;
+      _callsBytesReceived += bytesUsed ~/ 2;
+    }
     notifyListeners();
     _persistNetworkStats();
   }
@@ -488,35 +541,49 @@ class DataStorageController extends ChangeNotifier {
   // ── Actions - Proxy ────────────────────────────────────────────────────────
   Future<void> setUseProxy(bool value) async {
     _useProxy = value;
+    ApiClient.instance.configureProxy(
+      enabled: _useProxy,
+      host: _proxyHost,
+      port: _proxyPort,
+      secret: _proxySecret,
+    );
     if (!value) {
       _proxyStatus = 'disconnected';
       _proxyPingMs = null;
     } else {
-      _proxyStatus = 'connected';
-      _proxyPingMs = 38;
+      _proxyStatus = 'connecting';
+      _proxyPingMs = null;
     }
     notifyListeners();
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool('laju_use_proxy', value);
     } catch (_) {}
+    if (value) {
+      await testProxyConnection();
+    }
   }
 
   Future<void> updateProxyConfig({required String host, required int port, required String secret}) async {
-    _proxyHost = host;
+    _proxyHost = host.trim();
     _proxyPort = port;
-    _proxySecret = secret;
-    if (_useProxy) {
-      _proxyStatus = 'connected';
-      _proxyPingMs = 42;
-    }
+    _proxySecret = secret.trim();
+    ApiClient.instance.configureProxy(
+      enabled: _useProxy,
+      host: _proxyHost,
+      port: _proxyPort,
+      secret: _proxySecret,
+    );
     notifyListeners();
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString('laju_proxy_host', host);
-      await prefs.setInt('laju_proxy_port', port);
-      await prefs.setString('laju_proxy_secret', secret);
+      await prefs.setString('laju_proxy_host', _proxyHost);
+      await prefs.setInt('laju_proxy_port', _proxyPort);
+      await prefs.setString('laju_proxy_secret', _proxySecret);
     } catch (_) {}
+    if (_useProxy) {
+      await testProxyConnection();
+    }
   }
 
   Future<bool> testProxyConnection() async {
@@ -530,26 +597,48 @@ class DataStorageController extends ChangeNotifier {
       return false;
     }
 
+    HttpClient? testClient;
     try {
       final sw = Stopwatch()..start();
-      final socket = await Socket.connect(
-        _proxyHost.trim(),
-        _proxyPort,
-        timeout: const Duration(seconds: 4),
-      );
-      sw.stop();
-      await socket.close();
+      testClient = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 5)
+        ..findProxy = (_) => 'PROXY ${_proxyHost.trim()}:$_proxyPort';
+      if (_proxySecret.trim().isNotEmpty) {
+        final parts = _proxySecret.trim().split(':');
+        final user = parts.first;
+        final pass = parts.length > 1 ? parts.sublist(1).join(':') : '';
+        testClient.addProxyCredentials(
+          _proxyHost.trim(),
+          _proxyPort,
+          '',
+          HttpClientBasicCredentials(user, pass),
+        );
+      }
 
-      _proxyStatus = 'connected';
-      _proxyPingMs = sw.elapsedMilliseconds;
+      final healthUri = Uri.parse('${EnvConfig.instance.apiBaseUrl}/health');
+      final req = await testClient.getUrl(healthUri).timeout(const Duration(seconds: 5));
+      final res = await req.close().timeout(const Duration(seconds: 5));
+      await res.drain<void>();
+      sw.stop();
+
+      if (res.statusCode >= 200 && res.statusCode < 500) {
+        _proxyStatus = 'connected';
+        _proxyPingMs = sw.elapsedMilliseconds;
+        notifyListeners();
+        return true;
+      }
+      _proxyStatus = 'error';
+      _proxyPingMs = null;
       notifyListeners();
-      return true;
+      return false;
     } catch (e) {
       debugPrint('[DataStorageController] testProxyConnection error: $e');
       _proxyStatus = 'error';
       _proxyPingMs = null;
       notifyListeners();
       return false;
+    } finally {
+      testClient?.close(force: true);
     }
   }
 

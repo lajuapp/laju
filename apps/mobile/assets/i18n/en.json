@@ -848,7 +848,7 @@
   "remoteCameraOff": "Peer's camera is off",
   "cameraPermissionRequired": "Camera permission is required to switch to video call",
   "cameraStartFailed": "Unable to access camera. Please try again.",
-  "lajuVerifyMenuTitle": "LAJU Verify & Connected Apps",
+  "lajuVerifyMenuTitle": "Connected Apps",
   "lajuVerifyNotifPrefix": "Verification code for",
   "lajuVerifyOfficialChannelSub": "Official verified OTP & security channel",
   "lajuVerifyConnectedApps": "Connected Apps",

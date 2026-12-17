@@ -68,10 +68,28 @@ export class CallsController {
   createGroupCall(
     @CurrentUser('userId') userId: string,
     @CurrentUser('deviceId') deviceId: string,
-    @Body('conversationId') conversationId: string,
-    @Body('isVideo') isVideo?: boolean
+    @Body('conversationId') conversationId?: string,
+    @Body('isVideo') isVideo?: boolean,
+    @Body('participantUserIds') participantUserIds?: string[],
+    @Body('groupName') groupName?: string
   ) {
-    return this.callsService.createGroupCall(userId, deviceId, conversationId, isVideo);
+    return this.callsService.createGroupCall(
+      userId,
+      deviceId,
+      conversationId,
+      isVideo,
+      participantUserIds,
+      groupName
+    );
+  }
+
+  @Post(':id/invite')
+  inviteToCall(
+    @CurrentUser('userId') userId: string,
+    @Param('id') callId: string,
+    @Body('targetUserId') targetUserId: string
+  ) {
+    return this.callsService.inviteParticipant(userId, callId, targetUserId);
   }
 
   @Post(':id/accept')

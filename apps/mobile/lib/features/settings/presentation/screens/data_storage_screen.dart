@@ -512,6 +512,60 @@ class _DataStorageScreenState extends State<DataStorageScreen> {
 
                 const SizedBox(height: 16),
 
+                // Call Data Saver Section
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+                  child: Text(
+                    'PANGGILAN',
+                    style: TextStyle(
+                      fontWeight: FontWeight.w800,
+                      fontSize: 12,
+                      color: isDark ? AppColors.darkTextSecondary : const Color(0xFF6B7280),
+                      letterSpacing: 0.8,
+                    ),
+                  ),
+                ),
+                LajuGlassCard(
+                  padding: EdgeInsets.zero,
+                  borderRadius: 20,
+                  blurSigma: 16,
+                  child: Material(
+                    color: Colors.transparent,
+                    child: SwitchListTile(
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                      activeThumbColor: AppColors.primary,
+                      activeTrackColor: AppColors.primary.withValues(alpha: 0.4),
+                      title: Text(
+                        'Kurangi penggunaan data untuk panggilan',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w600,
+                          color: isDark ? Colors.white : const Color(0xFF111827),
+                        ),
+                      ),
+                      subtitle: Text(
+                        'Menurunkan bitrate audio/video WebRTC untuk menghemat kuota internet',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: isDark ? AppColors.darkTextSecondary : const Color(0xFF6B7280),
+                        ),
+                      ),
+                      value: controller.useLessDataForCalls,
+                      onChanged: (val) async {
+                        await controller.setUseLessDataForCalls(val);
+                        if (context.mounted) {
+                          LajuToast.info(
+                            context,
+                            val ? 'Mode hemat data panggilan diaktifkan' : 'Mode hemat data panggilan dinonaktifkan',
+                          );
+                        }
+                      },
+                    ),
+                  ),
+                ),
+
+                const SizedBox(height: 16),
+
                 // Proxy Section
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),

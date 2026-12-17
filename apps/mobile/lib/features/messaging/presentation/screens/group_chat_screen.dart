@@ -7,8 +7,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:intl/intl.dart';
 import '../../../../core/core.dart';
 import '../../domain/models/message_model.dart';
+import '../../domain/models/scheduled_message_model.dart';
 import '../widgets/chat_bubble.dart';
 import '../widgets/chat_input_bar.dart';
+import '../widgets/schedule_message_sheet.dart';
 import '../../../calls/presentation/screens/active_group_call_screen.dart';
 import '../widgets/attachment_bottom_sheet.dart';
 import '../../../conversations/presentation/screens/group_profile_screen.dart';
@@ -51,6 +53,8 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
   StreamSubscription<Map<String, String>>? _rtReadSub;
   StreamSubscription<String>? _rtPurgedSub;
   StreamSubscription<String>? _rtGroupDeletedSub;
+  StreamSubscription<Map<String, dynamic>>? _rtWsEventSub;
+  List<ScheduledMessageModel> _scheduledMessages = [];
   bool _showScrollToBottom = false;
 
   DateTime? _lastClearedAt;
@@ -76,7 +80,20 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
       _messages = List<MessageModel>.from(mem);
     }
     _loadMessages();
+    _loadScheduledMessages();
     _startPolling();
+
+    _rtWsEventSub = ChatWebSocketService.instance.eventStream.listen((ev) {
+      if (!mounted) return;
+      if (ev['type'] == 'SCHEDULED_MESSAGE_SENT') {
+        final convId = ev['conversationId']?.toString() ?? '';
+        final realId = ConversationService.instance.resolveConversationId(widget.groupId);
+        if (convId == widget.groupId || convId == realId) {
+          _loadScheduledMessages();
+          _syncMessages(incremental: true);
+        }
+      }
+    });
 
     // Listen to 0ms instant real-time message stream from WebSocket
     _rtMsgSub = ConversationService.instance.realtimeMessageStream.listen((msg) {
@@ -236,6 +253,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
     _rtReadSub?.cancel();
     _rtPurgedSub?.cancel();
     _rtGroupDeletedSub?.cancel();
+    _rtWsEventSub?.cancel();
     ChatWebSocketService.instance.isConnectedNotifier.removeListener(_onWsConnectionChanged);
 
     _inGroupSearchController.dispose();
@@ -810,13 +828,83 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
                 _messages[idx] = sent;
               }
             });
+            if (loc.isLive) {
+              LocationService.instance.startLiveLocationSharing(
+                conversationId: widget.groupId,
+                messageId: sent.id,
+                expiresAt: loc.liveExpiresAt ?? DateTime.now().add(Duration(minutes: loc.liveDurationMinutes ?? 60)),
+                initialLocation: loc,
+              );
+            }
             _syncMessages(incremental: true);
           }
         }
       } else if (result.type == AttachmentType.sticker) {
         _openStickerPicker();
+      } else if (result.type == AttachmentType.schedule) {
+        await _openScheduleMessageComposer();
       }
     }
+  }
+
+  Future<void> _loadScheduledMessages() async {
+    final items = await ConversationService.instance.fetchScheduledMessages(widget.groupId);
+    if (mounted) {
+      setState(() {
+        _scheduledMessages = items;
+      });
+    }
+  }
+
+  Future<bool> _openScheduleMessageComposer({String initialText = ''}) async {
+    final draft = await ScheduleMessageSheet.show(
+      context,
+      recipientName: widget.groupName ?? 'Grup',
+      initialText: initialText,
+    );
+    if (draft == null || !mounted) return false;
+
+    final replyContext = _replyingTo;
+    LajuToast.info(context, 'Menjadwalkan pesan...');
+    final created = await ConversationService.instance.scheduleMessage(
+      conversationId: widget.groupId,
+      scheduledAt: draft.scheduledAt,
+      text: draft.text,
+      messageType: draft.messageType,
+      attachmentPath: draft.attachmentPath,
+      attachmentName: draft.attachmentName,
+      attachmentSize: draft.attachmentSize,
+      replyTo: replyContext,
+    );
+
+    if (!mounted) return false;
+    if (created != null) {
+      if (replyContext != null) {
+        setState(() => _replyingTo = null);
+      }
+      LajuToast.success(context, 'Pesan grup berhasil dijadwalkan');
+      await _loadScheduledMessages();
+      return true;
+    } else {
+      LajuToast.error(context, 'Gagal menjadwalkan pesan. Periksa koneksi Anda.');
+      return false;
+    }
+  }
+
+  void _openScheduledMessagesSheet() {
+    ScheduledMessagesListSheet.show(
+      context,
+      conversationId: widget.groupId,
+      recipientName: widget.groupName ?? 'Grup',
+      initialItems: _scheduledMessages,
+      onChanged: () {
+        _loadScheduledMessages();
+        _syncMessages(incremental: true);
+      },
+      onCreateNew: () {
+        _openScheduleMessageComposer();
+      },
+    );
   }
 
   void _openStickerPicker() {
@@ -1470,11 +1558,11 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
                   titleSpacing: 0,
                   backgroundColor: isDark ? AppColors.darkSurface : Colors.white,
                   title: GestureDetector(
-                    onTap: () {
+                    onTap: () async {
                       final effectiveAvatar = (group?.avatarPath != null && group!.avatarPath!.isNotEmpty)
                           ? group!.avatarPath
                           : widget.avatarUrl;
-                      Navigator.push(
+                      final action = await Navigator.push(
                         context,
                         MaterialPageRoute(
                           builder: (context) => GroupProfileScreen(
@@ -1485,6 +1573,9 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
                           ),
                         ),
                       );
+                      if (action == 'search' && mounted) {
+                        setState(() => _isSearching = true);
+                      }
                     },
                     child: Row(
                       children: [
@@ -1641,10 +1732,16 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
                             );
                             break;
                           case 'disappearing':
+                            final curSecs = group?.disappearingSeconds;
+                            final curTimerLabel = curSecs == 86400
+                                ? '24 hours'
+                                : (curSecs == 604800
+                                    ? '7 days'
+                                    : (curSecs == 7776000 ? '90 days' : 'Off'));
                             final res = await Navigator.push<String>(
                               context,
                               MaterialPageRoute(
-                                builder: (context) => const DisappearingMessagesScreen(initialTimer: 'Off'),
+                                builder: (context) => DisappearingMessagesScreen(initialTimer: curTimerLabel),
                               ),
                             );
                             if (res != null && mounted) {
@@ -1652,7 +1749,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
                               if (res == '24 hours') seconds = 86400;
                               else if (res == '7 days') seconds = 604800;
                               else if (res == '90 days') seconds = 7776000;
-                              await ConversationService.instance.updateConversationDisappearingTimer(widget.groupId, seconds);
+                              await GroupController.instance.setDisappearingSeconds(widget.groupId, seconds);
                             }
                             break;
                           case 'destructive_wipe':
@@ -1986,6 +2083,9 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
                   editingMessage: _editingMessage,
                   onCancelEdit: _cancelEdit,
                   onConfirmEdit: _confirmEditMessage,
+                  onScheduleMessage: (text) => _openScheduleMessageComposer(initialText: text),
+                  scheduledCount: _scheduledMessages.length,
+                  onOpenScheduledMessages: _openScheduledMessagesSheet,
                   onTypingChanged: (isTyping) {
                     ConversationService.instance.sendTypingStatus(widget.groupId, isTyping);
                   },

@@ -1,4 +1,4 @@
-import { IsOptional, IsString, IsEmail, Matches, MinLength, MaxLength, IsBoolean, ValidateIf } from 'class-validator';
+import { IsOptional, IsString, IsEmail, Matches, MinLength, MaxLength, IsBoolean, ValidateIf, IsArray, IsInt, Min } from 'class-validator';
 
 export class UpdateUserProfileDto {
   @IsOptional()
@@ -43,6 +43,71 @@ export class UpdateUserProfileDto {
   @IsString()
   @MaxLength(128)
   e2eePublicKey?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  securityNotificationsEnabled?: boolean;
+}
+
+export class UpdatePrivacyDto {
+  @IsOptional()
+  @IsString()
+  privacyLastSeen?: string;
+
+  @IsOptional()
+  @IsString()
+  privacyProfilePhoto?: string;
+
+  @IsOptional()
+  @IsString()
+  privacyAbout?: string;
+
+  @IsOptional()
+  @IsString()
+  privacyGroups?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  privacyReadReceipts?: boolean;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  privacyDisappearingSeconds?: number | null;
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  privacyLastSeenExcludedIds?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  privacyProfilePhotoExcludedIds?: string[];
+
+  @IsOptional()
+  @IsBoolean()
+  securityNotificationsEnabled?: boolean;
+}
+
+export class BlockUserDto {
+  @IsString()
+  targetUserId!: string;
+}
+
+export class SyncContactDto {
+  @IsString()
+  contactUserId!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  displayName?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(32)
+  phoneNumber?: string;
 }
 
 export class SearchUsersQueryDto {

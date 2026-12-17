@@ -1543,5 +1543,188 @@ export class AuthenticationService {
       ...tokens
     };
   }
+
+  async listPasskeys(userId: string) {
+    const passkeys = await (this.prisma as any).userPasskey.findMany({
+      where: { userId },
+      orderBy: { createdAt: 'desc' },
+      select: {
+        id: true,
+        name: true,
+        algorithm: true,
+        deviceModel: true,
+        lastUsedAt: true,
+        createdAt: true
+      }
+    });
+    return { passkeys };
+  }
+
+  async registerPasskey(
+    userId: string,
+    deviceId: string | undefined,
+    body: { name: string; publicKey: string; algorithm?: string; deviceModel?: string }
+  ) {
+    const publicKey = (body?.publicKey || '').trim();
+    const name = (body?.name || '').trim() || 'Passkey Perangkat';
+    if (!publicKey) {
+      throw new BadRequestException('publicKey is required');
+    }
+    const rawKey = Buffer.from(publicKey, 'base64');
+    if (rawKey.length !== 32) {
+      throw new BadRequestException('publicKey must be a 32-byte base64 Ed25519 public key');
+    }
+
+    const created = await (this.prisma as any).userPasskey.create({
+      data: {
+        userId,
+        deviceId: deviceId || null,
+        name,
+        publicKey,
+        algorithm: body.algorithm || 'Ed25519',
+        deviceModel: body.deviceModel || 'Mobile Device'
+      },
+      select: {
+        id: true,
+        name: true,
+        algorithm: true,
+        deviceModel: true,
+        lastUsedAt: true,
+        createdAt: true
+      }
+    });
+
+    await this.prisma.securityEvent.create({
+      data: {
+        userId,
+        deviceId: deviceId || null,
+        eventType: 'PASSKEY_REGISTERED',
+        severity: 'LOW',
+        details: JSON.stringify({ passkeyId: created.id, name: created.name })
+      }
+    }).catch(() => {});
+
+    return { success: true, passkey: created };
+  }
+
+  async deletePasskey(userId: string, passkeyId: string) {
+    const deleted = await (this.prisma as any).userPasskey.deleteMany({
+      where: { id: passkeyId, userId }
+    });
+    if (deleted.count === 0) {
+      throw new NotFoundException('Passkey not found');
+    }
+    return { success: true, deletedId: passkeyId };
+  }
+
+  async createPasskeyChallenge(passkeyId?: string, username?: string) {
+    const challengeId = crypto.randomUUID();
+    const challenge = crypto.randomBytes(32).toString('hex');
+    const payload = JSON.stringify({
+      challenge,
+      passkeyId: passkeyId || null,
+      username: username || null,
+      createdAt: Date.now()
+    });
+    await this.redisService.set(`passkey:challenge:${challengeId}`, payload, 'EX', 180);
+    return { challengeId, challenge, expiresInSeconds: 180 };
+  }
+
+  async verifyPasskeyLogin(body: {
+    challengeId: string;
+    passkeyId: string;
+    signature: string;
+    deviceUuid: string;
+    deviceName?: string;
+  }) {
+    if (!body?.challengeId || !body?.passkeyId || !body?.signature || !body?.deviceUuid) {
+      throw new BadRequestException('challengeId, passkeyId, signature, and deviceUuid are required');
+    }
+    const rawState = await this.redisService.get(`passkey:challenge:${body.challengeId}`);
+    if (!rawState) {
+      throw new UnauthorizedException('Passkey challenge expired or invalid');
+    }
+    await this.redisService.del(`passkey:challenge:${body.challengeId}`).catch(() => {});
+    const state = JSON.parse(rawState);
+
+    const passkey = await (this.prisma as any).userPasskey.findUnique({
+      where: { id: body.passkeyId },
+      include: { user: true }
+    });
+    if (!passkey || !passkey.user) {
+      throw new UnauthorizedException('Passkey not found');
+    }
+    if (passkey.user.status === 'SUSPENDED') {
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'ACCOUNT_SUSPENDED',
+        message: 'Akun Anda telah ditangguhkan.',
+        reason: passkey.user.suspendedReason || 'Pelanggaran ketentuan layanan'
+      });
+    }
+    if (passkey.user.status !== 'ACTIVE') {
+      throw new UnauthorizedException('Account is not active');
+    }
+
+    // Verify Ed25519 signature over challenge string
+    const rawPub = Buffer.from(passkey.publicKey, 'base64');
+    const spkiPrefix = Buffer.from('302a300506032b6570032100', 'hex');
+    const keyObj = crypto.createPublicKey({
+      key: Buffer.concat([spkiPrefix, rawPub]),
+      format: 'der',
+      type: 'spki'
+    });
+    const sigBuf = Buffer.from(body.signature, 'base64');
+    const ok = crypto.verify(null, Buffer.from(state.challenge, 'utf8'), keyObj, sigBuf);
+    if (!ok) {
+      throw new UnauthorizedException('Invalid passkey cryptographic signature');
+    }
+
+    await (this.prisma as any).userPasskey.update({
+      where: { id: passkey.id },
+      data: { lastUsedAt: new Date() }
+    });
+
+    let device = await this.prisma.device.findUnique({
+      where: { deviceUuid: body.deviceUuid }
+    });
+    if (!device) {
+      device = await this.prisma.device.create({
+        data: {
+          userId: passkey.user.id,
+          deviceUuid: body.deviceUuid,
+          name: body.deviceName || passkey.deviceModel || 'Passkey Device',
+          status: 'ACTIVE',
+          lastSeenAt: new Date()
+        }
+      });
+    } else {
+      if (device.status === 'REVOKED' || device.status === 'CONTAINED' || device.status === 'DECOMMISSIONED') {
+        throw new UnauthorizedException(`Device is ${device.status}`);
+      }
+      device = await this.prisma.device.update({
+        where: { id: device.id },
+        data: {
+          userId: passkey.user.id,
+          status: 'ACTIVE',
+          lastSeenAt: new Date()
+        }
+      });
+    }
+
+    const tokens = await this.generateTokens(passkey.user.id, device.id);
+    return {
+      success: true,
+      user: {
+        id: passkey.user.id,
+        username: passkey.user.username,
+        email: passkey.user.email,
+        phoneNumber: passkey.user.phoneNumber,
+        twoFactorEnabled: passkey.user.twoFactorEnabled
+      },
+      device: { id: device.id, deviceUuid: device.deviceUuid },
+      ...tokens
+    };
+  }
 }
 

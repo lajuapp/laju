@@ -45,7 +45,23 @@ class AddStatusSheet extends StatefulWidget {
         ),
       );
       if (result != null && context.mounted) {
-        await onStatusPosted(result);
+        if (result.id != null && !result.id!.startsWith('local_')) {
+          await onStatusPosted(result);
+        } else if (result.isPhoto && result.imageAsset != null) {
+          final posted = await StatusService.instance.postStatus(
+            type: 'IMAGE',
+            content: result.imageAsset!,
+            caption: result.text.isNotEmpty ? result.text : null,
+            backgroundColor: result.backgroundColor,
+          );
+          if (posted != null && context.mounted) {
+            await onStatusPosted(posted);
+          } else if (context.mounted) {
+            LajuToast.error(context, 'Gagal mengirim status foto');
+          }
+        } else {
+          LajuToast.error(context, 'Gagal mengirim status ke server');
+        }
       }
     } else if (action is _TextAction) {
       final result = await Navigator.push<StatusStoryItem>(
@@ -55,7 +71,17 @@ class AddStatusSheet extends StatefulWidget {
         ),
       );
       if (result != null && context.mounted) {
-        await onStatusPosted(result);
+        final posted = await StatusService.instance.postStatus(
+          type: 'TEXT',
+          content: result.text,
+          backgroundColor: result.backgroundColor,
+          fontStyle: result.fontStyle,
+        );
+        if (posted != null && context.mounted) {
+          await onStatusPosted(posted);
+        } else if (context.mounted) {
+          LajuToast.error(context, 'Gagal mengirim status teks');
+        }
       }
     } else if (action is _MediaAction) {
       final media = action.media;
@@ -74,7 +100,11 @@ class AddStatusSheet extends StatefulWidget {
           ),
         );
         if (result != null && context.mounted) {
-          await onStatusPosted(result);
+          if (result.id != null && !result.id!.startsWith('local_')) {
+            await onStatusPosted(result);
+          } else {
+            LajuToast.error(context, 'Gagal mengunggah video status');
+          }
         }
       } else {
         final result = await Navigator.push<StatusStoryItem>(
@@ -84,14 +114,20 @@ class AddStatusSheet extends StatefulWidget {
           ),
         );
         if (result != null && context.mounted) {
-          final posted = await StatusService.instance.postStatus(
-            type: 'IMAGE',
-            content: result.imageAsset ?? media.path,
-            caption: result.text,
-            backgroundColor: result.backgroundColor,
-          );
-          if (posted != null && context.mounted) {
-            await onStatusPosted(posted);
+          if (result.id != null && !result.id!.startsWith('local_')) {
+            await onStatusPosted(result);
+          } else {
+            final posted = await StatusService.instance.postStatus(
+              type: 'IMAGE',
+              content: result.imageAsset ?? media.path,
+              caption: result.text.isNotEmpty ? result.text : null,
+              backgroundColor: result.backgroundColor,
+            );
+            if (posted != null && context.mounted) {
+              await onStatusPosted(posted);
+            } else if (context.mounted) {
+              LajuToast.error(context, 'Gagal mengirim status foto');
+            }
           }
         }
       }
@@ -105,14 +141,20 @@ class AddStatusSheet extends StatefulWidget {
           ),
         );
         if (result != null && context.mounted) {
-          final posted = await StatusService.instance.postStatus(
-            type: 'IMAGE',
-            content: result.imageAsset ?? path,
-            caption: result.text,
-            backgroundColor: result.backgroundColor,
-          );
-          if (posted != null && context.mounted) {
-            await onStatusPosted(posted);
+          if (result.id != null && !result.id!.startsWith('local_')) {
+            await onStatusPosted(result);
+          } else {
+            final posted = await StatusService.instance.postStatus(
+              type: 'IMAGE',
+              content: result.imageAsset ?? path,
+              caption: result.text.isNotEmpty ? result.text : null,
+              backgroundColor: result.backgroundColor,
+            );
+            if (posted != null && context.mounted) {
+              await onStatusPosted(posted);
+            } else if (context.mounted) {
+              LajuToast.error(context, 'Gagal mengirim status foto');
+            }
           }
         }
       }
@@ -166,7 +208,100 @@ class AddStatusSheet extends StatefulWidget {
 class _AddStatusSheetState extends State<AddStatusSheet> {
   List<DeviceRecentMedia> _mediaList = [];
   bool _isLoading = true;
-  final String _selectedFilter = 'Recents';
+  String _selectedFilter = 'Recents';
+
+  List<String> get _availableAlbums {
+    final albums = <String>['Recents', 'Foto', 'Video'];
+    final folders = <String>{};
+    for (final m in _mediaList) {
+      final parts = m.path.split('/');
+      if (parts.length >= 2) {
+        final parent = parts[parts.length - 2].trim();
+        if (parent.isNotEmpty && parent != '0' && parent != 'emulated') {
+          folders.add(parent);
+        }
+      }
+    }
+    albums.addAll(folders.toList()..sort());
+    return albums;
+  }
+
+  List<DeviceRecentMedia> get _filteredMedia {
+    if (_selectedFilter == 'Recents') return _mediaList;
+    if (_selectedFilter == 'Foto') {
+      return _mediaList.where((m) => !m.isVideo).toList();
+    }
+    if (_selectedFilter == 'Video') {
+      return _mediaList.where((m) => m.isVideo).toList();
+    }
+    return _mediaList.where((m) {
+      final parts = m.path.split('/');
+      return parts.length >= 2 && parts[parts.length - 2].trim() == _selectedFilter;
+    }).toList();
+  }
+
+  void _showAlbumPicker() {
+    final albums = _availableAlbums;
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: const Color(0xFF18222D),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(height: 10),
+            Container(
+              width: 36,
+              height: 4,
+              decoration: BoxDecoration(
+                color: Colors.white24,
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+            const SizedBox(height: 12),
+            const Text(
+              'Pilih Album Media',
+              style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 8),
+            Flexible(
+              child: ListView.builder(
+                shrinkWrap: true,
+                itemCount: albums.length,
+                itemBuilder: (_, i) {
+                  final album = albums[i];
+                  final selected = album == _selectedFilter;
+                  return ListTile(
+                    leading: Icon(
+                      album == 'Video'
+                          ? Icons.videocam_rounded
+                          : (album == 'Foto' ? Icons.photo_rounded : Icons.folder_rounded),
+                      color: selected ? AppColors.primary : Colors.white70,
+                    ),
+                    title: Text(
+                      album,
+                      style: TextStyle(
+                        color: selected ? AppColors.primary : Colors.white,
+                        fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                      ),
+                    ),
+                    trailing: selected ? const Icon(Icons.check_rounded, color: AppColors.primary) : null,
+                    onTap: () {
+                      setState(() => _selectedFilter = album);
+                      Navigator.pop(ctx);
+                    },
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 
   @override
   void initState() {
@@ -286,7 +421,7 @@ class _AddStatusSheetState extends State<AddStatusSheet> {
                 child: Row(
                   children: [
                     InkWell(
-                      onTap: () {},
+                      onTap: _showAlbumPicker,
                       borderRadius: BorderRadius.circular(8),
                       child: Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
@@ -329,7 +464,7 @@ class _AddStatusSheetState extends State<AddStatusSheet> {
                           crossAxisSpacing: 2,
                           mainAxisSpacing: 2,
                         ),
-                        itemCount: _mediaList.length + 1,
+                        itemCount: _filteredMedia.length + 1,
                         itemBuilder: (context, index) {
                           if (index == 0) {
                             // First Tile: Integrated Camera (WhatsApp style: tap = photo, hold = video)
@@ -360,7 +495,7 @@ class _AddStatusSheetState extends State<AddStatusSheet> {
                             );
                           }
 
-                          final media = _mediaList[index - 1];
+                          final media = _filteredMedia[index - 1];
                           return InkWell(
                             onTap: () => _handleMediaSelection(media),
                             child: Stack(

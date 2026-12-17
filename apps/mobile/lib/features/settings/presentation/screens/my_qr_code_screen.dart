@@ -19,11 +19,12 @@ class MyQrCodeScreen extends StatefulWidget {
 class _MyQrCodeScreenState extends State<MyQrCodeScreen> with TickerProviderStateMixin {
   final GlobalKey _qrCardKey = GlobalKey();
   late final TabController _tabController;
-  int _qrVersion = 1;
+  int _qrVersion = AccountController.instance.qrVersion;
 
   @override
   void initState() {
     super.initState();
+    _qrVersion = AccountController.instance.qrVersion;
     _tabController = TabController(
       length: 2,
       vsync: this,
@@ -313,10 +314,16 @@ class _MyQrCodeScreenState extends State<MyQrCodeScreen> with TickerProviderStat
               foregroundColor: Colors.white,
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
             ),
-            onPressed: () {
+            onPressed: () async {
               Navigator.pop(ctx);
-              setState(() => _qrVersion++);
-              LajuToast.success(context, context.tr('qrResetDone'));
+              final newVersion = await AccountController.instance.resetQrVersionOnBackend();
+              if (!mounted) return;
+              if (newVersion != null) {
+                setState(() => _qrVersion = newVersion);
+                LajuToast.success(context, context.tr('qrResetDone'));
+              } else {
+                LajuToast.error(context, 'Gagal mereset kode QR di server. Periksa koneksi Anda.');
+              }
             },
             child: Text(context.tr('reset'), style: const TextStyle(fontWeight: FontWeight.w700)),
           ),

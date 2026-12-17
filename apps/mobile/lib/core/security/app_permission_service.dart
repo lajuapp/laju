@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../services/device_media_service.dart';
 import '../services/location_service.dart';
+import '../services/push_notification_service.dart';
 import '../services/voice_note_service.dart';
 
 enum AppPermissionType {
@@ -79,9 +80,18 @@ class AppPermissionService {
         instance.setGranted(type, nativeGranted);
         return nativeGranted;
 
-      case AppPermissionType.contacts:
       case AppPermissionType.notification:
-        // Contacts and Notifications are handled natively via system intents (System Contact Picker / system push)
+        final hasNotif = await PushNotificationService.instance.hasNotificationPermission();
+        if (hasNotif) {
+          instance.setGranted(type, true);
+          return true;
+        }
+        final notifGranted = await PushNotificationService.instance.requestNotificationPermission();
+        instance.setGranted(type, notifGranted);
+        return notifGranted;
+
+      case AppPermissionType.contacts:
+        // Contacts are handled natively via system Contact Picker intent
         instance.setGranted(type, true);
         return true;
     }

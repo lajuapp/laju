@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../../../../core/core.dart';
 import '../../../../features/lock/presentation/screens/app_lock_screen.dart';
 
@@ -10,7 +11,22 @@ class ChatLockScreen extends StatefulWidget {
 }
 
 class _ChatLockScreenState extends State<ChatLockScreen> {
-  bool _isLockEnabled = true;
+  static const String _prefKey = 'laju_chat_lock_enabled';
+  bool _isLockEnabled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadState();
+  }
+
+  Future<void> _loadState() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getBool(_prefKey) ?? AppLockController.instance.isAppLockEnabled;
+      if (mounted) setState(() => _isLockEnabled = saved);
+    } catch (_) {}
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -185,6 +201,11 @@ class _ChatLockScreenState extends State<ChatLockScreen> {
                           setState(() {
                             _isLockEnabled = val;
                           });
+                          try {
+                            final prefs = await SharedPreferences.getInstance();
+                            await prefs.setBool(_prefKey, val);
+                            await AppLockController.instance.setBiometricEnabled(val);
+                          } catch (_) {}
                           if (context.mounted) {
                             if (val) {
                               LajuToast.success(context, 'Kunci obrolan berhasil diaktifkan');

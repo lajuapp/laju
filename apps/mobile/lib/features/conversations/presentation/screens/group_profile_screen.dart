@@ -33,6 +33,9 @@ class GroupProfileScreen extends StatefulWidget {
 
 class _GroupProfileScreenState extends State<GroupProfileScreen> {
   bool _isMuted = false;
+  bool _isSearchingMembers = false;
+  String _memberSearchQuery = '';
+  final TextEditingController _memberSearchController = TextEditingController();
   int _photoCount = 0;
   int _docCount = 0;
   int _linkCount = 0;
@@ -41,8 +44,42 @@ class _GroupProfileScreenState extends State<GroupProfileScreen> {
   @override
   void initState() {
     super.initState();
+    final existingConv = (ConversationService.instance.inMemoryConversations ??
+            ConversationService.instance.conversationsNotifier.value)
+        .cast<ConversationModel?>()
+        .firstWhere((c) => c?.id == widget.groupId, orElse: () => null);
+    _isMuted = existingConv?.isMuted ?? false;
     GroupController.instance.fetchGroupFromBackend(widget.groupId);
     _loadGroupMedia();
+  }
+
+  @override
+  void dispose() {
+    _memberSearchController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _copyInviteLink() async {
+    try {
+      final res = await ApiClient.instance.get(
+        ApiEndpoints.conversationInviteLink(widget.groupId),
+      );
+      if (res.isSuccess && res.rawJson is Map && res.rawJson['inviteUrl'] != null) {
+        final url = res.rawJson['inviteUrl'].toString();
+        await Clipboard.setData(ClipboardData(text: url));
+        if (mounted) {
+          LajuToast.success(context, 'Tautan undangan disalin: $url');
+        }
+        return;
+      }
+      if (mounted) {
+        LajuToast.error(context, res.errorMessage ?? 'Gagal membuat tautan undangan grup');
+      }
+    } catch (_) {
+      if (mounted) {
+        LajuToast.error(context, 'Gagal mengambil tautan undangan grup');
+      }
+    }
   }
 
   Future<void> _loadGroupMedia() async {
@@ -1244,7 +1281,7 @@ class _GroupProfileScreenState extends State<GroupProfileScreen> {
                 icon: Icon(Icons.search_rounded, color: textPrimary),
                 tooltip: 'Cari di Grup',
                 onPressed: () {
-                  LajuToast.info(context, 'Membuka pencarian pesan grup');
+                  Navigator.pop(context, 'search');
                 },
               ),
               PopupMenuButton<String>(
@@ -1253,6 +1290,8 @@ class _GroupProfileScreenState extends State<GroupProfileScreen> {
                 onSelected: (val) {
                   if (val == 'exit') {
                     _confirmExitGroup(group.name);
+                  } else if (val == 'add') {
+                    _showAddMemberSheet();
                   } else if (val == 'settings') {
                     Navigator.push(
                       context,
@@ -1438,12 +1477,16 @@ class _GroupProfileScreenState extends State<GroupProfileScreen> {
                             label: _isMuted ? 'Muted' : 'Mute',
                             isDark: isDark,
                             isActive: _isMuted,
-                            onTap: () {
-                              setState(() => _isMuted = !_isMuted);
-                              LajuToast.info(
-                                context,
-                                _isMuted ? 'Notifikasi grup dibisukan' : 'Notifikasi grup diaktifkan',
-                              );
+                            onTap: () async {
+                              final nextMuted = !_isMuted;
+                              setState(() => _isMuted = nextMuted);
+                              await ConversationService.instance.toggleMute(widget.groupId, nextMuted);
+                              if (mounted) {
+                                LajuToast.info(
+                                  context,
+                                  nextMuted ? 'Notifikasi grup dibisukan' : 'Notifikasi grup diaktifkan',
+                                );
+                              }
                             },
                           ),
                         ],
@@ -1686,10 +1729,42 @@ class _GroupProfileScreenState extends State<GroupProfileScreen> {
                                 color: AppColors.primary,
                               ),
                             ),
-                            const Icon(Icons.search_rounded, size: 20, color: AppColors.textSecondary),
+                            IconButton(
+                              constraints: const BoxConstraints(),
+                              padding: EdgeInsets.zero,
+                              icon: Icon(
+                                _isSearchingMembers ? Icons.close_rounded : Icons.search_rounded,
+                                size: 20,
+                                color: AppColors.textSecondary,
+                              ),
+                              onPressed: () {
+                                setState(() {
+                                  _isSearchingMembers = !_isSearchingMembers;
+                                  if (!_isSearchingMembers) {
+                                    _memberSearchController.clear();
+                                    _memberSearchQuery = '';
+                                  }
+                                });
+                              },
+                            ),
                           ],
                         ),
                       ),
+                      if (_isSearchingMembers)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                          child: TextField(
+                            controller: _memberSearchController,
+                            autofocus: true,
+                            onChanged: (v) => setState(() => _memberSearchQuery = v.trim().toLowerCase()),
+                            decoration: InputDecoration(
+                              hintText: 'Cari peserta grup...',
+                              isDense: true,
+                              prefixIcon: const Icon(Icons.search_rounded, size: 18),
+                              border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                            ),
+                          ),
+                        ),
                       const SizedBox(height: 4),
 
                       // Add Participant action
@@ -1726,14 +1801,17 @@ class _GroupProfileScreenState extends State<GroupProfileScreen> {
                           'Undang via Tautan',
                           style: TextStyle(fontWeight: FontWeight.w600, color: textPrimary, fontSize: 15),
                         ),
-                        onTap: () {
-                          LajuToast.info(context, 'Tautan undangan disalin ke clipboard');
-                        },
+                        onTap: _copyInviteLink,
                       ),
                       const Divider(height: 8),
 
                       // Members list
-                      ...members.map((member) {
+                      ...members
+                          .where((m) =>
+                              _memberSearchQuery.isEmpty ||
+                              m.name.toLowerCase().contains(_memberSearchQuery) ||
+                              m.phone.toLowerCase().contains(_memberSearchQuery))
+                          .map((member) {
                         return ListTile(
                           onTap: () => _showMemberActions(member, isUserAdmin),
                           leading: ModernAvatar(

@@ -1,4 +1,4 @@
-import { Controller, Post, Body, UseGuards, Get } from '@nestjs/common';
+import { Controller, Post, Body, UseGuards, Get, Delete, Param } from '@nestjs/common';
 import { AuthenticationService } from './authentication.service';
 import {
   RegisterDto,
@@ -46,6 +46,43 @@ export class AuthenticationController {
     @CurrentUser('deviceId') deviceId: string
   ) {
     return this.authService.logout(userId, deviceId);
+  }
+
+  @Get('passkeys')
+  @UseGuards(JwtAuthGuard)
+  listPasskeys(@CurrentUser('userId') userId: string) {
+    return this.authService.listPasskeys(userId);
+  }
+
+  @Post('passkeys/register')
+  @UseGuards(JwtAuthGuard)
+  registerPasskey(
+    @CurrentUser('userId') userId: string,
+    @CurrentUser('deviceId') deviceId: string,
+    @Body() body: { name: string; publicKey: string; algorithm?: string; deviceModel?: string }
+  ) {
+    return this.authService.registerPasskey(userId, deviceId, body);
+  }
+
+  @Delete('passkeys/:id')
+  @UseGuards(JwtAuthGuard)
+  deletePasskey(
+    @CurrentUser('userId') userId: string,
+    @Param('id') passkeyId: string
+  ) {
+    return this.authService.deletePasskey(userId, passkeyId);
+  }
+
+  @Post('passkeys/challenge')
+  createPasskeyChallenge(@Body() body?: { passkeyId?: string; username?: string }) {
+    return this.authService.createPasskeyChallenge(body?.passkeyId, body?.username);
+  }
+
+  @Post('passkeys/verify')
+  verifyPasskeyLogin(
+    @Body() body: { challengeId: string; passkeyId: string; signature: string; deviceUuid: string; deviceName?: string }
+  ) {
+    return this.authService.verifyPasskeyLogin(body);
   }
 
   /**

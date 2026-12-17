@@ -178,7 +178,7 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
 
   async createStatus(userId: string, dto: CreateStatusDto) {
     const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000); // 24 hours expiry
-    const created = await this.prisma.userStatusStory.create({
+    const created = await (this.prisma.userStatusStory as any).create({
       data: {
         userId,
         type: dto.type || StatusTypeDto.TEXT,
@@ -186,6 +186,9 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
         caption: dto.caption,
         backgroundColor: dto.backgroundColor,
         fontStyle: dto.fontStyle,
+        privacyMode: dto.privacyMode || 'contacts',
+        allowedUserIds: dto.allowedUserIds ?? [],
+        excludedUserIds: dto.excludedUserIds ?? [],
         expiresAt
       },
       include: {
@@ -270,17 +273,37 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
     });
     const convIds = myConversations.map((c) => c.conversationId);
 
-    const contactMembers = await this.prisma.conversationMember.findMany({
-      where: {
-        conversationId: { in: convIds },
-        userId: { not: userId },
-        leftAt: null
-      },
-      select: { userId: true },
-      distinct: ['userId']
-    });
+    const [contactMembers, blockedRows, mutedRows] = await Promise.all([
+      this.prisma.conversationMember.findMany({
+        where: {
+          conversationId: { in: convIds },
+          userId: { not: userId },
+          leftAt: null
+        },
+        select: { userId: true },
+        distinct: ['userId']
+      }),
+      (this.prisma as any).blockedUser.findMany({
+        where: {
+          OR: [{ blockerId: userId }, { blockedId: userId }]
+        },
+        select: { blockerId: true, blockedId: true }
+      }).catch(() => []),
+      (this.prisma as any).statusMutedContact.findMany({
+        where: { userId },
+        select: { mutedUserId: true }
+      }).catch(() => []),
+    ]);
 
-    const contactUserIds = contactMembers.map((m) => m.userId);
+    const blockedSet = new Set<string>();
+    for (const row of blockedRows) {
+      blockedSet.add(row.blockerId === userId ? row.blockedId : row.blockerId);
+    }
+    const mutedSet = new Set<string>(mutedRows.map((r: any) => r.mutedUserId));
+
+    const contactUserIds = contactMembers
+      .map((m) => m.userId)
+      .filter((id) => !blockedSet.has(id));
 
     // Zero-Knowledge Privacy: never expose statuses of random strangers when user has no contacts yet
     if (contactUserIds.length === 0) {
@@ -288,7 +311,7 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
     }
 
     // 2. Fetch all active stories from those contacts (bounded)
-    const stories = await this.prisma.userStatusStory.findMany({
+    const allStories: any[] = await this.prisma.userStatusStory.findMany({
       where: {
         userId: { in: contactUserIds },
         expiresAt: { gt: now }
@@ -309,6 +332,20 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
       }
     });
 
+    // Enforce per-story privacy settings (contacts / contacts_except / only_share)
+    const stories = allStories.filter((story) => {
+      const mode = (story.privacyMode || 'contacts').toLowerCase();
+      if (mode === 'only_share') {
+        const allowed: string[] = Array.isArray(story.allowedUserIds) ? story.allowedUserIds : [];
+        return allowed.includes(userId);
+      }
+      if (mode === 'contacts_except') {
+        const excluded: string[] = Array.isArray(story.excludedUserIds) ? story.excludedUserIds : [];
+        return !excluded.includes(userId);
+      }
+      return true;
+    });
+
     // 3. Group stories by user with single batched Redis MGET for avatars
     const uniqueStoryUserIds = Array.from(new Set(stories.map((s) => s.userId)));
     const avatarMap = new Map<string, string | null>();
@@ -327,6 +364,7 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
           username: story.user.username,
           phoneNumber: story.user.phoneNumber,
           avatarUrl: avatarMap.get(story.userId) ?? null,
+          isMuted: mutedSet.has(story.userId),
           stories: []
         });
       }
@@ -334,6 +372,35 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
     }
 
     return Array.from(userStoryMap.values());
+  }
+
+  async getMutedStatusContacts(userId: string) {
+    const rows = await (this.prisma as any).statusMutedContact.findMany({
+      where: { userId },
+      select: { mutedUserId: true, createdAt: true }
+    });
+    return {
+      mutedUserIds: rows.map((r: any) => r.mutedUserId)
+    };
+  }
+
+  async muteStatusContact(userId: string, targetUserId: string) {
+    if (userId === targetUserId) {
+      throw new BadRequestException('Cannot mute your own status');
+    }
+    await (this.prisma as any).statusMutedContact.upsert({
+      where: { userId_mutedUserId: { userId, mutedUserId: targetUserId } },
+      update: {},
+      create: { userId, mutedUserId: targetUserId }
+    });
+    return { success: true, mutedUserId: targetUserId };
+  }
+
+  async unmuteStatusContact(userId: string, targetUserId: string) {
+    await (this.prisma as any).statusMutedContact.deleteMany({
+      where: { userId, mutedUserId: targetUserId }
+    });
+    return { success: true, unmutedUserId: targetUserId };
   }
 
   async markStatusViewed(userId: string, storyId: string) {

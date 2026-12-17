@@ -1,4 +1,4 @@
-import { IsEnum, IsNotEmpty, IsOptional, IsString } from 'class-validator';
+import { IsArray, IsEnum, IsIn, IsNotEmpty, IsOptional, IsString } from 'class-validator';
 
 export enum StatusTypeDto {
   TEXT = 'TEXT',
@@ -26,6 +26,20 @@ export class CreateStatusDto {
   @IsString()
   @IsOptional()
   fontStyle?: string;
+
+  @IsOptional()
+  @IsIn(['contacts', 'contacts_except', 'only_share'])
+  privacyMode?: 'contacts' | 'contacts_except' | 'only_share';
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  allowedUserIds?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  excludedUserIds?: string[];
 }
 
 export class ReactStatusDto {

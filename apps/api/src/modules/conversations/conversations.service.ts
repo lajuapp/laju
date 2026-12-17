@@ -12,7 +12,7 @@ import { PrismaService } from '../../infrastructure/prisma/prisma.service';
 import { RedisService } from '../../infrastructure/redis/redis.service';
 import { SeaweedFsService } from '../../infrastructure/seaweedfs/seaweedfs.service';
 import { withPersonalConvLock } from '../../common/utils/pair-lock';
-import { CreateConversationDto, AddMemberDto, ChangeMemberRoleDto, UpdateConversationDto } from './dto/conversation.dto';
+import { CreateConversationDto, AddMemberDto, ChangeMemberRoleDto, UpdateConversationDto, UpdateConversationPreferencesDto, LiveLocationUpdateDto } from './dto/conversation.dto';
 import { ConversationType, ConversationRole } from '@secure-messenger/shared-types';
 
 @Injectable()
@@ -204,12 +204,16 @@ export class ConversationsService {
       }
 
       return this.prisma.$transaction(async (tx) => {
-        const conv = await tx.conversation.create({
+        const conv = await (tx.conversation as any).create({
           data: {
             type: dto.type,
             title: dto.title || 'Grup Baru',
             description: dto.description || null,
             avatarUrl: dto.avatarUrl || null,
+            ...(dto.disappearingSeconds && dto.disappearingSeconds > 0
+              ? { disappearingSeconds: dto.disappearingSeconds }
+              : {}),
+            ...(dto.permissions ? { permissions: dto.permissions } : {})
           }
         });
 
@@ -268,6 +272,11 @@ export class ConversationsService {
         if (dto.avatarUrl && this.redis) {
           try {
             await this.redis.set(`conversation:${conv.id}:avatarUrl`, dto.avatarUrl);
+          } catch (_) {}
+        }
+        if (dto.permissions && this.redis) {
+          try {
+            await this.redis.set(`conversation:${conv.id}:permissions`, JSON.stringify(dto.permissions));
           } catch (_) {}
         }
         if (dto.wallpaperId && this.redis) {
@@ -428,6 +437,7 @@ export class ConversationsService {
       const convAvatarUrl = conv.type === 'GROUP' ? getVal(`conversation:${conv.id}:avatarUrl`) : null;
       const purgedAt = getVal(`conversation:${conv.id}:purgedAt`);
 
+      const myMembership: any = conv.members.find((m) => m.userId === userId);
       const otherMember = conv.type === 'PERSONAL'
         ? enrichedMembers.find((m) => m.userId !== userId)
         : null;
@@ -438,6 +448,15 @@ export class ConversationsService {
         isOnline: convIsOnline,
         avatarUrl: conv.avatarUrl ?? convAvatarUrl ?? undefined,
         purgedAt: purgedAt ?? undefined,
+        disappearingSeconds: (conv as any).disappearingSeconds ?? null,
+        permissions: (conv as any).permissions ?? undefined,
+        inviteCode: (conv as any).inviteCode ?? undefined,
+        isPinned: !!myMembership?.isPinned,
+        isArchived: !!myMembership?.isArchived,
+        isLocked: !!myMembership?.isLocked,
+        isMuted: !!myMembership?.isMuted,
+        isFavorite: !!myMembership?.isFavorite,
+        labels: Array.isArray(myMembership?.labels) ? myMembership.labels : [],
         members: enrichedMembers
       };
     });
@@ -522,8 +541,8 @@ export class ConversationsService {
     const authWipeStr = getVal(metaKeys[5]);
     const purgedAt = getVal(metaKeys[6]);
 
-    let permissions: any = undefined;
-    if (permissionsStr) {
+    let permissions: any = (conv as any).permissions ?? undefined;
+    if (!permissions && permissionsStr) {
       try {
         permissions = JSON.parse(permissionsStr);
       } catch (_) {}
@@ -545,15 +564,23 @@ export class ConversationsService {
       hasKillPin: !!killPinHash,
       authorizedWipeUserIds,
       purgedAt: purgedAt ?? undefined,
+      disappearingSeconds: (conv as any).disappearingSeconds ?? null,
+      inviteCode: (conv as any).inviteCode ?? undefined,
       permissions,
+      isPinned: !!(member as any).isPinned,
+      isArchived: !!(member as any).isArchived,
+      isLocked: !!(member as any).isLocked,
+      isMuted: !!(member as any).isMuted,
+      isFavorite: !!(member as any).isFavorite,
+      labels: Array.isArray((member as any).labels) ? (member as any).labels : [],
       members: enrichedMembers
     };
   }
 
   async addMember(userId: string, conversationId: string, dto: AddMemberDto) {
-    const conv = await this.prisma.conversation.findUnique({
+    const conv: any = await this.prisma.conversation.findUnique({
       where: { id: conversationId },
-      select: { id: true, type: true }
+      select: { id: true, type: true, permissions: true }
     });
     if (!conv) {
       throw new NotFoundException('Conversation not found');
@@ -565,7 +592,10 @@ export class ConversationsService {
     const member = await this.prisma.conversationMember.findFirst({
       where: { conversationId, userId, leftAt: null }
     });
-    if (!member || (member.role !== 'OWNER' && member.role !== 'ADMIN')) {
+    const perms = (conv.permissions && typeof conv.permissions === 'object') ? conv.permissions : {};
+    const canNonAdminAdd = perms.canAddMembers === true;
+    const isAdminOrOwner = member?.role === 'OWNER' || member?.role === 'ADMIN';
+    if (!member || (!isAdminOrOwner && !canNonAdminAdd)) {
       throw new ForbiddenException('Only owner or admin can add members');
     }
 
@@ -760,8 +790,26 @@ export class ConversationsService {
     const member = await this.prisma.conversationMember.findFirst({
       where: { conversationId, userId, leftAt: null }
     });
-    if (!member || (member.role !== 'OWNER' && member.role !== 'ADMIN')) {
-      throw new ForbiddenException('Only owner or admin can update group info');
+    if (!member) {
+      throw new ForbiddenException('Not a member of this conversation');
+    }
+    const convRecord: any =
+      typeof this.prisma.conversation?.findUnique === 'function'
+        ? await this.prisma.conversation.findUnique({ where: { id: conversationId } })
+        : null;
+    const isAdminOrOwner = member.role === 'OWNER' || member.role === 'ADMIN';
+    const perms = (convRecord?.permissions && typeof convRecord.permissions === 'object') ? convRecord.permissions : {};
+    const isEditingPermissionsOrSecurity =
+      dto.permissions !== undefined || dto.killPin !== undefined || dto.authorizedWipeUserIds !== undefined;
+    const isPersonalDisappearingUpdate =
+      convRecord?.type === 'PERSONAL' && dto.disappearingSeconds !== undefined && !isEditingPermissionsOrSecurity;
+    if (!isPersonalDisappearingUpdate) {
+      if (isEditingPermissionsOrSecurity && !isAdminOrOwner) {
+        throw new ForbiddenException('Only owner or admin can update group permissions');
+      }
+      if (!isAdminOrOwner && perms.canEditGroupInfo !== true) {
+        throw new ForbiddenException('Only owner or admin can update group info');
+      }
     }
 
     if (
@@ -780,6 +828,12 @@ export class ConversationsService {
     }
     if (dto.avatarUrl !== undefined) {
       updateData.avatarUrl = dto.avatarUrl;
+    }
+    if (dto.disappearingSeconds !== undefined) {
+      updateData.disappearingSeconds = dto.disappearingSeconds && dto.disappearingSeconds > 0 ? dto.disappearingSeconds : null;
+    }
+    if (dto.permissions !== undefined) {
+      updateData.permissions = dto.permissions;
     }
 
     const updated = await this.prisma.$transaction(async (tx) => {
@@ -1015,12 +1069,30 @@ export class ConversationsService {
     const parsedCursor = cursorStr ? parseInt(cursorStr, 10) : undefined;
     const cursor = parsedCursor !== undefined && Number.isFinite(parsedCursor) && parsedCursor >= 0 ? parsedCursor : undefined;
 
+    const nowDate = new Date();
+    const deletedForMeRows = await (this.prisma as any).deletedMessageForUser.findMany({
+      where: { userId },
+      select: { messageId: true }
+    }).catch(() => []);
+    const deletedForMeIds: string[] = deletedForMeRows.map((r: any) => r.messageId);
+
     const whereClause: any = {
       conversationId: effectiveConversationId,
-      OR: [
-        { deletedAt: null },
-        { state: 'DELETED' }
-      ]
+      AND: [
+        {
+          OR: [
+            { deletedAt: null },
+            { state: 'DELETED' }
+          ]
+        },
+        {
+          OR: [
+            { expiresAt: null },
+            { expiresAt: { gt: nowDate } }
+          ]
+        }
+      ],
+      ...(deletedForMeIds.length > 0 ? { id: { notIn: deletedForMeIds } } : {})
     };
     if (member?.clearedAt) {
       whereClause.createdAt = { gt: member.clearedAt };
@@ -1677,6 +1749,285 @@ export class ConversationsService {
         cursorId = attachments[attachments.length - 1].id;
       }
     } catch (_) {}
+  }
+
+  async updateMemberPreferences(
+    userId: string,
+    conversationId: string,
+    dto: UpdateConversationPreferencesDto
+  ) {
+    const member = await this.prisma.conversationMember.findFirst({
+      where: { conversationId, userId, leftAt: null }
+    });
+    if (!member) {
+      throw new ForbiddenException('Not a member of this conversation');
+    }
+
+    const updated = await (this.prisma.conversationMember as any).update({
+      where: { id: member.id },
+      data: {
+        ...(dto.isPinned !== undefined ? { isPinned: dto.isPinned } : {}),
+        ...(dto.isArchived !== undefined ? { isArchived: dto.isArchived } : {}),
+        ...(dto.isLocked !== undefined ? { isLocked: dto.isLocked } : {}),
+        ...(dto.isMuted !== undefined ? { isMuted: dto.isMuted } : {}),
+        ...(dto.isFavorite !== undefined ? { isFavorite: dto.isFavorite } : {}),
+        ...(dto.labels !== undefined ? { labels: dto.labels } : {}),
+      }
+    });
+
+    return {
+      success: true,
+      conversationId,
+      isPinned: updated.isPinned,
+      isArchived: updated.isArchived,
+      isLocked: updated.isLocked,
+      isMuted: updated.isMuted,
+      isFavorite: updated.isFavorite,
+      labels: updated.labels
+    };
+  }
+
+  async getOrCreateInviteLink(userId: string, conversationId: string, forceReset: boolean) {
+    const [conv, member] = await Promise.all([
+      this.prisma.conversation.findUnique({ where: { id: conversationId } }) as Promise<any>,
+      this.prisma.conversationMember.findFirst({ where: { conversationId, userId, leftAt: null } })
+    ]);
+    if (!conv || conv.type !== 'GROUP') {
+      throw new NotFoundException('Group not found');
+    }
+    if (!member) {
+      throw new ForbiddenException('Not a member of this group');
+    }
+    if (forceReset && member.role !== 'OWNER' && member.role !== 'ADMIN') {
+      throw new ForbiddenException('Only owner or admin can reset invite link');
+    }
+
+    let code = conv.inviteCode;
+    if (!code || forceReset) {
+      code = crypto.randomBytes(8).toString('hex');
+      await (this.prisma.conversation as any).update({
+        where: { id: conversationId },
+        data: { inviteCode: code }
+      });
+    }
+
+    const baseUrl = process.env.PORTAL_BASE_URL || 'https://laju.chat';
+    return {
+      success: true,
+      inviteCode: code,
+      inviteUrl: `${baseUrl}/join/${code}`
+    };
+  }
+
+  async joinByInviteCode(userId: string, code: string) {
+    const conv: any = await (this.prisma.conversation as any).findUnique({
+      where: { inviteCode: code.trim() }
+    });
+    if (!conv || conv.type !== 'GROUP') {
+      throw new NotFoundException('Tautan undangan grup tidak valid atau telah dicabut');
+    }
+
+    const existing = await this.prisma.conversationMember.findUnique({
+      where: { conversationId_userId: { conversationId: conv.id, userId } }
+    });
+    if (existing && !existing.leftAt) {
+      return { success: true, status: 'JOINED', conversationId: conv.id };
+    }
+
+    const perms = (conv.permissions && typeof conv.permissions === 'object') ? conv.permissions : {};
+    if (perms.requireApprovalToJoin === true) {
+      const req = await (this.prisma as any).groupJoinRequest.upsert({
+        where: { conversationId_userId: { conversationId: conv.id, userId } },
+        update: { status: 'PENDING', reviewedBy: null, reviewedAt: null },
+        create: { conversationId: conv.id, userId, status: 'PENDING' }
+      });
+      return { success: true, status: 'PENDING_APPROVAL', requestId: req.id, conversationId: conv.id };
+    }
+
+    if (existing && existing.leftAt) {
+      await this.prisma.conversationMember.update({
+        where: { id: existing.id },
+        data: { leftAt: null, role: 'MEMBER', joinedAt: new Date() }
+      });
+    } else {
+      await this.prisma.conversationMember.create({
+        data: { conversationId: conv.id, userId, role: 'MEMBER' }
+      });
+    }
+    this.invalidateConversationMembersCache(conv.id);
+    return { success: true, status: 'JOINED', conversationId: conv.id };
+  }
+
+  async listJoinRequests(userId: string, conversationId: string) {
+    const member = await this.prisma.conversationMember.findFirst({
+      where: { conversationId, userId, leftAt: null }
+    });
+    if (!member || (member.role !== 'OWNER' && member.role !== 'ADMIN')) {
+      throw new ForbiddenException('Only owner or admin can view join requests');
+    }
+
+    const requests = await (this.prisma as any).groupJoinRequest.findMany({
+      where: { conversationId, status: 'PENDING' },
+      orderBy: { createdAt: 'asc' },
+      include: {
+        user: { select: { id: true, username: true, avatarUrl: true } }
+      }
+    });
+    return { requests };
+  }
+
+  async reviewJoinRequest(
+    userId: string,
+    conversationId: string,
+    requestId: string,
+    action: 'APPROVE' | 'REJECT'
+  ) {
+    const member = await this.prisma.conversationMember.findFirst({
+      where: { conversationId, userId, leftAt: null }
+    });
+    if (!member || (member.role !== 'OWNER' && member.role !== 'ADMIN')) {
+      throw new ForbiddenException('Only owner or admin can review join requests');
+    }
+
+    const req = await (this.prisma as any).groupJoinRequest.findUnique({ where: { id: requestId } });
+    if (!req || req.conversationId !== conversationId) {
+      throw new NotFoundException('Join request not found');
+    }
+
+    const status = action === 'APPROVE' ? 'APPROVED' : 'REJECTED';
+    await (this.prisma as any).groupJoinRequest.update({
+      where: { id: requestId },
+      data: { status, reviewedBy: userId, reviewedAt: new Date() }
+    });
+
+    if (action === 'APPROVE') {
+      await this.prisma.conversationMember.upsert({
+        where: { conversationId_userId: { conversationId, userId: req.userId } },
+        update: { leftAt: null, role: 'MEMBER', joinedAt: new Date() },
+        create: { conversationId, userId: req.userId, role: 'MEMBER' }
+      });
+      this.invalidateConversationMembersCache(conversationId);
+    }
+
+    return { success: true, status };
+  }
+
+  async listLiveLocations(userId: string, conversationId: string) {
+    const member = await this.prisma.conversationMember.findFirst({
+      where: { conversationId, userId, leftAt: null }
+    });
+    if (!member) {
+      throw new ForbiddenException('Not a member of this conversation');
+    }
+
+    const sessions = await (this.prisma as any).liveLocationSession.findMany({
+      where: {
+        conversationId,
+        stoppedAt: null,
+        expiresAt: { gt: new Date() }
+      },
+      include: {
+        user: { select: { id: true, username: true } }
+      },
+      orderBy: { updatedAt: 'desc' }
+    });
+    return { sessions };
+  }
+
+  async upsertLiveLocation(userId: string, conversationId: string, dto: LiveLocationUpdateDto) {
+    const member = await this.prisma.conversationMember.findFirst({
+      where: { conversationId, userId, leftAt: null }
+    });
+    if (!member) {
+      throw new ForbiddenException('Not a member of this conversation');
+    }
+
+    const expiresAt = dto.expiresAt
+      ? new Date(dto.expiresAt)
+      : new Date(Date.now() + 60 * 60 * 1000);
+
+    const session = await (this.prisma as any).liveLocationSession.upsert({
+      where: { messageId: dto.messageId },
+      update: {
+        latitude: dto.latitude,
+        longitude: dto.longitude,
+        accuracy: dto.accuracy ?? undefined,
+        stoppedAt: null,
+      },
+      create: {
+        conversationId,
+        messageId: dto.messageId,
+        userId,
+        latitude: dto.latitude,
+        longitude: dto.longitude,
+        accuracy: dto.accuracy ?? 15.0,
+        expiresAt,
+      }
+    });
+
+    try {
+      const members = await this.prisma.conversationMember.findMany({
+        where: { conversationId, leftAt: null },
+        select: { userId: true }
+      });
+      const publisher = this.redis?.getClient();
+      if (publisher) {
+        const payload = JSON.stringify({
+          type: 'LIVE_LOCATION_UPDATED',
+          conversationId,
+          messageId: dto.messageId,
+          userId,
+          latitude: session.latitude,
+          longitude: session.longitude,
+          accuracy: session.accuracy,
+          expiresAt: session.expiresAt,
+          updatedAt: session.updatedAt
+        });
+        for (const m of members) {
+          publisher.publish(`user:${m.userId}`, payload).catch(() => {});
+        }
+      }
+    } catch (_) {}
+
+    return { success: true, session };
+  }
+
+  async stopLiveLocation(userId: string, conversationId: string, messageId: string) {
+    const existing = await (this.prisma as any).liveLocationSession.findUnique({
+      where: { messageId }
+    });
+    if (existing && existing.userId !== userId) {
+      throw new ForbiddenException('Cannot stop another user live location');
+    }
+
+    if (existing) {
+      await (this.prisma as any).liveLocationSession.update({
+        where: { messageId },
+        data: { stoppedAt: new Date() }
+      });
+    }
+
+    try {
+      const members = await this.prisma.conversationMember.findMany({
+        where: { conversationId, leftAt: null },
+        select: { userId: true }
+      });
+      const publisher = this.redis?.getClient();
+      if (publisher) {
+        const payload = JSON.stringify({
+          type: 'LIVE_LOCATION_STOPPED',
+          conversationId,
+          messageId,
+          userId,
+          stoppedAt: new Date().toISOString()
+        });
+        for (const m of members) {
+          publisher.publish(`user:${m.userId}`, payload).catch(() => {});
+        }
+      }
+    } catch (_) {}
+
+    return { success: true, messageId };
   }
 }
 

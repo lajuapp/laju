@@ -42,23 +42,48 @@ class _ContactSupportScreenState extends State<ContactSupportScreen> {
 
     String ticketId = '';
     try {
+      final body = <String, dynamic>{
+        'subject': _subjectController.text.trim(),
+        'message': _messageController.text.trim(),
+        'category': _selectedCategoryKey,
+        'appVersion': AppUpdateController.instance.currentVersion,
+      };
+      if (_includeDiagnostics) {
+        body['diagnostics'] = {
+          'wsConnected': ChatWebSocketService.instance.isConnected,
+          'e2eeReady': LajuE2eeService.instance.isReady,
+          'proxyEnabled': ApiClient.instance.isProxyEnabled,
+          'appVersion': AppUpdateController.instance.currentVersion,
+          'timestamp': DateTime.now().toUtc().toIso8601String(),
+        };
+      }
+
       final response = await ApiClient.instance.post(
         ApiEndpoints.userSupport,
-        body: {
-          'subject': _subjectController.text.trim(),
-          'message': _messageController.text.trim(),
-          'category': _selectedCategoryKey,
-          'appVersion': AppUpdateController.instance.currentVersion,
-        },
+        body: body,
       );
 
-      if (response.isSuccess && response.rawJson is Map && response.rawJson['ticketId'] != null) {
-        ticketId = response.rawJson['ticketId'].toString();
+      if (response.isSuccess && response.rawJson is Map && (response.rawJson['ticketCode'] != null || response.rawJson['ticketId'] != null)) {
+        ticketId = (response.rawJson['ticketCode'] ?? response.rawJson['ticketId']).toString();
       } else {
-        ticketId = '#LAJU-${DateTime.now().millisecondsSinceEpoch.toString().substring(7)}';
+        if (mounted) {
+          setState(() => _isSubmitting = false);
+          LajuToast.error(
+            context,
+            response.errorMessage ?? 'Gagal mengirim tiket bantuan ke server. Silakan coba lagi.',
+          );
+        }
+        return;
       }
     } catch (_) {
-      ticketId = '#LAJU-${DateTime.now().millisecondsSinceEpoch.toString().substring(7)}';
+      if (mounted) {
+        setState(() => _isSubmitting = false);
+        LajuToast.error(
+          context,
+          'Tidak dapat terhubung ke server untuk mengirim tiket bantuan.',
+        );
+      }
+      return;
     }
 
     if (!mounted) return;

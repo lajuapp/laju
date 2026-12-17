@@ -57,6 +57,9 @@ class StickerService extends ChangeNotifier {
   );
 
   List<StickerPack> getAllPacks() {
+    if (_remotePacks.isEmpty) {
+      return const [kDefaultPack];
+    }
     return List.unmodifiable(_remotePacks);
   }
 

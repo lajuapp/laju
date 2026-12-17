@@ -76,6 +76,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.Person
 import android.location.Location
 import android.location.LocationManager
@@ -93,7 +94,7 @@ class MainActivity : FlutterFragmentActivity() {
     private val LOCATION_CHANNEL = "com.laju/location"
     private val DEVICE_CHANNEL = "com.laju/device"
     private val CHANNEL_ID_CALLS = "laju_calls"
-    private val CHANNEL_ID_MESSAGES = "laju_messages_v2"
+    private val CHANNEL_ID_MESSAGES = "laju_messages_v3"
 
     private var callAudioRecord: AudioRecord? = null
     private var callAudioTrack: AudioTrack? = null
@@ -128,6 +129,7 @@ class MainActivity : FlutterFragmentActivity() {
     private val VIDEO_CAMERA_REQUEST_CODE = 1010
     private val VIDEO_GALLERY_REQUEST_CODE = 1011
     private val MEDIA_PERMISSION_REQUEST_CODE = 1012
+    private val NOTIFICATION_PERMISSION_REQUEST_CODE = 1013
 
     private var currentCameraCapturePath: String? = null
     private var pendingCameraResult: MethodChannel.Result? = null
@@ -137,6 +139,8 @@ class MainActivity : FlutterFragmentActivity() {
     private var pendingCameraPermissionResult: MethodChannel.Result? = null
     private var pendingLocationPermissionResult: MethodChannel.Result? = null
     private var pendingStoragePermissionResult: MethodChannel.Result? = null
+    private var pendingNotificationPermissionResult: MethodChannel.Result? = null
+    private val handledCallIds = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
 
     private var mediaRecorder: MediaRecorder? = null
     private var currentRecordingFile: File? = null
@@ -187,6 +191,7 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun onDestroy() {
         isAppInForeground = false
+        activeConversationId = null
         if (instance == this) instance = null
         stopCallTone()
         stopRealtimeCallAudio()
@@ -220,6 +225,29 @@ class MainActivity : FlutterFragmentActivity() {
         handleIntent(intent)
     }
 
+    fun markCallHandled(callId: String) {
+        if (callId.isEmpty()) return
+        synchronized(handledCallIds) {
+            handledCallIds.add(callId)
+            while (handledCallIds.size > 100) {
+                val first = handledCallIds.iterator().next()
+                handledCallIds.remove(first)
+            }
+        }
+        clearCallLaunchPayload(callId)
+        LajuPushService.markCallHandledGlobally(applicationContext, callId)
+    }
+
+    fun clearCallLaunchPayload(callId: String? = null) {
+        val current = launchPayload
+        if (current != null && current["type"] == "call") {
+            val payloadCallId = current["id"] as? String
+            if (callId.isNullOrEmpty() || payloadCallId == callId) {
+                launchPayload = null
+            }
+        }
+    }
+
     fun dispatchCallAction(callId: String, action: String, isVideo: Boolean = false, callerName: String = "Panggilan", fromSystemIntent: Boolean = false) {
         try {
             val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
@@ -229,7 +257,22 @@ class MainActivity : FlutterFragmentActivity() {
         stopCurrentRingtone()
         stopCallTone()
 
+        val isTerminal = action == "decline" || action == "ended" || action == "rejected"
+        if (isTerminal) {
+            if (callId.isNotEmpty()) {
+                markCallHandled(callId)
+            } else {
+                clearCallLaunchPayload(null)
+            }
+        } else if (action == "incoming_call" && callId.isNotEmpty() && handledCallIds.contains(callId)) {
+            // Never replay an already-declined or ended call confirmation
+            clearCallLaunchPayload(callId)
+            return
+        }
+
         if (notificationMethodChannel != null) {
+            // Live Flutter engine already attached: deliver directly without leaving a stale launchPayload behind
+            clearCallLaunchPayload(callId)
             runOnUiThread {
                 notificationMethodChannel?.invokeMethod("onCallAction", mapOf(
                     "callId" to callId,
@@ -239,15 +282,17 @@ class MainActivity : FlutterFragmentActivity() {
                     "fromSystemIntent" to fromSystemIntent
                 ))
             }
+        } else if (!isTerminal) {
+            // Cold-start fallback until configureFlutterEngine flushes it
+            launchPayload = mapOf(
+                "type" to "call",
+                "id" to callId,
+                "action" to action,
+                "isVideo" to isVideo,
+                "callerName" to callerName,
+                "fromSystemIntent" to fromSystemIntent
+            )
         }
-        launchPayload = mapOf(
-            "type" to "call",
-            "id" to callId,
-            "action" to action,
-            "isVideo" to isVideo,
-            "callerName" to callerName,
-            "fromSystemIntent" to fromSystemIntent
-        )
     }
 
     fun dispatchPushMessage(conversationId: String, senderName: String, preview: String) {
@@ -310,7 +355,20 @@ class MainActivity : FlutterFragmentActivity() {
         val action = intent.getStringExtra("laju_action")
         val callerName = intent.getStringExtra("laju_caller_name") ?: "Panggilan"
 
+        // Consume one-shot notification extras immediately so Activity recreation / recents never replay old calls or chats
+        if (type != null) {
+            intent.removeExtra("laju_type")
+            intent.removeExtra("laju_id")
+            intent.removeExtra("laju_is_video")
+            intent.removeExtra("laju_action")
+            intent.removeExtra("laju_caller_name")
+        }
+
         if (type == "call" && id != null) {
+            if (handledCallIds.contains(id)) {
+                disableShowWhenLocked()
+                return
+            }
             enableShowWhenLocked()
             dispatchCallAction(id, action ?: "incoming_call", isVideo, callerName, fromSystemIntent = true)
             return
@@ -455,12 +513,13 @@ class MainActivity : FlutterFragmentActivity() {
             }
             nm.createNotificationChannel(callChannel)
 
-            // Clean up legacy channel that had default phone ringtone hardcoded
+            // Clean up legacy channels
             try {
                 nm.deleteNotificationChannel("laju_messages")
+                nm.deleteNotificationChannel("laju_messages_v2")
             } catch (_: Exception) {}
 
-            // Silent high-priority messages channel: heads-up banner stays visible while LAJU plays its own configured ringtone
+            // Alerting high-priority messages channel: heads-up banner & shade notification stay visible while LAJU plays its custom ringtone
             val msgChannel = NotificationChannel(
                 CHANNEL_ID_MESSAGES,
                 "Pesan Masuk LAJU",
@@ -468,7 +527,10 @@ class MainActivity : FlutterFragmentActivity() {
             ).apply {
                 description = "Notifikasi pesan baru terenkripsi"
                 setSound(null, null)
-                enableVibration(false)
+                enableVibration(true)
+                vibrationPattern = longArrayOf(0, 140)
+                enableLights(true)
+                setShowBadge(true)
                 lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
             }
             nm.createNotificationChannel(msgChannel)
@@ -1587,9 +1649,51 @@ class MainActivity : FlutterFragmentActivity() {
                     nm.cancel(id)
                     nm.cancel(8888)
                     nm.cancel(9999)
+                    clearCallLaunchPayload(null)
                     stopCurrentRingtone()
                     stopCallTone()
                     result.success(true)
+                }
+                "markCallHandled" -> {
+                    val callId = call.argument<String>("callId") ?: ""
+                    if (callId.isNotEmpty()) {
+                        markCallHandled(callId)
+                    } else {
+                        clearCallLaunchPayload(null)
+                    }
+                    result.success(true)
+                }
+                "hasNotificationPermission" -> {
+                    val enabled = NotificationManagerCompat.from(this).areNotificationsEnabled()
+                    val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        enabled && ContextCompat.checkSelfPermission(
+                            this,
+                            Manifest.permission.POST_NOTIFICATIONS
+                        ) == PackageManager.PERMISSION_GRANTED
+                    } else {
+                        enabled
+                    }
+                    result.success(granted)
+                }
+                "requestNotificationPermission" -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        val hasPerm = ContextCompat.checkSelfPermission(
+                            this,
+                            Manifest.permission.POST_NOTIFICATIONS
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (hasPerm) {
+                            result.success(NotificationManagerCompat.from(this).areNotificationsEnabled())
+                        } else {
+                            pendingNotificationPermissionResult = result
+                            ActivityCompat.requestPermissions(
+                                this,
+                                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                                NOTIFICATION_PERMISSION_REQUEST_CODE
+                            )
+                        }
+                    } else {
+                        result.success(NotificationManagerCompat.from(this).areNotificationsEnabled())
+                    }
                 }
                 "cancelAll" -> {
                     val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
@@ -1663,7 +1767,7 @@ class MainActivity : FlutterFragmentActivity() {
             }
         }
 
-        // Flush any pending launch call action to Flutter
+        // Flush any pending launch call action to Flutter once (and clear launchPayload so onResume never replays it)
         launchPayload?.let { payload ->
             if (payload["type"] == "call") {
                 val callId = payload["id"] as? String ?: ""
@@ -1671,15 +1775,18 @@ class MainActivity : FlutterFragmentActivity() {
                 val isVideo = payload["isVideo"] as? Boolean ?: false
                 val callerName = payload["callerName"] as? String ?: "Panggilan"
                 val fromSystemIntent = payload["fromSystemIntent"] as? Boolean ?: false
-                if (callId.isNotEmpty()) {
+                launchPayload = null
+                if (callId.isNotEmpty() && !handledCallIds.contains(callId)) {
                     Handler(Looper.getMainLooper()).postDelayed({
-                        notificationMethodChannel?.invokeMethod("onCallAction", mapOf(
-                            "callId" to callId,
-                            "action" to action,
-                            "isVideo" to isVideo,
-                            "callerName" to callerName,
-                            "fromSystemIntent" to fromSystemIntent
-                        ))
+                        if (!handledCallIds.contains(callId)) {
+                            notificationMethodChannel?.invokeMethod("onCallAction", mapOf(
+                                "callId" to callId,
+                                "action" to action,
+                                "isVideo" to isVideo,
+                                "callerName" to callerName,
+                                "fromSystemIntent" to fromSystemIntent
+                            ))
+                        }
                     }, 500L)
                 }
             }
@@ -2139,6 +2246,10 @@ class MainActivity : FlutterFragmentActivity() {
             val granted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
             pendingMediaPermissionResult?.success(granted)
             pendingMediaPermissionResult = null
+        } else if (requestCode == NOTIFICATION_PERMISSION_REQUEST_CODE) {
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            pendingNotificationPermissionResult?.success(granted)
+            pendingNotificationPermissionResult = null
         }
     }
 
@@ -3040,6 +3151,15 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     private fun showSystemMessageNotification(conversationId: String, title: String, message: String, isGroup: Boolean = false) {
+        if (!NotificationManagerCompat.from(this).areNotificationsEnabled()) {
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        createNotificationChannels()
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
 
         val intent = Intent(this, MainActivity::class.java).apply {
@@ -3049,27 +3169,34 @@ class MainActivity : FlutterFragmentActivity() {
             putExtra("laju_type", "chat")
             putExtra("laju_id", conversationId)
         }
+        val notifId = if (conversationId.isNotEmpty()) conversationId.hashCode() else (System.currentTimeMillis() % 100000).toInt()
         val pendingIntent = PendingIntent.getActivity(
             this,
-            conversationId.hashCode(),
+            notifId,
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID_MESSAGES)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_laju)
+            .setColor(android.graphics.Color.parseColor("#00C896"))
             .setContentTitle(title)
             .setContentText(message)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(message))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setWhen(System.currentTimeMillis())
+            .setShowWhen(true)
+            .setOnlyAlertOnce(false)
             .setSound(null)
-            .setVibrate(null)
-            .setDefaults(0)
+            .setVibrate(longArrayOf(0, 140))
+            .setDefaults(NotificationCompat.DEFAULT_LIGHTS)
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
 
-        nm.notify(conversationId.hashCode(), builder.build())
-        LajuRingtonePlayer.playIncomingMessageAlert(applicationContext, isGroup = isGroup)
+        nm.notify(notifId, builder.build())
+        LajuRingtonePlayer.playIncomingMessageAlert(applicationContext, isGroup = isGroup, skipVibrate = true)
     }
 
     private fun stopRealtimeCallAudio() {

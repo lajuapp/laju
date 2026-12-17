@@ -195,7 +195,7 @@ class HelpScreen extends StatelessWidget {
                         border: Border.all(color: AppColors.primary.withValues(alpha: 0.3)),
                       ),
                       child: Text(
-                        '99.99%',
+                        'Live',
                         style: TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w700,

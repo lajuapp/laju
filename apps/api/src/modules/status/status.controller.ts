@@ -98,6 +98,30 @@ export class StatusController {
     return this.statusService.getContactsStatuses(userId);
   }
 
+  @Get('muted')
+  @UseGuards(JwtAuthGuard)
+  getMutedStatusContacts(@CurrentUser('userId') userId: string) {
+    return this.statusService.getMutedStatusContacts(userId);
+  }
+
+  @Post('muted/:targetUserId')
+  @UseGuards(JwtAuthGuard)
+  muteStatusContact(
+    @CurrentUser('userId') userId: string,
+    @Param('targetUserId') targetUserId: string
+  ) {
+    return this.statusService.muteStatusContact(userId, targetUserId);
+  }
+
+  @Delete('muted/:targetUserId')
+  @UseGuards(JwtAuthGuard)
+  unmuteStatusContact(
+    @CurrentUser('userId') userId: string,
+    @Param('targetUserId') targetUserId: string
+  ) {
+    return this.statusService.unmuteStatusContact(userId, targetUserId);
+  }
+
   @Get('official')
   @UseGuards(JwtAuthGuard)
   getOfficialStatuses(@CurrentUser('userId') userId: string) {

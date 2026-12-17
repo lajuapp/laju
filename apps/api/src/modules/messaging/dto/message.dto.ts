@@ -1,4 +1,4 @@
-import { IsNotEmpty, IsString, IsEnum, IsOptional, IsNumber, IsArray, ArrayMaxSize } from 'class-validator';
+import { IsNotEmpty, IsString, IsEnum, IsOptional, IsNumber, IsArray, ArrayMaxSize, IsDateString } from 'class-validator';
 import { MessageType } from '@secure-messenger/shared-types';
 
 export class SendMessageDto {
@@ -21,6 +21,26 @@ export class SendMessageDto {
   @IsNumber()
   @IsOptional()
   expiresInSeconds?: number;
+}
+
+export class ScheduleMessageDto extends SendMessageDto {
+  @IsDateString()
+  @IsNotEmpty()
+  scheduledAt: string;
+}
+
+export class UpdateScheduledMessageDto {
+  @IsDateString()
+  @IsOptional()
+  scheduledAt?: string;
+
+  @IsString()
+  @IsOptional()
+  ciphertext?: string;
+
+  @IsString()
+  @IsOptional()
+  nonce?: string;
 }
 
 export class EditMessageDto {

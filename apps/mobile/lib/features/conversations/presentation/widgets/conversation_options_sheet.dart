@@ -6,6 +6,7 @@ import '../../domain/models/conversation_model.dart';
 
 enum ConversationActionType {
   togglePin,
+  toggleFavorite,
   lockChat,
   toggleArchive,
   toggleMute,
@@ -133,6 +134,20 @@ class ConversationOptionsSheet {
                     ),
                   ),
                   const SizedBox(height: 14),
+                  // Action 4b: Label / Category
+                  _buildOptionTile(
+                    context: ctx,
+                    icon: Icons.label_outline_rounded,
+                    iconColor: const Color(0xFF06B6D4),
+                    title: 'Atur Label Obrolan',
+                    subtitle: conversation.labels.isNotEmpty
+                        ? 'Label: ${conversation.labels.join(", ")}'
+                        : 'Tambahkan kategori seperti Kerja, Keluarga, Penting',
+                    onTap: () => Navigator.pop(ctx, ConversationActionType.addLabel),
+                    titleCol: titleCol,
+                    subCol: subCol,
+                  ),
+
                   Divider(height: 1, color: dividerCol),
                   const SizedBox(height: 6),
 
@@ -146,6 +161,20 @@ class ConversationOptionsSheet {
                         ? 'Hapus sematan dari daftar teratas'
                         : 'Sematkan chat ini di posisi paling atas',
                     onTap: () => Navigator.pop(ctx, ConversationActionType.togglePin),
+                    titleCol: titleCol,
+                    subCol: subCol,
+                  ),
+
+                  // Action 1b: Favorite / Unfavorite
+                  _buildOptionTile(
+                    context: ctx,
+                    icon: conversation.isFavorite ? Icons.star_rounded : Icons.star_outline_rounded,
+                    iconColor: const Color(0xFFF59E0B),
+                    title: conversation.isFavorite ? 'Hapus dari Favorit' : 'Tambahkan ke Favorit',
+                    subtitle: conversation.isFavorite
+                        ? 'Hapus chat ini dari tab Favorit'
+                        : 'Tampilkan chat ini di tab Favorit beranda',
+                    onTap: () => Navigator.pop(ctx, ConversationActionType.toggleFavorite),
                     titleCol: titleCol,
                     subCol: subCol,
                   ),
@@ -188,6 +217,20 @@ class ConversationOptionsSheet {
                         ? 'Aktifkan suara dan getar pesan masuk'
                         : 'Heningkan suara dan getar notifikasi pesan ini',
                     onTap: () => Navigator.pop(ctx, ConversationActionType.toggleMute),
+                    titleCol: titleCol,
+                    subCol: subCol,
+                  ),
+
+                  // Action 4b: Label / Category
+                  _buildOptionTile(
+                    context: ctx,
+                    icon: Icons.label_outline_rounded,
+                    iconColor: const Color(0xFF06B6D4),
+                    title: 'Atur Label Obrolan',
+                    subtitle: conversation.labels.isNotEmpty
+                        ? 'Label: ${conversation.labels.join(", ")}'
+                        : 'Tambahkan kategori seperti Kerja, Keluarga, Penting',
+                    onTap: () => Navigator.pop(ctx, ConversationActionType.addLabel),
                     titleCol: titleCol,
                     subCol: subCol,
                   ),

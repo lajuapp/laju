@@ -127,7 +127,7 @@ object LajuRingtonePlayer {
      * Plays the user's configured LAJU message ringtone & vibration pattern from FlutterSharedPreferences.
      * Respects conversation tones toggle, silent/vibrate ringer modes, DND, burst cooldown, and active call ringing.
      */
-    fun playIncomingMessageAlert(context: Context, isGroup: Boolean = false) {
+    fun playIncomingMessageAlert(context: Context, isGroup: Boolean = false, skipVibrate: Boolean = false) {
         if (isCallRinging) return
 
         val appCtx = context.applicationContext
@@ -154,7 +154,9 @@ object LajuRingtonePlayer {
         val ringtoneName = prefs.getString(ringtoneKey, defaultRingtone) ?: defaultRingtone
         val vibrateMode = prefs.getString(vibrateKey, "Default") ?: "Default"
 
-        triggerVibrate(appCtx, vibrateMode, respectRingerMode = true)
+        if (!skipVibrate) {
+            triggerVibrate(appCtx, vibrateMode, respectRingerMode = true)
+        }
         if (ringerMode == AudioManager.RINGER_MODE_NORMAL) {
             playRingtoneInternal(appCtx, ringtoneName, respectRingerMode = true, skipCooldown = true)
         }

@@ -4,22 +4,26 @@ import {
   ForbiddenException,
   BadRequestException,
   Logger,
-  Optional
+  Optional,
+  OnModuleInit,
+  OnModuleDestroy
 } from '@nestjs/common';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service';
 import { RedisService } from '../../infrastructure/redis/redis.service';
 import { GotifyService } from '../../infrastructure/gotify/gotify.service';
 import { SeaweedFsService } from '../../infrastructure/seaweedfs/seaweedfs.service';
 import { withPersonalConvLock } from '../../common/utils/pair-lock';
-import { SendMessageDto } from './dto/message.dto';
+import { SendMessageDto, ScheduleMessageDto, UpdateScheduledMessageDto } from './dto/message.dto';
 
 @Injectable()
-export class MessagingService {
+export class MessagingService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(MessagingService.name);
   // Short-lived bounded in-memory caches to avoid redundant DB lookups on every single sent message
   private readonly deviceCache = new Map<string, { deviceId: string; expiresAt: number }>();
   private readonly usernameCache = new Map<string, { username: string; expiresAt: number }>();
   private static readonly MAX_CACHE_ENTRIES = 5_000;
+  private scheduledDispatcherTimer?: NodeJS.Timeout;
+  private isDispatchingScheduled = false;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -27,6 +31,24 @@ export class MessagingService {
     @Optional() private readonly gotifyService?: GotifyService,
     @Optional() private readonly seaweedFs?: SeaweedFsService
   ) {}
+
+  onModuleInit() {
+    this.scheduledDispatcherTimer = setInterval(() => {
+      this.processDueScheduledMessages().catch((err) => {
+        this.logger.warn(`Scheduled message dispatcher tick error: ${err?.message || err}`);
+      });
+    }, 5_000);
+    if (typeof (this.scheduledDispatcherTimer as any).unref === 'function') {
+      (this.scheduledDispatcherTimer as any).unref();
+    }
+  }
+
+  onModuleDestroy() {
+    if (this.scheduledDispatcherTimer) {
+      clearInterval(this.scheduledDispatcherTimer);
+      this.scheduledDispatcherTimer = undefined;
+    }
+  }
 
   private cacheDeviceId(cacheKey: string, deviceId: string) {
     if (this.deviceCache.size >= MessagingService.MAX_CACHE_ENTRIES) {
@@ -213,6 +235,40 @@ export class MessagingService {
       throw new ForbiddenException('Not an active member of this conversation');
     }
 
+    // 1b. Enforce conversation permissions (canSendMessages) & personal block status
+    const convMeta: any =
+      typeof this.prisma.conversation?.findUnique === 'function'
+        ? await this.prisma.conversation.findUnique({
+            where: { id: effectiveConversationId },
+            include: {
+              members: { where: { leftAt: null }, select: { userId: true, role: true } }
+            }
+          })
+        : null;
+    if (convMeta?.type === 'GROUP') {
+      const perms = (convMeta.permissions && typeof convMeta.permissions === 'object') ? convMeta.permissions : {};
+      const isAdminOrOwner = member.role === 'OWNER' || member.role === 'ADMIN';
+      if (perms.canSendMessages === false && !isAdminOrOwner) {
+        throw new ForbiddenException('Hanya admin yang dapat mengirim pesan di grup ini');
+      }
+    } else if (convMeta?.type === 'PERSONAL') {
+      const peer = convMeta.members.find((m: any) => m.userId !== userId);
+      if (peer) {
+        const blockExists = await (this.prisma as any).blockedUser.findFirst({
+          where: {
+            OR: [
+              { blockerId: userId, blockedId: peer.userId },
+              { blockerId: peer.userId, blockedId: userId }
+            ]
+          },
+          select: { id: true }
+        }).catch(() => null);
+        if (blockExists) {
+          throw new ForbiddenException('Tidak dapat mengirim pesan karena kontak diblokir');
+        }
+      }
+    }
+
     const activeDeviceId = await this.getValidDeviceId(userId, deviceId);
 
     // 2. Idempotency check on (sender_device_id, client_message_id)
@@ -234,8 +290,14 @@ export class MessagingService {
     try {
       createdMessage = await this.prisma.$transaction(async (tx) => {
         let expiresAt: Date | null = null;
-        if (dto.expiresInSeconds && dto.expiresInSeconds > 0) {
-          expiresAt = new Date(Date.now() + dto.expiresInSeconds * 1000);
+        const effectiveDisappearing =
+          dto.expiresInSeconds && dto.expiresInSeconds > 0
+            ? dto.expiresInSeconds
+            : (convMeta?.disappearingSeconds && convMeta.disappearingSeconds > 0
+                ? convMeta.disappearingSeconds
+                : null);
+        if (effectiveDisappearing) {
+          expiresAt = new Date(Date.now() + effectiveDisappearing * 1000);
         }
 
         const message = await tx.message.create({
@@ -378,15 +440,21 @@ export class MessagingService {
           });
           client.publish(`user:${senderUserId}`, senderSyncPayload).catch(() => {});
 
-          // Broadcast to all recipients
+          // Broadcast to all recipients (attach per-recipient isMuted flag)
           for (const member of recipientMembers) {
-            client.publish(`user:${member.userId}`, strPayload).catch(() => {});
+            const isMemberMuted = !!(member as any).isMuted;
+            const payloadForMember = isMemberMuted
+              ? JSON.stringify({ ...messagePayload, isMuted: true, isSilent: true })
+              : strPayload;
+            client.publish(`user:${member.userId}`, payloadForMember).catch(() => {});
           }
         } catch (_) {}
       }
 
       const uniquePushTokens = new Set<string>();
       for (const member of recipientMembers) {
+        // Respect muted conversations: do not send push notifications to muted recipients
+        if ((member as any).isMuted) continue;
         for (const device of member.user.devices) {
           if (device.pushDevices && device.pushDevices.length > 0) {
             for (const pd of device.pushDevices) {
@@ -420,6 +488,22 @@ export class MessagingService {
     } catch (err: any) {
       this.logger.warn(`dispatchPushNotifications error: ${err.message}`);
     }
+  }
+
+  async deleteForMe(userId: string, messageId: string) {
+    const message = await this.prisma.message.findUnique({
+      where: { id: messageId },
+      select: { id: true, conversationId: true }
+    });
+    if (!message) {
+      return { success: true, messageId };
+    }
+    await (this.prisma as any).deletedMessageForUser.upsert({
+      where: { userId_messageId: { userId, messageId } },
+      update: {},
+      create: { userId, messageId }
+    });
+    return { success: true, messageId };
   }
 
   async deleteForEveryone(userId: string, messageId: string) {
@@ -908,6 +992,371 @@ export class MessagingService {
     } catch (_) {}
 
     return result;
+  }
+
+  private async resolveEffectiveConversationIdForUser(
+    userId: string,
+    conversationId: string
+  ): Promise<string> {
+    let effectiveConversationId = conversationId;
+    let member = await this.prisma.conversationMember.findFirst({
+      where: { conversationId: effectiveConversationId, userId, leftAt: null }
+    });
+
+    if (!member && conversationId.startsWith('conv-')) {
+      const targetIdentifier = conversationId.substring(5).trim();
+      const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(targetIdentifier);
+      const cleanUsername = targetIdentifier.startsWith('@') ? targetIdentifier.substring(1) : targetIdentifier;
+      const digitsOnly = targetIdentifier.replace(/\D/g, '');
+
+      let targetUser: any = null;
+      if (isUuid) {
+        try {
+          targetUser = await this.prisma.user.findUnique({ where: { id: targetIdentifier } });
+        } catch (_) {}
+      }
+      if (!targetUser) {
+        targetUser = await this.prisma.user.findFirst({
+          where: {
+            OR: [
+              { username: { equals: targetIdentifier, mode: 'insensitive' as const } },
+              { username: { equals: cleanUsername, mode: 'insensitive' as const } },
+              ...(targetIdentifier.includes('@') ? [{ email: { equals: targetIdentifier, mode: 'insensitive' as const } }] : []),
+              ...(digitsOnly.length >= 6
+                ? [
+                    { phoneNumber: targetIdentifier },
+                    { phoneNumber: `+${digitsOnly}` },
+                    { phoneNumber: digitsOnly },
+                    { phoneNumber: { contains: digitsOnly } }
+                  ]
+                : [])
+            ]
+          }
+        });
+      }
+
+      if (targetUser && targetUser.id !== userId) {
+        const otherUserId = targetUser.id;
+        const resolvedConv = await withPersonalConvLock(
+          this.redisService,
+          userId,
+          otherUserId,
+          async () => {
+            const existingConv = await this.prisma.conversation.findFirst({
+              where: {
+                type: 'PERSONAL',
+                AND: [
+                  { members: { some: { userId, leftAt: null } } },
+                  { members: { some: { userId: otherUserId, leftAt: null } } }
+                ]
+              }
+            });
+            if (existingConv) return existingConv;
+            return this.prisma.conversation.create({
+              data: {
+                type: 'PERSONAL',
+                members: {
+                  create: [
+                    { userId, role: 'MEMBER' },
+                    { userId: otherUserId, role: 'MEMBER' }
+                  ]
+                }
+              }
+            });
+          }
+        );
+
+        effectiveConversationId = resolvedConv.id;
+        member = await this.prisma.conversationMember.findFirst({
+          where: { conversationId: effectiveConversationId, userId, leftAt: null }
+        });
+      }
+    }
+
+    if (!member) {
+      throw new ForbiddenException('Not an active member of this conversation');
+    }
+
+    return effectiveConversationId;
+  }
+
+  private parseAndValidateScheduledAt(rawScheduledAt: string): Date {
+    const parsed = new Date(rawScheduledAt);
+    if (Number.isNaN(parsed.getTime())) {
+      throw new BadRequestException('Format waktu jadwal tidak valid');
+    }
+    const now = Date.now();
+    const minTs = now + 15 * 1000; // At least 15 seconds in the future
+    const maxTs = now + 366 * 24 * 60 * 60 * 1000; // Max 1 year ahead
+    if (parsed.getTime() < minTs) {
+      throw new BadRequestException('Waktu jadwal minimal harus 1 menit dari sekarang');
+    }
+    if (parsed.getTime() > maxTs) {
+      throw new BadRequestException('Waktu jadwal maksimal 1 tahun ke depan');
+    }
+    return parsed;
+  }
+
+  async scheduleMessage(
+    userId: string,
+    deviceId: string,
+    conversationId: string,
+    dto: ScheduleMessageDto
+  ) {
+    const effectiveConversationId = await this.resolveEffectiveConversationIdForUser(userId, conversationId);
+    const scheduledAt = this.parseAndValidateScheduledAt(dto.scheduledAt);
+    const activeDeviceId = await this.getValidDeviceId(userId, deviceId);
+
+    // Idempotency check
+    const existing = await this.prisma.scheduledMessage.findUnique({
+      where: {
+        senderDeviceId_clientMessageId: {
+          senderDeviceId: activeDeviceId,
+          clientMessageId: dto.clientMessageId
+        }
+      }
+    });
+    if (existing) {
+      return existing;
+    }
+
+    const pendingCount = await this.prisma.scheduledMessage.count({
+      where: {
+        conversationId: effectiveConversationId,
+        senderUserId: userId,
+        status: 'PENDING'
+      }
+    });
+    if (pendingCount >= 50) {
+      throw new BadRequestException('Maksimal 50 pesan terjadwal aktif per percakapan');
+    }
+
+    const created = await this.prisma.scheduledMessage.create({
+      data: {
+        conversationId: effectiveConversationId,
+        senderUserId: userId,
+        senderDeviceId: activeDeviceId,
+        clientMessageId: dto.clientMessageId,
+        ciphertext: dto.ciphertext,
+        nonce: dto.nonce,
+        messageType: dto.messageType || 'TEXT',
+        expiresInSeconds: dto.expiresInSeconds && dto.expiresInSeconds > 0 ? dto.expiresInSeconds : null,
+        scheduledAt,
+        status: 'PENDING'
+      }
+    });
+
+    return created;
+  }
+
+  async listScheduledMessages(userId: string, conversationId: string) {
+    const effectiveConversationId = await this.resolveEffectiveConversationIdForUser(userId, conversationId);
+    return this.prisma.scheduledMessage.findMany({
+      where: {
+        conversationId: effectiveConversationId,
+        senderUserId: userId,
+        status: 'PENDING'
+      },
+      orderBy: { scheduledAt: 'asc' },
+      take: 50
+    });
+  }
+
+  async updateScheduledMessage(
+    userId: string,
+    scheduledId: string,
+    dto: UpdateScheduledMessageDto
+  ) {
+    const existing = await this.prisma.scheduledMessage.findUnique({
+      where: { id: scheduledId }
+    });
+    if (!existing) {
+      throw new NotFoundException('Pesan terjadwal tidak ditemukan');
+    }
+    if (existing.senderUserId !== userId) {
+      throw new ForbiddenException('Anda tidak berhak mengubah pesan terjadwal ini');
+    }
+    if (existing.status !== 'PENDING') {
+      throw new BadRequestException('Pesan terjadwal sudah dikirim atau dibatalkan');
+    }
+
+    const data: Record<string, any> = {};
+    if (dto.scheduledAt) {
+      data.scheduledAt = this.parseAndValidateScheduledAt(dto.scheduledAt);
+    }
+    if (dto.ciphertext && dto.ciphertext.trim().length > 0) {
+      data.ciphertext = dto.ciphertext;
+      if (dto.nonce) {
+        data.nonce = dto.nonce;
+      }
+    }
+
+    if (Object.keys(data).length === 0) {
+      return existing;
+    }
+
+    return this.prisma.scheduledMessage.update({
+      where: { id: scheduledId },
+      data
+    });
+  }
+
+  async cancelScheduledMessage(userId: string, scheduledId: string) {
+    const existing = await this.prisma.scheduledMessage.findUnique({
+      where: { id: scheduledId }
+    });
+    if (!existing) {
+      throw new NotFoundException('Pesan terjadwal tidak ditemukan');
+    }
+    if (existing.senderUserId !== userId) {
+      throw new ForbiddenException('Anda tidak berhak membatalkan pesan terjadwal ini');
+    }
+    if (existing.status !== 'PENDING') {
+      return { success: true, alreadyHandled: true, status: existing.status };
+    }
+
+    await this.prisma.scheduledMessage.updateMany({
+      where: { id: scheduledId, status: 'PENDING' },
+      data: { status: 'CANCELLED' }
+    });
+
+    return { success: true, id: scheduledId, status: 'CANCELLED' };
+  }
+
+  async sendScheduledMessageNow(userId: string, scheduledId: string) {
+    const existing = await this.prisma.scheduledMessage.findUnique({
+      where: { id: scheduledId }
+    });
+    if (!existing) {
+      throw new NotFoundException('Pesan terjadwal tidak ditemukan');
+    }
+    if (existing.senderUserId !== userId) {
+      throw new ForbiddenException('Anda tidak berhak mengirim pesan terjadwal ini');
+    }
+    if (existing.status !== 'PENDING') {
+      throw new BadRequestException('Pesan terjadwal sudah diproses atau dibatalkan');
+    }
+
+    const claimed = await this.prisma.scheduledMessage.updateMany({
+      where: { id: scheduledId, status: 'PENDING' },
+      data: { status: 'PROCESSING' }
+    });
+    if (claimed.count === 0) {
+      throw new BadRequestException('Pesan terjadwal sedang diproses');
+    }
+
+    return this.executeClaimedScheduledMessage(existing);
+  }
+
+  private async executeClaimedScheduledMessage(record: any) {
+    try {
+      const sentMessage = await this.sendMessage(
+        record.senderUserId,
+        record.senderDeviceId,
+        record.conversationId,
+        {
+          clientMessageId: record.clientMessageId,
+          ciphertext: record.ciphertext,
+          nonce: record.nonce,
+          messageType: record.messageType,
+          expiresInSeconds: record.expiresInSeconds ?? undefined
+        }
+      );
+
+      await this.prisma.scheduledMessage.update({
+        where: { id: record.id },
+        data: {
+          status: 'SENT',
+          sentMessageId: sentMessage.id,
+          sentAt: new Date(),
+          errorMessage: null
+        }
+      });
+
+      // Notify sender's connected devices that the scheduled item has been dispatched
+      try {
+        const publisher = this.redisService?.getClient();
+        if (publisher) {
+          publisher
+            .publish(
+              `user:${record.senderUserId}`,
+              JSON.stringify({
+                type: 'SCHEDULED_MESSAGE_SENT',
+                scheduledMessageId: record.id,
+                conversationId: record.conversationId,
+                messageId: sentMessage.id
+              })
+            )
+            .catch(() => {});
+        }
+      } catch (_) {}
+
+      return sentMessage;
+    } catch (err: any) {
+      const errMsg = err?.message || 'Unknown error';
+      await this.prisma.scheduledMessage
+        .update({
+          where: { id: record.id },
+          data: {
+            status: 'FAILED',
+            errorMessage: errMsg.substring(0, 500)
+          }
+        })
+        .catch(() => {});
+      throw err;
+    }
+  }
+
+  async processDueScheduledMessages(): Promise<number> {
+    if (this.isDispatchingScheduled) return 0;
+    if (typeof (this.prisma as any)?.scheduledMessage?.findMany !== 'function') {
+      return 0;
+    }
+    this.isDispatchingScheduled = true;
+
+    try {
+      const now = new Date();
+      // Recover any rows stuck in PROCESSING > 2 minutes (e.g. abrupt container restart)
+      const stuckCutoff = new Date(now.getTime() - 2 * 60 * 1000);
+      await this.prisma.scheduledMessage
+        .updateMany({
+          where: {
+            status: 'PROCESSING',
+            updatedAt: { lt: stuckCutoff }
+          },
+          data: { status: 'PENDING' }
+        })
+        .catch(() => {});
+
+      const dueMessages = await this.prisma.scheduledMessage.findMany({
+        where: {
+          status: 'PENDING',
+          scheduledAt: { lte: now }
+        },
+        orderBy: { scheduledAt: 'asc' },
+        take: 25
+      });
+
+      let dispatched = 0;
+      for (const record of dueMessages) {
+        const claimed = await this.prisma.scheduledMessage.updateMany({
+          where: { id: record.id, status: 'PENDING' },
+          data: { status: 'PROCESSING' }
+        });
+        if (claimed.count === 0) continue;
+
+        try {
+          await this.executeClaimedScheduledMessage(record);
+          dispatched++;
+        } catch (err: any) {
+          this.logger.warn(`Failed to dispatch scheduled message ${record.id}: ${err?.message || err}`);
+        }
+      }
+
+      return dispatched;
+    } finally {
+      this.isDispatchingScheduled = false;
+    }
   }
 }
 

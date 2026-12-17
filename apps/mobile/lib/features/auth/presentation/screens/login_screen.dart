@@ -132,8 +132,11 @@ class _LoginScreenState extends State<LoginScreen>
     setState(() => _isLoading = true);
 
     try {
-      final success =
+      bool success =
           await AuthController.instance.authenticateDeviceKeystoreAsync();
+      if (!success && authenticated) {
+        success = await AuthController.instance.authenticateWithPasskeyAsync();
+      }
 
       if (!mounted) return;
       setState(() => _isLoading = false);

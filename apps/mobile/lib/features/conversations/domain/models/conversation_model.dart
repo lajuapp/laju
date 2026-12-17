@@ -20,6 +20,8 @@ class ConversationModel {
   final bool isLocked;
   final bool isArchived;
   final bool isMuted;
+  final bool isFavorite;
+  final List<String> labels;
   final String? participantUserId;
   final String? participantPhone;
   final String? participantAbout;
@@ -43,6 +45,8 @@ class ConversationModel {
     this.isLocked = false,
     this.isArchived = false,
     this.isMuted = false,
+    this.isFavorite = false,
+    this.labels = const [],
     this.participantUserId,
     this.participantPhone,
     this.participantAbout,
@@ -67,6 +71,8 @@ class ConversationModel {
     bool? isLocked,
     bool? isArchived,
     bool? isMuted,
+    bool? isFavorite,
+    List<String>? labels,
     String? participantUserId,
     String? participantPhone,
     String? participantAbout,
@@ -90,6 +96,8 @@ class ConversationModel {
       isLocked: isLocked ?? this.isLocked,
       isArchived: isArchived ?? this.isArchived,
       isMuted: isMuted ?? this.isMuted,
+      isFavorite: isFavorite ?? this.isFavorite,
+      labels: labels ?? this.labels,
       participantUserId: participantUserId ?? this.participantUserId,
       participantPhone: participantPhone ?? this.participantPhone,
       participantAbout: participantAbout ?? this.participantAbout,
@@ -112,7 +120,8 @@ class ConversationModel {
         other.isMuted == isMuted &&
         other.isOnline == isOnline &&
         other.isLocked == isLocked &&
-        other.isArchived == isArchived;
+        other.isArchived == isArchived &&
+        other.isFavorite == isFavorite;
   }
 
   @override

@@ -64,6 +64,7 @@ class LocalDatabase {
       content_type     TEXT NOT NULL DEFAULT 'text',
       is_disappearing  INTEGER NOT NULL DEFAULT 0,
       remaining_seconds INTEGER,
+      expires_at       INTEGER,
       attachment_name  TEXT,
       attachment_size  TEXT,
       attachment_path  TEXT,
@@ -83,6 +84,7 @@ class LocalDatabase {
       avatar_url        TEXT,
       is_video          INTEGER NOT NULL DEFAULT 0,
       is_outgoing       INTEGER NOT NULL DEFAULT 1,
+      is_group          INTEGER NOT NULL DEFAULT 0,
       status            TEXT NOT NULL DEFAULT 'completed',
       duration_seconds  INTEGER NOT NULL DEFAULT 0,
       timestamp         INTEGER NOT NULL
@@ -158,6 +160,18 @@ class LocalDatabase {
         } catch (_) {}
         try {
           await db.execute('ALTER TABLE messages ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0');
+        } catch (_) {}
+        try {
+          await db.execute('ALTER TABLE messages ADD COLUMN expires_at INTEGER');
+        } catch (_) {}
+        try {
+          await db.execute('ALTER TABLE call_logs ADD COLUMN is_group INTEGER NOT NULL DEFAULT 0');
+        } catch (_) {}
+        try {
+          await db.execute('ALTER TABLE conversations ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0');
+        } catch (_) {}
+        try {
+          await db.execute('ALTER TABLE conversations ADD COLUMN labels_json TEXT');
         } catch (_) {}
         try {
           await db.execute('CREATE TABLE IF NOT EXISTS deleted_for_me_messages (id TEXT PRIMARY KEY)');
@@ -277,9 +291,25 @@ class LocalDatabase {
 
   // ── Messages ──────────────────────────────────────────────────────────────
 
+  /// Purges locally cached disappearing messages whose expires_at timestamp has passed.
+  Future<int> purgeExpiredMessages() async {
+    try {
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      return await _database.delete(
+        'messages',
+        where: 'expires_at IS NOT NULL AND expires_at <= ?',
+        whereArgs: [nowMs],
+      );
+    } catch (_) {
+      return 0;
+    }
+  }
+
   /// Returns cached messages for a conversation, ordered by timestamp ascending.
   Future<List<MessageModel>> getMessages(String conversationId) async {
     try {
+      await purgeExpiredMessages();
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
       final deletedForMe = await getDeletedForMeIds();
       final rows = await _database.query(
         'messages',
@@ -288,7 +318,12 @@ class LocalDatabase {
         orderBy: 'timestamp ASC',
       );
       final rawList = rows
-          .where((r) => !deletedForMe.contains(r['id'] as String))
+          .where((r) {
+            if (deletedForMe.contains(r['id'] as String)) return false;
+            final exp = r['expires_at'] as int?;
+            if (exp != null && exp <= nowMs) return false;
+            return true;
+          })
           .map(_rowToMessage)
           .toList();
       return MessageModel.deduplicate(rawList);
@@ -495,6 +530,8 @@ class LocalDatabase {
       'is_locked': c.isLocked ? 1 : 0,
       'is_archived': c.isArchived ? 1 : 0,
       'is_muted': c.isMuted ? 1 : 0,
+      'is_favorite': c.isFavorite ? 1 : 0,
+      'labels_json': c.labels.isNotEmpty ? jsonEncode(c.labels) : null,
       'safety_number_preview': c.safetyNumberPreview,
       'has_disappearing': c.hasDisappearingMessages ? 1 : 0,
       'disappearing_seconds': c.disappearingSeconds,
@@ -521,6 +558,16 @@ class LocalDatabase {
       isLocked: (row['is_locked'] as int) == 1,
       isArchived: (row['is_archived'] as int) == 1,
       isMuted: (row['is_muted'] as int) == 1,
+      isFavorite: ((row['is_favorite'] as int?) ?? 0) == 1,
+      labels: () {
+        final raw = row['labels_json'] as String?;
+        if (raw == null || raw.isEmpty) return const <String>[];
+        try {
+          final parsed = jsonDecode(raw);
+          if (parsed is List) return parsed.map((e) => e.toString()).toList();
+        } catch (_) {}
+        return const <String>[];
+      }(),
       safetyNumberPreview: row['safety_number_preview'] as String,
       hasDisappearingMessages: (row['has_disappearing'] as int) == 1,
       disappearingSeconds: row['disappearing_seconds'] as int?,
@@ -564,6 +611,10 @@ class LocalDatabase {
       'content_type': m.contentType.name,
       'is_disappearing': m.isDisappearing ? 1 : 0,
       'remaining_seconds': m.remainingSeconds,
+      'expires_at': m.expiresAt?.millisecondsSinceEpoch ??
+          (m.isDisappearing && m.remainingSeconds != null && m.remainingSeconds! > 0
+              ? m.timestamp.add(Duration(seconds: m.remainingSeconds!)).millisecondsSinceEpoch
+              : null),
       'attachment_name': m.attachmentName,
       'attachment_size': m.attachmentSize,
       'attachment_path': m.attachmentPath,
@@ -647,6 +698,9 @@ class LocalDatabase {
             ),
       isDisappearing: (row['is_disappearing'] as int) == 1,
       remainingSeconds: row['remaining_seconds'] as int?,
+      expiresAt: row['expires_at'] != null
+          ? DateTime.fromMillisecondsSinceEpoch(row['expires_at'] as int)
+          : null,
       attachmentName: attName,
       attachmentSize: attSize,
       attachmentPath: attPath,
@@ -666,6 +720,7 @@ class LocalDatabase {
     String? avatarUrl,
     required bool isVideo,
     required bool isOutgoing,
+    bool isGroup = false,
     required String status, // 'completed', 'missed', 'rejected', 'cancelled'
     int durationSeconds = 0,
     int? timestamp,
@@ -687,6 +742,7 @@ class LocalDatabase {
           'avatar_url': avatarUrl,
           'is_video': isVideo ? 1 : 0,
           'is_outgoing': isOutgoing ? 1 : 0,
+          'is_group': isGroup ? 1 : 0,
           'status': status,
           'duration_seconds': durationSeconds,
           'timestamp': timestamp ?? DateTime.now().millisecondsSinceEpoch,
@@ -726,6 +782,7 @@ class LocalDatabase {
             'avatar_url': log['avatarUrl'],
             'is_video': (log['isVideo'] == true) ? 1 : 0,
             'is_outgoing': (log['isOutgoing'] == true) ? 1 : 0,
+            'is_group': (log['isGroup'] == true || log['is_group'] == 1) ? 1 : 0,
             'status': log['status'] ?? 'completed',
             'duration_seconds': log['durationSeconds'] ?? 0,
             'timestamp': log['timestamp'] ?? now,

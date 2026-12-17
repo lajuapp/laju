@@ -15,6 +15,8 @@ import {
   AddMemberDto,
   ChangeMemberRoleDto,
   UpdateConversationDto,
+  UpdateConversationPreferencesDto,
+  LiveLocationUpdateDto,
   DestructiveWipeDto,
   DeleteGroupDto
 } from './dto/conversation.dto';
@@ -163,6 +165,83 @@ export class ConversationsController {
     @Body() body: { isTyping: boolean }
   ) {
     return this.conversationsService.setTyping(userId, conversationId, !!body?.isTyping);
+  }
+
+  @Patch(':id/preferences')
+  updatePreferences(
+    @CurrentUser('userId') userId: string,
+    @Param('id') conversationId: string,
+    @Body() dto: UpdateConversationPreferencesDto
+  ) {
+    return this.conversationsService.updateMemberPreferences(userId, conversationId, dto);
+  }
+
+  @Get(':id/invite-link')
+  getInviteLink(
+    @CurrentUser('userId') userId: string,
+    @Param('id') conversationId: string
+  ) {
+    return this.conversationsService.getOrCreateInviteLink(userId, conversationId, false);
+  }
+
+  @Post(':id/invite-link')
+  resetInviteLink(
+    @CurrentUser('userId') userId: string,
+    @Param('id') conversationId: string
+  ) {
+    return this.conversationsService.getOrCreateInviteLink(userId, conversationId, true);
+  }
+
+  @Post('join/:code')
+  joinByInviteCode(
+    @CurrentUser('userId') userId: string,
+    @Param('code') code: string
+  ) {
+    return this.conversationsService.joinByInviteCode(userId, code);
+  }
+
+  @Get(':id/join-requests')
+  listJoinRequests(
+    @CurrentUser('userId') userId: string,
+    @Param('id') conversationId: string
+  ) {
+    return this.conversationsService.listJoinRequests(userId, conversationId);
+  }
+
+  @Post(':id/join-requests/:requestId')
+  reviewJoinRequest(
+    @CurrentUser('userId') userId: string,
+    @Param('id') conversationId: string,
+    @Param('requestId') requestId: string,
+    @Body('action') action: 'APPROVE' | 'REJECT'
+  ) {
+    return this.conversationsService.reviewJoinRequest(userId, conversationId, requestId, action);
+  }
+
+  @Get(':id/live-location')
+  listLiveLocations(
+    @CurrentUser('userId') userId: string,
+    @Param('id') conversationId: string
+  ) {
+    return this.conversationsService.listLiveLocations(userId, conversationId);
+  }
+
+  @Post(':id/live-location')
+  upsertLiveLocation(
+    @CurrentUser('userId') userId: string,
+    @Param('id') conversationId: string,
+    @Body() dto: LiveLocationUpdateDto
+  ) {
+    return this.conversationsService.upsertLiveLocation(userId, conversationId, dto);
+  }
+
+  @Delete(':id/live-location/:messageId')
+  stopLiveLocation(
+    @CurrentUser('userId') userId: string,
+    @Param('id') conversationId: string,
+    @Param('messageId') messageId: string
+  ) {
+    return this.conversationsService.stopLiveLocation(userId, conversationId, messageId);
   }
 }
 

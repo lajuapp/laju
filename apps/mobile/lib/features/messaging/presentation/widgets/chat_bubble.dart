@@ -2044,231 +2044,272 @@ class ChatBubble extends StatelessWidget {
       );
     }
 
-    final tileUrl = loc.getOsmTileUrl(zoom: 16);
-    final isLive = loc.isLive;
-    final isExpired = isLive && loc.isLiveExpired;
-    final timeColor = isOut
-        ? (isDark ? Colors.white.withValues(alpha: 0.7) : const Color(0xFF667781))
-        : (isDark ? const Color(0xFF8696A0) : const Color(0xFF667781));
+    return ValueListenableBuilder<Map<String, LiveLocationSnapshot>>(
+      valueListenable: LocationService.instance.liveUpdatesNotifier,
+      builder: (context, liveMap, _) {
+        final liveSnap = liveMap[message.id] ?? (message.clientMessageId != null ? liveMap[message.clientMessageId!] : null);
+        var activeLoc = loc;
+        if (liveSnap != null && !liveSnap.isStopped && (liveSnap.latitude != 0 || liveSnap.longitude != 0)) {
+          activeLoc = loc.copyWith(
+            latitude: liveSnap.latitude,
+            longitude: liveSnap.longitude,
+            accuracy: liveSnap.accuracy,
+            liveExpiresAt: liveSnap.expiresAt ?? loc.liveExpiresAt,
+          );
+        }
 
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(8),
-        onTap: () {
-          if (isExpired) {
-            LajuToast.info(context, 'Waktu berbagi lokasi langsung telah berakhir dan tidak dapat dibuka.');
-            return;
-          }
-          LocationService.instance.openMap(loc.latitude, loc.longitude, label: loc.name);
-        },
-        child: SizedBox(
-          width: 245,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              // OpenStreetMap Mini Map Preview
-              ClipRRect(
-                borderRadius: BorderRadius.circular(8),
-                child: SizedBox(
-                  width: double.infinity,
-                  height: 120,
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      LajuCachedImage(
-                        imageUrlOrPath: tileUrl,
-                        fit: BoxFit.cover,
-                        httpHeaders: const {
-                          'User-Agent': 'LajuMobileApp/1.0 (Privacy-First Secure Messenger)',
-                        },
-                        errorWidget: Container(
-                          color: isDark ? const Color(0xFF1E293B) : const Color(0xFFE2E8F0),
-                          child: const Center(
-                            child: Icon(Icons.map_rounded, color: Colors.grey, size: 36),
-                          ),
-                        ),
-                      ),
-                      if (isExpired) ...[
-                        Container(
-                          color: Colors.black.withValues(alpha: 0.5),
-                        ),
-                        Center(
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF1E293B).withValues(alpha: 0.95),
-                              borderRadius: BorderRadius.circular(20),
-                              border: Border.all(color: Colors.white24),
-                              boxShadow: const [BoxShadow(color: Colors.black45, blurRadius: 6)],
+        final tileUrl = activeLoc.getOsmTileUrl(zoom: 16);
+        final isLive = activeLoc.isLive;
+        final isStopped = liveSnap?.isStopped == true;
+        final isExpired = isLive && (isStopped || activeLoc.isLiveExpired);
+        final timeColor = isOut
+            ? (isDark ? Colors.white.withValues(alpha: 0.7) : const Color(0xFF667781))
+            : (isDark ? const Color(0xFF8696A0) : const Color(0xFF667781));
+
+        return Material(
+          color: Colors.transparent,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(8),
+            onTap: () {
+              if (isExpired) {
+                LajuToast.info(context, 'Waktu berbagi lokasi langsung telah berakhir dan tidak dapat dibuka.');
+                return;
+              }
+              LocationService.instance.openMap(activeLoc.latitude, activeLoc.longitude, label: activeLoc.name);
+            },
+            child: SizedBox(
+              width: 245,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  // OpenStreetMap Mini Map Preview
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(8),
+                    child: SizedBox(
+                      width: double.infinity,
+                      height: 120,
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          LajuCachedImage(
+                            imageUrlOrPath: tileUrl,
+                            fit: BoxFit.cover,
+                            httpHeaders: const {
+                              'User-Agent': 'LajuMobileApp/1.0 (Privacy-First Secure Messenger)',
+                            },
+                            errorWidget: Container(
+                              color: isDark ? const Color(0xFF1E293B) : const Color(0xFFE2E8F0),
+                              child: const Center(
+                                child: Icon(Icons.map_rounded, color: Colors.grey, size: 36),
+                              ),
                             ),
-                            child: const Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(Icons.location_off_rounded, color: Colors.white70, size: 14),
-                                SizedBox(width: 5),
-                                Text(
-                                  'Sesi Berakhir',
-                                  style: TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 11.5,
-                                    fontWeight: FontWeight.w700,
-                                  ),
+                          ),
+                          if (isExpired) ...[
+                            Container(
+                              color: Colors.black.withValues(alpha: 0.5),
+                            ),
+                            Center(
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF1E293B).withValues(alpha: 0.95),
+                                  borderRadius: BorderRadius.circular(20),
+                                  border: Border.all(color: Colors.white24),
+                                  boxShadow: const [BoxShadow(color: Colors.black45, blurRadius: 6)],
                                 ),
-                              ],
+                                child: const Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(Icons.location_off_rounded, color: Colors.white70, size: 14),
+                                    SizedBox(width: 5),
+                                    Text(
+                                      'Sesi Berakhir',
+                                      style: TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ] else ...[
+                            // Center Pin
+                            Center(
+                              child: Container(
+                                padding: const EdgeInsets.all(4),
+                                decoration: BoxDecoration(
+                                  color: isLive ? const Color(0xFF10B981) : AppColors.danger,
+                                  shape: BoxShape.circle,
+                                  boxShadow: const [BoxShadow(color: Colors.black38, blurRadius: 4)],
+                                ),
+                                child: Icon(
+                                  isLive ? Icons.share_location_rounded : Icons.location_on_rounded,
+                                  color: Colors.white,
+                                  size: 16,
+                                ),
+                              ),
+                            ),
+                          ],
+                          // Attribution tag
+                          Positioned(
+                            top: 4,
+                            left: 4,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: isLive
+                                    ? (isExpired ? const Color(0xFF4B5563) : const Color(0xFF10B981)).withValues(alpha: 0.9)
+                                    : Colors.black87.withValues(alpha: 0.85),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Text(
+                                isLive
+                                    ? (isExpired ? 'BERAKHIR' : (activeLoc.liveRemainingText.isNotEmpty ? 'LIVE • ${activeLoc.liveRemainingText}' : 'LIVE'))
+                                    : '© OpenStreetMap',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 8.5,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
                             ),
                           ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 5),
+                  // Location Info & Timestamp
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (activeLoc.comment != null && activeLoc.comment!.isNotEmpty) ...[
+                          Text(
+                            activeLoc.comment!,
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                              color: isDark ? Colors.white : const Color(0xFF111827),
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                        ],
+                        Text(
+                          isLive ? 'Lokasi Terkini (Live)' : (activeLoc.name.isNotEmpty ? activeLoc.name : 'Lokasi Terkini'),
+                          style: TextStyle(
+                            fontSize: (activeLoc.comment != null && activeLoc.comment!.isNotEmpty) ? 12 : 13.5,
+                            fontWeight: (activeLoc.comment != null && activeLoc.comment!.isNotEmpty) ? FontWeight.w500 : FontWeight.w700,
+                            color: isDark ? Colors.white : const Color(0xFF111827),
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                         ),
-                      ] else ...[
-                        // Center Pin
-                        Center(
-                          child: Container(
-                            padding: const EdgeInsets.all(4),
-                            decoration: BoxDecoration(
-                              color: isLive ? const Color(0xFF10B981) : AppColors.danger,
-                              shape: BoxShape.circle,
-                              boxShadow: const [BoxShadow(color: Colors.black38, blurRadius: 4)],
+                        if (isLive) ...[
+                          const SizedBox(height: 2),
+                          Row(
+                            children: [
+                              Icon(
+                                isExpired ? Icons.access_time_rounded : Icons.sensors_rounded,
+                                size: 12,
+                                color: isExpired ? (isDark ? Colors.white54 : const Color(0xFF9CA3AF)) : const Color(0xFF10B981),
+                              ),
+                              const SizedBox(width: 4),
+                              Expanded(
+                                child: Text(
+                                  isExpired
+                                      ? 'Lokasi langsung berakhir'
+                                      : 'Lokasi real-time • ${activeLoc.liveRemainingText}',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: isExpired
+                                        ? (isDark ? Colors.white54 : const Color(0xFF9CA3AF))
+                                        : const Color(0xFF10B981),
+                                  ),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ],
+                          ),
+                          if (isOut && !isExpired) ...[
+                            const SizedBox(height: 6),
+                            SizedBox(
+                              width: double.infinity,
+                              height: 30,
+                              child: OutlinedButton(
+                                style: OutlinedButton.styleFrom(
+                                  foregroundColor: AppColors.danger,
+                                  side: BorderSide(color: AppColors.danger.withValues(alpha: 0.6)),
+                                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                                ),
+                                onPressed: () async {
+                                  await LocationService.instance.stopLiveLocationSharing(
+                                    conversationId: message.conversationId,
+                                    messageId: message.id,
+                                  );
+                                  if (context.mounted) {
+                                    LajuToast.info(context, 'Berbagi lokasi langsung dihentikan');
+                                  }
+                                },
+                                child: const Text(
+                                  'Hentikan Berbagi',
+                                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+                                ),
+                              ),
                             ),
-                            child: Icon(
-                              isLive ? Icons.share_location_rounded : Icons.location_on_rounded,
-                              color: Colors.white,
-                              size: 16,
+                          ],
+                        ] else if (activeLoc.address.isNotEmpty) ...[
+                          const SizedBox(height: 1),
+                          Text(
+                            activeLoc.address,
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: isOut
+                                  ? (isDark ? Colors.white70 : const Color(0xFF475569))
+                                  : (isDark ? const Color(0xFF94A3B8) : const Color(0xFF475569)),
                             ),
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ],
+                        const SizedBox(height: 2),
+                        Align(
+                          alignment: Alignment.bottomRight,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                timeStr,
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  color: timeColor,
+                                  fontWeight: FontWeight.w400,
+                                ),
+                              ),
+                              if (isOut) ...[
+                                const SizedBox(width: 3.5),
+                                _buildStatusIcon(message.status, isOut: true, isDark: isDark),
+                              ],
+                            ],
                           ),
                         ),
                       ],
-                      // Attribution tag
-                      Positioned(
-                        top: 4,
-                        left: 4,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: isLive
-                                ? (isExpired ? const Color(0xFF4B5563) : const Color(0xFF10B981)).withValues(alpha: 0.9)
-                                : Colors.black87.withValues(alpha: 0.85),
-                            borderRadius: BorderRadius.circular(6),
-                          ),
-                          child: Text(
-                            isLive
-                                ? (isExpired ? 'BERAKHIR' : (loc.liveRemainingText.isNotEmpty ? 'LIVE • ${loc.liveRemainingText}' : 'LIVE'))
-                                : '© OpenStreetMap',
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 8.5,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
+                    ),
                   ),
-                ),
+                ],
               ),
-              const SizedBox(height: 5),
-              // Location Info & Timestamp
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (loc.comment != null && loc.comment!.isNotEmpty) ...[
-                      Text(
-                        loc.comment!,
-                        style: TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w600,
-                          color: isOut
-                              ? (isDark ? Colors.white : const Color(0xFF111827))
-                              : (isDark ? Colors.white : const Color(0xFF111827)),
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                    ],
-                    Text(
-                      isLive ? 'Lokasi Terkini (Live)' : (loc.name.isNotEmpty ? loc.name : 'Lokasi Terkini'),
-                      style: TextStyle(
-                        fontSize: (loc.comment != null && loc.comment!.isNotEmpty) ? 12 : 13.5,
-                        fontWeight: (loc.comment != null && loc.comment!.isNotEmpty) ? FontWeight.w500 : FontWeight.w700,
-                        color: isOut
-                            ? (isDark ? Colors.white : const Color(0xFF111827))
-                            : (isDark ? Colors.white : const Color(0xFF111827)),
-                      ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    if (isLive) ...[
-                      const SizedBox(height: 2),
-                      Row(
-                        children: [
-                          Icon(
-                            isExpired ? Icons.access_time_rounded : Icons.sensors_rounded,
-                            size: 12,
-                            color: isExpired ? (isDark ? Colors.white54 : const Color(0xFF9CA3AF)) : const Color(0xFF10B981),
-                          ),
-                          const SizedBox(width: 4),
-                          Expanded(
-                            child: Text(
-                              isExpired
-                                  ? 'Lokasi langsung berakhir'
-                                  : 'Lokasi real-time • ${loc.liveRemainingText}',
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w600,
-                                color: isExpired
-                                    ? (isDark ? Colors.white54 : const Color(0xFF9CA3AF))
-                                    : const Color(0xFF10B981),
-                              ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ] else if (loc.address.isNotEmpty) ...[
-                      const SizedBox(height: 1),
-                      Text(
-                        loc.address,
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: isOut
-                              ? (isDark ? Colors.white70 : const Color(0xFF475569))
-                              : (isDark ? const Color(0xFF94A3B8) : const Color(0xFF475569)),
-                        ),
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ],
-                    const SizedBox(height: 2),
-                    Align(
-                      alignment: Alignment.bottomRight,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            timeStr,
-                            style: TextStyle(
-                              fontSize: 10,
-                              color: timeColor,
-                              fontWeight: FontWeight.w400,
-                            ),
-                          ),
-                          if (isOut) ...[
-                            const SizedBox(width: 3.5),
-                            _buildStatusIcon(message.status, isOut: true, isDark: isDark),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
+            ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 

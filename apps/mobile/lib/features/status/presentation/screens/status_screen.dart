@@ -22,6 +22,7 @@ class StatusContactGroup {
   final Color storyColor;
   final List<StatusStoryItem> stories;
   final bool isViewed;
+  final bool isMuted;
 
   const StatusContactGroup({
     required this.name,
@@ -32,6 +33,7 @@ class StatusContactGroup {
     required this.storyColor,
     required this.stories,
     this.isViewed = false,
+    this.isMuted = false,
   });
 }
 
@@ -59,11 +61,22 @@ class StatusScreenState extends State<StatusScreen> with AutomaticKeepAliveClien
   final List<StatusStoryItem> _officialStories = [];
   final List<StatusContactGroup> _recentUpdates = [];
   final List<StatusContactGroup> _viewedUpdates = [];
+  final List<StatusContactGroup> _mutedUpdates = [];
+  bool _showMutedSection = false;
   Timer? _pollingTimer;
 
   @override
   void initState() {
     super.initState();
+    StatusService.instance.loadPrivacySettings().then((_) {
+      if (mounted) {
+        setState(() {
+          _selectedPrivacy = StatusService.instance.privacyMode;
+          _excludedContactIds = Set<String>.from(StatusService.instance.excludedUserIds);
+          _onlyShareContactIds = Set<String>.from(StatusService.instance.allowedUserIds);
+        });
+      }
+    });
     // Instant cache hydration (Stale-While-Revalidate)
     if (StatusService.instance.cachedMyStatuses.isNotEmpty) {
       _myStories.addAll(StatusService.instance.cachedMyStatuses);
@@ -73,7 +86,9 @@ class StatusScreenState extends State<StatusScreen> with AutomaticKeepAliveClien
     }
     if (StatusService.instance.cachedContactGroups.isNotEmpty) {
       for (final group in StatusService.instance.cachedContactGroups) {
-        if (group.isViewed) {
+        if (group.isMuted) {
+          _mutedUpdates.add(group);
+        } else if (group.isViewed) {
           _viewedUpdates.add(group);
         } else {
           _recentUpdates.add(group);
@@ -132,8 +147,11 @@ class StatusScreenState extends State<StatusScreen> with AutomaticKeepAliveClien
 
       final newRecent = <StatusContactGroup>[];
       final newViewed = <StatusContactGroup>[];
+      final newMuted = <StatusContactGroup>[];
       for (final group in contactGroups) {
-        if (group.isViewed) {
+        if (group.isMuted) {
+          newMuted.add(group);
+        } else if (group.isViewed) {
           newViewed.add(group);
         } else {
           newRecent.add(group);
@@ -144,8 +162,9 @@ class StatusScreenState extends State<StatusScreen> with AutomaticKeepAliveClien
       final officialChanged = !_areMyStoriesEqual(_officialStories, officialStatuses);
       final recentChanged = !_areContactGroupsEqual(_recentUpdates, newRecent);
       final viewedChanged = !_areContactGroupsEqual(_viewedUpdates, newViewed);
+      final mutedChanged = !_areContactGroupsEqual(_mutedUpdates, newMuted);
 
-      if (myStoriesChanged || officialChanged || recentChanged || viewedChanged) {
+      if (myStoriesChanged || officialChanged || recentChanged || viewedChanged || mutedChanged) {
         setState(() {
           _myStories
             ..clear()
@@ -159,6 +178,9 @@ class StatusScreenState extends State<StatusScreen> with AutomaticKeepAliveClien
           _viewedUpdates
             ..clear()
             ..addAll(newViewed);
+          _mutedUpdates
+            ..clear()
+            ..addAll(newMuted);
         });
       }
 
@@ -191,6 +213,7 @@ class StatusScreenState extends State<StatusScreen> with AutomaticKeepAliveClien
         type: 'TEXT',
         content: result.text,
         backgroundColor: result.backgroundColor,
+        fontStyle: result.fontStyle,
       );
       if (mounted) {
         setState(() {
@@ -933,9 +956,16 @@ class StatusScreenState extends State<StatusScreen> with AutomaticKeepAliveClien
                           backgroundColor: AppColors.primary,
                           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                         ),
-                        onPressed: () {
-                          Navigator.pop(context);
-                          LajuToast.success(context, 'Status privacy updated successfully');
+                        onPressed: () async {
+                          await StatusService.instance.savePrivacySettings(
+                            mode: _selectedPrivacy,
+                            excludedIds: _excludedContactIds.toList(),
+                            allowedIds: _onlyShareContactIds.toList(),
+                          );
+                          if (context.mounted) {
+                            Navigator.pop(context);
+                            LajuToast.success(context, 'Privasi status berhasil disimpan');
+                          }
                         },
                         child: const Text(
                           'Save Privacy',
@@ -975,7 +1005,15 @@ class StatusScreenState extends State<StatusScreen> with AutomaticKeepAliveClien
                 item.stories.any((s) => s.text.toLowerCase().contains(query));
           }).toList();
 
-    final hasResults = filteredRecent.isNotEmpty || filteredViewed.isNotEmpty || query.isEmpty;
+    final filteredMuted = query.isEmpty
+        ? _mutedUpdates
+        : _mutedUpdates.where((item) {
+            return item.name.toLowerCase().contains(query) ||
+                item.time.toLowerCase().contains(query) ||
+                item.stories.any((s) => s.text.toLowerCase().contains(query));
+          }).toList();
+
+    final hasResults = filteredRecent.isNotEmpty || filteredViewed.isNotEmpty || filteredMuted.isNotEmpty || query.isEmpty;
 
     final isDark = ThemeModeController.instance.isDarkMode(context);
 
@@ -1338,6 +1376,8 @@ class StatusScreenState extends State<StatusScreen> with AutomaticKeepAliveClien
                           storyCount: item.storyCount,
                           storyColor: item.storyColor,
                           stories: item.stories,
+                          allGroups: [...filteredRecent, ...filteredViewed],
+                          groupIndex: index,
                         ),
                         if (!isLast)
                           Divider(
@@ -1407,6 +1447,8 @@ class StatusScreenState extends State<StatusScreen> with AutomaticKeepAliveClien
                           storyCount: item.storyCount,
                           storyColor: item.storyColor,
                           stories: item.stories,
+                          allGroups: [...filteredRecent, ...filteredViewed],
+                          groupIndex: filteredRecent.length + index,
                         ),
                         if (!isLast)
                           Divider(
@@ -1422,7 +1464,77 @@ class StatusScreenState extends State<StatusScreen> with AutomaticKeepAliveClien
               ),
             ],
 
-            if (filteredRecent.isEmpty && filteredViewed.isEmpty && query.isEmpty) ...[
+            if (filteredMuted.isNotEmpty) ...[
+              const SizedBox(height: 16),
+              InkWell(
+                onTap: () => setState(() => _showMutedSection = !_showMutedSection),
+                borderRadius: BorderRadius.circular(10),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+                  child: Row(
+                    children: [
+                      Text(
+                        'Pembaruan dibisukan (${filteredMuted.length})',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          color: isDark ? const Color(0xFF64748B) : const Color(0xFF9CA3AF),
+                          letterSpacing: 0.3,
+                        ),
+                      ),
+                      const Spacer(),
+                      Icon(
+                        _showMutedSection ? Icons.expand_less_rounded : Icons.expand_more_rounded,
+                        color: isDark ? const Color(0xFF64748B) : const Color(0xFF9CA3AF),
+                        size: 20,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              if (_showMutedSection) ...[
+                const SizedBox(height: 6),
+                LajuGlassCard(
+                  borderRadius: 18,
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  child: Column(
+                    children: List.generate(filteredMuted.length, (index) {
+                      final item = filteredMuted[index];
+                      final isLast = index == filteredMuted.length - 1;
+                      return Column(
+                        children: [
+                          Opacity(
+                            opacity: 0.65,
+                            child: _buildStatusTile(
+                              context: context,
+                              isDark: isDark,
+                              name: item.name,
+                              contactUserId: item.userId,
+                              avatarUrl: item.avatarUrl,
+                              time: item.time,
+                              storyCount: item.storyCount,
+                              storyColor: item.storyColor,
+                              stories: item.stories,
+                              allGroups: filteredMuted,
+                              groupIndex: index,
+                            ),
+                          ),
+                          if (!isLast)
+                            Divider(
+                              height: 1,
+                              indent: 68,
+                              endIndent: 16,
+                              color: (isDark ? Colors.white : Colors.black).withValues(alpha: 0.06),
+                            ),
+                        ],
+                      );
+                    }),
+                  ),
+                ),
+              ],
+            ],
+
+            if (filteredRecent.isEmpty && filteredViewed.isEmpty && filteredMuted.isEmpty && query.isEmpty) ...[
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 36, horizontal: 24),
                 child: Center(
@@ -1506,6 +1618,8 @@ class StatusScreenState extends State<StatusScreen> with AutomaticKeepAliveClien
     required int storyCount,
     required Color storyColor,
     required List<StatusStoryItem> stories,
+    List<StatusContactGroup>? allGroups,
+    int groupIndex = 0,
   }) {
     return ListTile(
       key: ValueKey('status_${name}_$time'),
@@ -1556,10 +1670,24 @@ class StatusScreenState extends State<StatusScreen> with AutomaticKeepAliveClien
         color: isDark ? Colors.white24 : const Color(0xFFCBD5E1),
       ),
       onTap: () {
-        final storyPhotos = stories.where((s) => s.isPhoto && s.imageAsset != null && s.imageAsset!.isNotEmpty).toList();
-        final effectiveAvatar = (avatarUrl != null && avatarUrl.isNotEmpty)
-            ? avatarUrl
-            : (storyPhotos.isNotEmpty ? storyPhotos.first.imageAsset : null);
+        String? resolveGroupAvatar(String? rawAvatar, List<StatusStoryItem> groupStories) {
+          if (rawAvatar != null && rawAvatar.isNotEmpty) return rawAvatar;
+          final photos = groupStories.where((s) => s.isPhoto && s.imageAsset != null && s.imageAsset!.isNotEmpty).toList();
+          return photos.isNotEmpty ? photos.first.imageAsset : null;
+        }
+
+        final effectiveAvatar = resolveGroupAvatar(avatarUrl, stories);
+        final viewerGroups = (allGroups != null && allGroups.isNotEmpty)
+            ? allGroups
+                .map((g) => StatusStoryGroup(
+                      contactName: g.name,
+                      avatarUrl: resolveGroupAvatar(g.avatarUrl, g.stories),
+                      stories: g.stories,
+                      isMyStatus: false,
+                      contactUserId: g.userId,
+                    ))
+                .toList()
+            : null;
 
         Navigator.push(
           context,
@@ -1570,9 +1698,11 @@ class StatusScreenState extends State<StatusScreen> with AutomaticKeepAliveClien
               stories: stories,
               isMyStatus: false,
               contactUserId: contactUserId,
+              contactGroups: viewerGroups,
+              initialGroupIndex: groupIndex,
             ),
           ),
-        );
+        ).then((_) => _loadStatuses());
       },
     );
   }

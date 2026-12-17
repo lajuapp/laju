@@ -59,18 +59,28 @@ class _DeviceMigrationScreenState extends State<DeviceMigrationScreen> {
     super.dispose();
   }
 
+  String? _targetEphemeralKey;
+
   Future<void> _startMigrationSession() async {
     setState(() => _isLoading = true);
     final res = await AuthController.instance.startMigrationSessionAsync();
-    if (mounted) {
+    if (!mounted) return;
+    final migId = res?['migrationId']?.toString();
+    if (migId == null || migId.isEmpty) {
       setState(() {
-        _migrationId = res?['migrationId'] ?? 'mig-${DateTime.now().millisecondsSinceEpoch.toString().substring(6)}';
-        _migrationStatus = 'PREPARED';
         _isLoading = false;
-        _secondsLeft = 300;
+        _migrationStatus = 'ERROR';
       });
-      _startTimers();
+      LajuToast.error(context, 'Gagal memulai sesi migrasi di server. Periksa koneksi internet Anda.');
+      return;
     }
+    setState(() {
+      _migrationId = migId;
+      _migrationStatus = 'PREPARED';
+      _isLoading = false;
+      _secondsLeft = 300;
+    });
+    _startTimers();
   }
 
   void _startTimers() {
@@ -93,6 +103,10 @@ class _DeviceMigrationScreenState extends State<DeviceMigrationScreen> {
       if (statusRes != null && mounted) {
         final newStatus = statusRes['status'] as String? ?? _migrationStatus;
         final sas = statusRes['sasCode'] as String?;
+        final targetEph = statusRes['targetEphemeralKey'] as String?;
+        if (targetEph != null && targetEph.isNotEmpty) {
+          _targetEphemeralKey = targetEph;
+        }
         if (sas != null && sas.isNotEmpty && _sasCode != sas) {
           setState(() {
             _sasCode = sas;
@@ -118,11 +132,21 @@ class _DeviceMigrationScreenState extends State<DeviceMigrationScreen> {
     setState(() => _isLoading = true);
     HapticFeedback.mediumImpact();
 
-    final ok = await AuthController.instance.verifyMigrationHostAsync(_migrationId!, _sasCode!);
+    final ok = await AuthController.instance.verifyMigrationHostAsync(
+      _migrationId!,
+      _sasCode!,
+      targetEphemeralKey: _targetEphemeralKey,
+    );
     if (mounted) {
       setState(() => _isLoading = false);
       if (ok) {
-        _handleMigrationCommitted();
+        setState(() => _migrationStatus = 'COMMITTING');
+        LajuToast.info(
+          context,
+          'Kode SAS cocok! Menunggu perangkat baru menyelesaikan pemindahan...',
+        );
+      } else {
+        LajuToast.error(context, 'Verifikasi SAS gagal. Pastikan kode cocok.');
       }
     }
   }

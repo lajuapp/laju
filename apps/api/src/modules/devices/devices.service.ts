@@ -791,13 +791,13 @@ export class DevicesService {
         data: { state: 'ENDED', endedAt: new Date() }
       });
 
-      // 2. Check for an active ringing call (<60s old)
+      // 2. Check for an active ringing call (<60s old) — include CONNECTED so group calls still ring remaining members
       const ringingParticipant = await this.prisma.callParticipant.findFirst({
         where: {
           userId,
           state: 'RINGING',
           call: {
-            state: 'INITIATED',
+            state: { in: ['INITIATED', 'CONNECTED'] },
             startedAt: { gte: ringingCutoff }
           }
         },
@@ -897,13 +897,19 @@ export class DevicesService {
       }
 
       // 4. Check for unread incoming messages (state = 'SENT') since sinceDate
-      // Fetch active conversation IDs first to leverage composite index (conversationId, state, createdAt)
-      // instead of a nested relational join across conversation_members.
-      const userMemberships = await this.prisma.conversationMember.findMany({
-        where: { userId, leftAt: null },
-        select: { conversationId: true }
-      });
+      // Exclude muted conversations and blocked senders
+      const [userMemberships, blockedRows] = await Promise.all([
+        this.prisma.conversationMember.findMany({
+          where: { userId, leftAt: null, isMuted: false },
+          select: { conversationId: true }
+        }),
+        (this.prisma as any).blockedUser.findMany({
+          where: { blockerId: userId },
+          select: { blockedId: true }
+        }).catch(() => [])
+      ]);
       const userConvIds = userMemberships.map((m) => m.conversationId);
+      const blockedSenderIds = blockedRows.map((b: any) => b.blockedId);
 
       const unreadMessages =
         userConvIds.length === 0
@@ -911,7 +917,10 @@ export class DevicesService {
           : await this.prisma.message.findMany({
               where: {
                 conversationId: { in: userConvIds },
-                senderUserId: { not: userId },
+                senderUserId: {
+                  not: userId,
+                  ...(blockedSenderIds.length > 0 ? { notIn: blockedSenderIds } : {})
+                },
                 state: 'SENT',
                 nonce: { not: 'call-log' },
                 createdAt: { gte: sinceDate }
@@ -955,6 +964,108 @@ export class DevicesService {
     }
 
     return events;
+  }
+
+  async approveLinkedDeviceQr(
+    userId: string,
+    body: { qrPayload: string; deviceName?: string; platform?: string }
+  ) {
+    const raw = (body?.qrPayload || '').trim();
+    if (!raw || raw.length < 8) {
+      throw new BadRequestException('Kode QR penautan perangkat tidak valid');
+    }
+
+    let token = raw;
+    let parsedDeviceUuid: string | undefined;
+    let parsedDeviceName = body?.deviceName;
+    let parsedPlatform = body?.platform || 'web';
+    let parsedPublicKey: string | undefined;
+
+    if (raw.startsWith('{')) {
+      try {
+        const obj = JSON.parse(raw);
+        token = String(obj.token || obj.linkToken || obj.deviceUuid || '').trim();
+        parsedDeviceUuid = obj.deviceUuid ? String(obj.deviceUuid).trim() : undefined;
+        parsedDeviceName = obj.deviceName ? String(obj.deviceName).trim() : parsedDeviceName;
+        parsedPlatform = obj.platform ? String(obj.platform).trim() : parsedPlatform;
+        parsedPublicKey = obj.publicKey ? String(obj.publicKey).trim() : undefined;
+      } catch {
+        throw new BadRequestException('Format JSON kode QR penautan tidak valid');
+      }
+    } else if (raw.startsWith('laju://link/')) {
+      const stripped = raw.replace('laju://link/', '');
+      const [pathPart, queryPart] = stripped.split('?');
+      token = pathPart.trim();
+      if (queryPart) {
+        const params = new URLSearchParams(queryPart);
+        parsedDeviceUuid = params.get('deviceUuid') || undefined;
+        parsedDeviceName = params.get('name') || parsedDeviceName;
+        parsedPlatform = params.get('platform') || parsedPlatform;
+        parsedPublicKey = params.get('pubKey') || undefined;
+      }
+    } else if (raw.startsWith('laju://migrate/') || raw.startsWith('laju://u/') || raw.startsWith('laju://verify/')) {
+      throw new BadRequestException('Kode QR ini bukan kode penautan perangkat');
+    }
+
+    if (!token || token.length < 6) {
+      throw new BadRequestException('Token penautan perangkat tidak valid');
+    }
+
+    const deviceUuid = parsedDeviceUuid || `linked-${crypto.createHash('sha256').update(`${userId}:${token}`).digest('hex').slice(0, 24)}`;
+    const deviceName = parsedDeviceName || (parsedPlatform.toLowerCase().includes('desktop') ? 'LAJU Desktop' : 'LAJU Web');
+
+    const device = await this.prisma.device.upsert({
+      where: { deviceUuid },
+      update: {
+        userId,
+        name: deviceName,
+        platform: parsedPlatform,
+        deviceModel: deviceName,
+        devicePublicKey: parsedPublicKey || undefined,
+        status: 'ACTIVE',
+        lastSeenAt: new Date(),
+        revokedAt: null
+      },
+      create: {
+        userId,
+        deviceUuid,
+        name: deviceName,
+        platform: parsedPlatform,
+        deviceModel: deviceName,
+        devicePublicKey: parsedPublicKey || null,
+        status: 'ACTIVE',
+        lastSeenAt: new Date()
+      }
+    });
+
+    // Notify waiting companion session over Redis if listening on link channel
+    try {
+      await this.redisService.set(
+        `device:link:approved:${token}`,
+        JSON.stringify({ userId, deviceId: device.id, deviceUuid: device.deviceUuid, approvedAt: Date.now() }),
+        'EX',
+        180
+      );
+      await this.redisService.publish(
+        `device:link:${token}`,
+        JSON.stringify({ type: 'DEVICE_LINK_APPROVED', userId, deviceId: device.id, deviceUuid: device.deviceUuid })
+      );
+    } catch (_) {}
+
+    await this.prisma.securityEvent.create({
+      data: {
+        userId,
+        deviceId: device.id,
+        eventType: 'DEVICE_LINKED',
+        severity: 'MEDIUM',
+        details: JSON.stringify({ deviceName, platform: parsedPlatform, deviceUuid })
+      }
+    }).catch(() => {});
+
+    return {
+      success: true,
+      device
+    };
   }
 }
 

@@ -105,6 +105,7 @@ class MessageModel {
   final MessageContentType contentType;
   final bool isDisappearing;
   final int? remainingSeconds;
+  final DateTime? expiresAt;
   final String? attachmentName;
   final String? attachmentSize;
   final String? attachmentPath;
@@ -128,6 +129,7 @@ class MessageModel {
     this.contentType = MessageContentType.text,
     this.isDisappearing = false,
     this.remainingSeconds,
+    this.expiresAt,
     this.attachmentName,
     this.attachmentSize,
     this.attachmentPath,
@@ -153,6 +155,7 @@ class MessageModel {
     MessageContentType? contentType,
     bool? isDisappearing,
     int? remainingSeconds,
+    DateTime? expiresAt,
     String? attachmentName,
     String? attachmentSize,
     String? attachmentPath,
@@ -174,6 +177,7 @@ class MessageModel {
       contentType: contentType ?? this.contentType,
       isDisappearing: isDisappearing ?? this.isDisappearing,
       remainingSeconds: remainingSeconds ?? this.remainingSeconds,
+      expiresAt: expiresAt ?? this.expiresAt,
       attachmentName: attachmentName ?? this.attachmentName,
       attachmentSize: attachmentSize ?? this.attachmentSize,
       attachmentPath: attachmentPath ?? this.attachmentPath,

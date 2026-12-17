@@ -2,6 +2,7 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../../../../core/core.dart';
 
 class KeyVerificationScreen extends StatefulWidget {
@@ -24,9 +25,16 @@ class KeyVerificationScreen extends StatefulWidget {
 
 class _KeyVerificationScreenState extends State<KeyVerificationScreen>
     with TickerProviderStateMixin {
-  bool _isVerified = true;
+  bool _isVerified = false;
   bool _isFlipped = false; // false = QR Code (front), true = Safety Number (back)
   late String _resolvedSafetyNumber;
+
+  String get _verificationStorageKey {
+    final keyId = (widget.peerUserId != null && widget.peerUserId!.isNotEmpty)
+        ? widget.peerUserId!
+        : widget.contactName.trim().toLowerCase();
+    return 'laju_verified_key_$keyId';
+  }
 
   late AnimationController _flipController;
   late Animation<double> _flipAnimation;
@@ -96,17 +104,43 @@ class _KeyVerificationScreenState extends State<KeyVerificationScreen>
 
   Future<void> _computeRealSafetyNumber() async {
     try {
+      final prefs = await SharedPreferences.getInstance();
+      final savedVerifiedHash = prefs.getString(_verificationStorageKey);
       String? peerPub = widget.peerPublicKey;
-      if ((peerPub == null || peerPub.isEmpty) &&
-          widget.peerUserId != null &&
-          widget.peerUserId!.isNotEmpty) {
-        peerPub = await LajuE2eeService.instance.fetchPeerPublicKey(widget.peerUserId!);
+      final lookupId = (widget.peerUserId != null && widget.peerUserId!.isNotEmpty)
+          ? widget.peerUserId!
+          : widget.contactName;
+      if ((peerPub == null || peerPub.isEmpty) && lookupId.isNotEmpty) {
+        peerPub = await LajuE2eeService.instance.fetchPeerPublicKey(lookupId);
       }
       if (peerPub != null && peerPub.isNotEmpty) {
         final computed = await LajuE2eeService.instance.computeSafetyNumber(peerPub);
         if (computed != null && computed.isNotEmpty && mounted) {
-          setState(() => _resolvedSafetyNumber = computed);
+          setState(() {
+            _resolvedSafetyNumber = computed;
+            _isVerified = savedVerifiedHash == computed.replaceAll(RegExp(r'\s+'), '');
+          });
+          return;
         }
+      }
+      if (mounted) {
+        setState(() {
+          _isVerified = savedVerifiedHash == _resolvedSafetyNumber.replaceAll(RegExp(r'\s+'), '');
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _persistVerificationState(bool verified) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (verified) {
+        await prefs.setString(
+          _verificationStorageKey,
+          _resolvedSafetyNumber.replaceAll(RegExp(r'\s+'), ''),
+        );
+      } else {
+        await prefs.remove(_verificationStorageKey);
       }
     } catch (_) {}
   }
@@ -117,11 +151,14 @@ class _KeyVerificationScreenState extends State<KeyVerificationScreen>
     LajuToast.success(context, context.tr('safetyNumberCopied'));
   }
 
-  void _toggleVerification() {
+  Future<void> _toggleVerification() async {
     HapticFeedback.heavyImpact();
+    final next = !_isVerified;
     setState(() {
-      _isVerified = !_isVerified;
+      _isVerified = next;
     });
+    await _persistVerificationState(next);
+    if (!mounted) return;
     if (_isVerified) {
       LajuToast.success(context, '${widget.contactName}: ${context.tr('keyVerifiedStatus')}');
     } else {
@@ -144,9 +181,31 @@ class _KeyVerificationScreenState extends State<KeyVerificationScreen>
       ),
     );
     if (scanned != null && mounted) {
+      final expectedDigits = _resolvedSafetyNumber.replaceAll(RegExp(r'\D'), '');
+      final scannedDigits = scanned.replaceAll(RegExp(r'\D'), '');
+      final isMatch = expectedDigits.isNotEmpty &&
+          scannedDigits.isNotEmpty &&
+          (scannedDigits == expectedDigits ||
+              scanned.contains(_resolvedSafetyNumber.trim()) ||
+              scannedDigits.contains(expectedDigits));
+
       HapticFeedback.heavyImpact();
-      setState(() => _isVerified = true);
-      LajuToast.success(context, '${widget.contactName}: ${context.tr('keyVerifiedStatus')}');
+      if (isMatch) {
+        setState(() => _isVerified = true);
+        await _persistVerificationState(true);
+        if (mounted) {
+          LajuToast.success(context, '${widget.contactName}: ${context.tr('keyVerifiedStatus')}');
+        }
+      } else {
+        setState(() => _isVerified = false);
+        await _persistVerificationState(false);
+        if (mounted) {
+          LajuToast.error(
+            context,
+            'Kode QR tidak cocok dengan nomor keamanan ${widget.contactName}!',
+          );
+        }
+      }
     }
   }
 

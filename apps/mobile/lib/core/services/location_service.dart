@@ -1,9 +1,34 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import '../network/api_client.dart';
+import '../network/api_endpoints.dart';
 import '../security/app_lock_controller.dart';
+
+class LiveLocationSnapshot {
+  final String messageId;
+  final String conversationId;
+  final double latitude;
+  final double longitude;
+  final double accuracy;
+  final DateTime updatedAt;
+  final DateTime? expiresAt;
+  final bool isStopped;
+
+  const LiveLocationSnapshot({
+    required this.messageId,
+    required this.conversationId,
+    required this.latitude,
+    required this.longitude,
+    this.accuracy = 15.0,
+    required this.updatedAt,
+    this.expiresAt,
+    this.isStopped = false,
+  });
+}
 
 class LocationData {
   final double latitude;
@@ -152,6 +177,171 @@ class LocationService {
   static final LocationService instance = LocationService._();
 
   static const MethodChannel _channel = MethodChannel('com.laju/location');
+
+  final Map<String, Timer> _activeShareTimers = {};
+  final ValueNotifier<Map<String, LiveLocationSnapshot>> liveUpdatesNotifier =
+      ValueNotifier<Map<String, LiveLocationSnapshot>>({});
+
+  LiveLocationSnapshot? getLiveUpdate(String messageId) =>
+      liveUpdatesNotifier.value[messageId];
+
+  bool isActivelySharing(String messageId) =>
+      _activeShareTimers.containsKey(messageId);
+
+  Future<void> startLiveLocationSharing({
+    required String conversationId,
+    required String messageId,
+    required DateTime expiresAt,
+    LocationData? initialLocation,
+  }) async {
+    stopLocalTimerOnly(messageId);
+
+    Future<void> publishPoint(LocationData loc) async {
+      if (DateTime.now().isAfter(expiresAt)) {
+        await stopLiveLocationSharing(
+          conversationId: conversationId,
+          messageId: messageId,
+        );
+        return;
+      }
+      _setSnapshot(
+        LiveLocationSnapshot(
+          messageId: messageId,
+          conversationId: conversationId,
+          latitude: loc.latitude,
+          longitude: loc.longitude,
+          accuracy: loc.accuracy,
+          updatedAt: DateTime.now(),
+          expiresAt: expiresAt,
+          isStopped: false,
+        ),
+      );
+      try {
+        await ApiClient.instance.post(
+          ApiEndpoints.conversationLiveLocation(conversationId),
+          body: {
+            'messageId': messageId,
+            'latitude': loc.latitude,
+            'longitude': loc.longitude,
+            'accuracy': loc.accuracy,
+            'expiresAt': expiresAt.toIso8601String(),
+          },
+        );
+      } catch (_) {}
+    }
+
+    if (initialLocation != null) {
+      unawaited(publishPoint(initialLocation));
+    }
+
+    _activeShareTimers[messageId] = Timer.periodic(
+      const Duration(seconds: 12),
+      (_) async {
+        if (DateTime.now().isAfter(expiresAt)) {
+          await stopLiveLocationSharing(
+            conversationId: conversationId,
+            messageId: messageId,
+          );
+          return;
+        }
+        final current = await getCurrentLocation();
+        if (current != null) {
+          await publishPoint(current);
+        }
+      },
+    );
+  }
+
+  Future<void> stopLiveLocationSharing({
+    required String conversationId,
+    required String messageId,
+  }) async {
+    stopLocalTimerOnly(messageId);
+    final prev = liveUpdatesNotifier.value[messageId];
+    _setSnapshot(
+      LiveLocationSnapshot(
+        messageId: messageId,
+        conversationId: conversationId,
+        latitude: prev?.latitude ?? 0,
+        longitude: prev?.longitude ?? 0,
+        accuracy: prev?.accuracy ?? 0,
+        updatedAt: DateTime.now(),
+        expiresAt: DateTime.now(),
+        isStopped: true,
+      ),
+    );
+    try {
+      await ApiClient.instance.delete(
+        ApiEndpoints.conversationLiveLocationStop(conversationId, messageId),
+      );
+    } catch (_) {}
+  }
+
+  void stopLocalTimerOnly(String messageId) {
+    _activeShareTimers.remove(messageId)?.cancel();
+  }
+
+  void applyRemoteLiveLocationUpdate(Map<String, dynamic> payload) {
+    final msgId = payload['messageId']?.toString() ?? '';
+    final convId = payload['conversationId']?.toString() ?? '';
+    if (msgId.isEmpty) return;
+    final lat = (payload['latitude'] as num?)?.toDouble();
+    final lng = (payload['longitude'] as num?)?.toDouble();
+    if (lat == null || lng == null) return;
+    _setSnapshot(
+      LiveLocationSnapshot(
+        messageId: msgId,
+        conversationId: convId,
+        latitude: lat,
+        longitude: lng,
+        accuracy: (payload['accuracy'] as num?)?.toDouble() ?? 15.0,
+        updatedAt: DateTime.tryParse(payload['updatedAt']?.toString() ?? '') ?? DateTime.now(),
+        expiresAt: DateTime.tryParse(payload['expiresAt']?.toString() ?? ''),
+        isStopped: false,
+      ),
+    );
+  }
+
+  void applyRemoteLiveLocationStopped(Map<String, dynamic> payload) {
+    final msgId = payload['messageId']?.toString() ?? '';
+    final convId = payload['conversationId']?.toString() ?? '';
+    if (msgId.isEmpty) return;
+    stopLocalTimerOnly(msgId);
+    final prev = liveUpdatesNotifier.value[msgId];
+    _setSnapshot(
+      LiveLocationSnapshot(
+        messageId: msgId,
+        conversationId: convId,
+        latitude: prev?.latitude ?? 0,
+        longitude: prev?.longitude ?? 0,
+        accuracy: prev?.accuracy ?? 0,
+        updatedAt: DateTime.now(),
+        expiresAt: DateTime.now(),
+        isStopped: true,
+      ),
+    );
+  }
+
+  Future<void> syncConversationLiveLocations(String conversationId) async {
+    try {
+      final res = await ApiClient.instance.get(
+        ApiEndpoints.conversationLiveLocation(conversationId),
+      );
+      if (res.isSuccess && res.rawJson is Map && res.rawJson['sessions'] is List) {
+        for (final s in (res.rawJson['sessions'] as List)) {
+          if (s is Map<String, dynamic>) {
+            applyRemoteLiveLocationUpdate(s);
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  void _setSnapshot(LiveLocationSnapshot snap) {
+    final next = Map<String, LiveLocationSnapshot>.from(liveUpdatesNotifier.value);
+    next[snap.messageId] = snap;
+    liveUpdatesNotifier.value = next;
+  }
 
   Future<bool> hasPermission() async {
     try {

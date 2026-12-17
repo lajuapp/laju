@@ -148,6 +148,7 @@ class _IncomingCallScreenState extends State<IncomingCallScreen>
           conversationId: widget.conversationId,
           isVideo: widget.isVideo,
           callerName: widget.callerName,
+          pushActiveScreen: false,
         );
         if (!mounted) return;
         Navigator.of(context).pushReplacement(
@@ -169,6 +170,7 @@ class _IncomingCallScreenState extends State<IncomingCallScreen>
           callerId: widget.callerId,
           callerPhone: widget.callerPhone,
           avatarUrl: widget.avatarUrl,
+          pushActiveScreen: false,
         );
         if (!mounted) return;
         Navigator.of(context).pushReplacement(

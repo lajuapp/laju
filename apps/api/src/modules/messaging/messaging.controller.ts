@@ -1,5 +1,6 @@
 import {
   Controller,
+  Get,
   Post,
   Patch,
   Delete,
@@ -8,7 +9,14 @@ import {
   UseGuards
 } from '@nestjs/common';
 import { MessagingService } from './messaging.service';
-import { SendMessageDto, EditMessageDto, AddReactionDto, MarkReadBatchDto } from './dto/message.dto';
+import {
+  SendMessageDto,
+  ScheduleMessageDto,
+  UpdateScheduledMessageDto,
+  EditMessageDto,
+  AddReactionDto,
+  MarkReadBatchDto
+} from './dto/message.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 
@@ -27,12 +35,63 @@ export class MessagingController {
     return this.messagingService.sendMessage(userId, deviceId, conversationId, dto);
   }
 
+  @Post('conversations/:id/scheduled-messages')
+  scheduleMessage(
+    @CurrentUser('userId') userId: string,
+    @CurrentUser('deviceId') deviceId: string,
+    @Param('id') conversationId: string,
+    @Body() dto: ScheduleMessageDto
+  ) {
+    return this.messagingService.scheduleMessage(userId, deviceId, conversationId, dto);
+  }
+
+  @Get('conversations/:id/scheduled-messages')
+  listScheduledMessages(
+    @CurrentUser('userId') userId: string,
+    @Param('id') conversationId: string
+  ) {
+    return this.messagingService.listScheduledMessages(userId, conversationId);
+  }
+
+  @Patch('scheduled-messages/:id')
+  updateScheduledMessage(
+    @CurrentUser('userId') userId: string,
+    @Param('id') scheduledId: string,
+    @Body() dto: UpdateScheduledMessageDto
+  ) {
+    return this.messagingService.updateScheduledMessage(userId, scheduledId, dto);
+  }
+
+  @Delete('scheduled-messages/:id')
+  cancelScheduledMessage(
+    @CurrentUser('userId') userId: string,
+    @Param('id') scheduledId: string
+  ) {
+    return this.messagingService.cancelScheduledMessage(userId, scheduledId);
+  }
+
+  @Post('scheduled-messages/:id/send-now')
+  sendScheduledMessageNow(
+    @CurrentUser('userId') userId: string,
+    @Param('id') scheduledId: string
+  ) {
+    return this.messagingService.sendScheduledMessageNow(userId, scheduledId);
+  }
+
   @Delete('messages/:id')
   deleteMessage(
     @CurrentUser('userId') userId: string,
     @Param('id') messageId: string
   ) {
     return this.messagingService.deleteForEveryone(userId, messageId);
+  }
+
+  @Post('messages/:id/delete-for-me')
+  deleteMessageForMe(
+    @CurrentUser('userId') userId: string,
+    @Param('id') messageId: string
+  ) {
+    return this.messagingService.deleteForMe(userId, messageId);
   }
 
   @Patch('messages/:id')

@@ -87,6 +87,7 @@ class _ActiveGroupCallScreenState extends State<ActiveGroupCallScreen>
           initialParticipants: widget.initialParticipants,
           isVideo: widget.isVideo,
           conversationId: widget.conversationId,
+          participantUserIds: widget.initialParticipantIds,
         );
       });
     } else {
@@ -165,21 +166,64 @@ class _ActiveGroupCallScreenState extends State<ActiveGroupCallScreen>
 
     // Keep CallSessionController as the single owner of global WebRTCCallService callbacks
     // (onRendererReady, onCallConnected, onCallEnded) so group calls never clobber 1-on-1 call listeners.
+    WebRTCCallService.instance.onGroupPeerStreamReady = (peerId, renderer, hasVideo) {
+      if (!mounted) return;
+      setState(() {
+        for (final p in _participants) {
+          if (!p.isSelf && p.id == peerId) {
+            p.status = ParticipantCallStatus.connected;
+            p.isVideoOn = hasVideo;
+            break;
+          }
+        }
+      });
+    };
+
+    WebRTCCallService.instance.onGroupPeerStateChanged = (peerId, state) {
+      if (!mounted) return;
+      setState(() {
+        for (final p in _participants) {
+          if (!p.isSelf && p.id == peerId) {
+            if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
+              p.status = ParticipantCallStatus.connected;
+              p.isSpeaking = true;
+            }
+            break;
+          }
+        }
+      });
+    };
+
     WebRTCCallService.instance.onSignalingEvent = (event) {
       if (!mounted) return;
       final type = ((event['type'] as String?) ?? (event['event'] as String?) ?? '').toUpperCase();
       if (type == 'PEER_JOINED' || type == 'CALL_ACCEPTED') {
         final uid = (event['userId'] ?? event['participantId'])?.toString();
+        if (uid == null || uid.isEmpty) return;
         setState(() {
+          bool matched = false;
           for (final p in _participants) {
-            if (!p.isSelf && (p.id == uid || p.name == uid || p.status == ParticipantCallStatus.ringing)) {
+            if (!p.isSelf && (p.id == uid || p.name == uid)) {
               p.status = ParticipantCallStatus.connected;
+              matched = true;
               break;
             }
           }
+          if (!matched) {
+            _participants.add(
+              GroupCallParticipant(
+                id: uid,
+                name: event['username']?.toString() ?? 'Peserta',
+                isSelf: false,
+                status: ParticipantCallStatus.connected,
+                isVideoOn: widget.isVideo,
+              ),
+            );
+          }
         });
-      } else if (type == 'PEER_LEFT') {
+      } else if (type == 'PEER_LEFT' || type == 'CALL_PARTICIPANT_REJECTED') {
         final uid = event['userId']?.toString();
+        if (uid == null || uid.isEmpty) return;
         setState(() {
           _participants.removeWhere((p) => !p.isSelf && (p.id == uid || p.name == uid));
         });
@@ -255,49 +299,62 @@ class _ActiveGroupCallScreenState extends State<ActiveGroupCallScreen>
   }
 
 
-  void _reinviteParticipant(GroupCallParticipant participant) {
-    setState(() {
-      _unansweredHistory.remove(participant);
-      participant.status = ParticipantCallStatus.ringing;
-      participant.ringingSeconds = 0;
-      participant.opacity = 1.0;
-      _participants.add(participant);
-    });
-
+  Future<void> _reinviteParticipant(GroupCallParticipant participant) async {
+    final targetId = participant.id.startsWith('p-') ? participant.name : participant.id;
+    final invited = await CallSessionController.instance.inviteParticipantToGroupCall(targetId);
+    if (!mounted) return;
+    if (invited) {
+      setState(() {
+        _unansweredHistory.remove(participant);
+        participant.status = ParticipantCallStatus.ringing;
+        participant.ringingSeconds = 0;
+        participant.opacity = 1.0;
+        _participants.add(participant);
+      });
+      LajuToast.info(context, 'Mengundang ulang ${participant.name}...');
+    } else {
+      LajuToast.error(context, 'Gagal mengundang ulang ${participant.name}');
+    }
     Navigator.pop(context); // close sheet
   }
 
-  void _addContactToCall(String name, [String? avatarUrl]) {
+  Future<void> _addContactToCall(String name, [String? avatarUrl, String? userId]) async {
     String? resolvedAvatar = avatarUrl;
-    if (resolvedAvatar == null) {
-      final convs = ConversationService.instance.inMemoryConversations ?? [];
-      for (final c in convs) {
-        if (c.title.trim().toLowerCase() == name.trim().toLowerCase()) {
-          resolvedAvatar = c.avatarUrl;
-          break;
-        }
+    String? resolvedUserId = userId;
+    final convs = ConversationService.instance.inMemoryConversations ?? [];
+    for (final c in convs) {
+      if (c.title.trim().toLowerCase() == name.trim().toLowerCase()) {
+        resolvedAvatar ??= c.avatarUrl;
+        resolvedUserId ??= c.participantUserId;
+        break;
       }
     }
-    setState(() {
-      _participants.add(
-        GroupCallParticipant(
-          id: 'p-${DateTime.now().millisecondsSinceEpoch}',
-          name: name,
-          avatarUrl: resolvedAvatar,
-          isSelf: false,
-          status: ParticipantCallStatus.ringing,
-          isVideoOn: widget.isVideo,
-        ),
-      );
-    });
+    final targetKey = (resolvedUserId != null && resolvedUserId.isNotEmpty) ? resolvedUserId : name;
+    final invited = await CallSessionController.instance.inviteParticipantToGroupCall(targetKey);
+    if (!mounted) return;
+    if (invited) {
+      setState(() {
+        _participants.add(
+          GroupCallParticipant(
+            id: resolvedUserId ?? targetKey,
+            name: name,
+            avatarUrl: resolvedAvatar,
+            isSelf: false,
+            status: ParticipantCallStatus.ringing,
+            isVideoOn: widget.isVideo,
+          ),
+        );
+      });
+      LajuToast.success(context, 'Memanggil $name ke dalam grup...');
+    } else {
+      LajuToast.error(context, 'Gagal memanggil $name');
+    }
     Navigator.pop(context);
   }
 
   void _onSessionUpdated() {
     if (!mounted) return;
     final session = CallSessionController.instance;
-    final webRtcConnected = WebRTCCallService.instance.connectionStateNotifier.value ==
-        RTCPeerConnectionState.RTCPeerConnectionStateConnected;
     setState(() {
       _isSelfMuted = session.isMuted;
       _isSpeakerOn = session.isSpeaker;
@@ -306,11 +363,9 @@ class _ActiveGroupCallScreenState extends State<ActiveGroupCallScreen>
         if (p.isSelf) {
           p.isVideoOn = session.isVideoOn;
           p.isMuted = session.isMuted;
-        } else {
-          if (webRtcConnected && p.status == ParticipantCallStatus.ringing) {
-            p.status = ParticipantCallStatus.connected;
-          }
-          p.isVideoOn = session.isRemoteVideoOn;
+        } else if (WebRTCCallService.instance.isPeerConnected(p.id)) {
+          p.status = ParticipantCallStatus.connected;
+          p.isVideoOn = WebRTCCallService.instance.isPeerVideoReady(p.id);
         }
       }
     });
@@ -323,6 +378,8 @@ class _ActiveGroupCallScreenState extends State<ActiveGroupCallScreen>
   void dispose() {
     CallSessionController.instance.removeListener(_onSessionUpdated);
     WebRTCCallService.instance.onSignalingEvent = null;
+    WebRTCCallService.instance.onGroupPeerStreamReady = null;
+    WebRTCCallService.instance.onGroupPeerStateChanged = null;
     _tickerTimer?.cancel();
     _pulseController.dispose();
     _equalizerController.dispose();
@@ -632,10 +689,12 @@ class _ActiveGroupCallScreenState extends State<ActiveGroupCallScreen>
                         objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
                       ),
                     )
-                  else if (!participant.isSelf && (participant.isVideoOn || WebRTCCallService.instance.isRemoteVideoReady) && WebRTCCallService.instance.isRemoteVideoReady && WebRTCCallService.instance.remoteRenderer != null)
+                  else if (!participant.isSelf &&
+                      WebRTCCallService.instance.isPeerVideoReady(participant.id) &&
+                      WebRTCCallService.instance.remoteRendererForPeer(participant.id) != null)
                     Positioned.fill(
                       child: RTCVideoView(
-                        WebRTCCallService.instance.remoteRenderer!,
+                        WebRTCCallService.instance.remoteRendererForPeer(participant.id)!,
                         objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
                       ),
                     )

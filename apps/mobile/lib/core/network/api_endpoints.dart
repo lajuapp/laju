@@ -12,9 +12,21 @@ class ApiEndpoints {
   static const String verify2Fa = '/auth/verify-2fa';
   static const String logout = '/auth/logout';
   static const String refreshDevice = '/auth/refresh-device';
+  static const String authPasskeys = '/auth/passkeys';
+  static const String authPasskeysRegister = '/auth/passkeys/register';
+  static String authPasskeyById(String id) => '/auth/passkeys/$id';
+  static const String authPasskeyChallenge = '/auth/passkeys/challenge';
+  static const String authPasskeyVerify = '/auth/passkeys/verify';
 
   // Users
   static const String currentUser = '/users/me';
+  static const String userPrivacy = '/users/me/privacy';
+  static const String userExport = '/users/me/export';
+  static const String userQrReset = '/users/me/qr-reset';
+  static const String userBlocked = '/users/blocked';
+  static String userBlockedById(String id) => '/users/blocked/$id';
+  static const String userContacts = '/users/contacts';
+  static String userContactById(String id) => '/users/contacts/$id';
   static const String users = '/users';
   static String userById(String id) => '/users/$id';
   static const String userReport = '/users/report';
@@ -29,14 +41,27 @@ class ApiEndpoints {
   static String conversationLeave(String id) => '/conversations/$id/leave';
   static String conversationTransferOwnership(String id) => '/conversations/$id/transfer-ownership';
   static String conversationMessages(String id) => '/conversations/$id/messages';
+  static String conversationScheduledMessages(String id) => '/conversations/$id/scheduled-messages';
+  static String scheduledMessageById(String id) => '/scheduled-messages/$id';
+  static String scheduledMessageSendNow(String id) => '/scheduled-messages/$id/send-now';
   static String conversationTyping(String id) => '/conversations/$id/typing';
   static String conversationDestructiveWipe(String id) => '/conversations/$id/destructive-wipe';
   static String conversationDeleteGroup(String id) => '/conversations/$id/delete-group';
   static String conversationClearForMe(String id) => '/conversations/$id/clear-for-me';
   static String conversationClearAll(String id) => '/conversations/$id/clear-all';
+  static String conversationPreferences(String id) => '/conversations/$id/preferences';
+  static String conversationInviteLink(String id) => '/conversations/$id/invite-link';
+  static String conversationJoinByCode(String code) => '/conversations/join/$code';
+  static String conversationJoinRequests(String id) => '/conversations/$id/join-requests';
+  static String conversationReviewJoinRequest(String id, String requestId) =>
+      '/conversations/$id/join-requests/$requestId';
+  static String conversationLiveLocation(String id) => '/conversations/$id/live-location';
+  static String conversationLiveLocationStop(String id, String messageId) =>
+      '/conversations/$id/live-location/$messageId';
 
   // Messages
   static String messageById(String id) => '/messages/$id';
+  static String messageDeleteForMe(String id) => '/messages/$id/delete-for-me';
   static String messageRead(String id) => '/messages/$id/read';
   static const String messagesReadBatch = '/messages/read-batch';
   static String messageDelivery(String id) => '/messages/$id/delivery';
@@ -44,6 +69,7 @@ class ApiEndpoints {
   // Calls
   static const String calls = '/calls';
   static const String callGroup = '/calls/group';
+  static String callInvite(String id) => '/calls/$id/invite';
   static const String callIceServers = '/calls/ice-servers';
   static const String callIncoming = '/calls/incoming';
   static const String callHistory = '/calls/history';
@@ -67,6 +93,7 @@ class ApiEndpoints {
 
   // Devices & Identity
   static const String devices = '/devices';
+  static const String deviceLinkApprove = '/devices/link/approve';
   static const String deviceChallenge = '/devices/challenge';
   static const String deviceVerify = '/devices/verify';
   static const String devicePushToken = '/devices/push-token';
@@ -95,6 +122,8 @@ class ApiEndpoints {
   static String statusMedia(String blobId) => '/status/media/$blobId';
   static const String statusMe = '/status/me';
   static const String statusContacts = '/status/contacts';
+  static const String statusMuted = '/status/muted';
+  static String statusMuteContact(String targetUserId) => '/status/muted/$targetUserId';
   static const String statusOfficial = '/status/official';
   static String statusOfficialView(String id) => '/status/official/$id/view';
   static String statusView(String id) => '/status/$id/view';

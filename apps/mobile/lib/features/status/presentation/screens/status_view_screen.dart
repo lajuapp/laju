@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -49,6 +50,7 @@ class StatusStoryItem {
   final String text;
   final String time;
   final Color backgroundColor;
+  final String? fontStyle;
   final String? imageAsset;
   final bool isPhoto;
   final bool isVideo;
@@ -65,6 +67,7 @@ class StatusStoryItem {
     required this.text,
     required this.time,
     this.backgroundColor = const Color(0xFF0F3E37),
+    this.fontStyle,
     this.imageAsset,
     this.isPhoto = false,
     this.isVideo = false,
@@ -88,6 +91,24 @@ class StatusStoryItem {
   }
 }
 
+class StatusStoryGroup {
+  final String contactName;
+  final String? avatarUrl;
+  final List<StatusStoryItem> stories;
+  final bool isMyStatus;
+  final bool isOfficial;
+  final String? contactUserId;
+
+  const StatusStoryGroup({
+    required this.contactName,
+    this.avatarUrl,
+    required this.stories,
+    this.isMyStatus = false,
+    this.isOfficial = false,
+    this.contactUserId,
+  });
+}
+
 class StatusViewScreen extends StatefulWidget {
   final String contactName;
   final String? avatarUrl;
@@ -96,6 +117,8 @@ class StatusViewScreen extends StatefulWidget {
   final bool isOfficial;
   final String? contactUserId;
   final VoidCallback? onStatusDeleted;
+  final List<StatusStoryGroup>? contactGroups;
+  final int initialGroupIndex;
 
   const StatusViewScreen({
     super.key,
@@ -106,6 +129,8 @@ class StatusViewScreen extends StatefulWidget {
     this.isOfficial = false,
     this.contactUserId,
     this.onStatusDeleted,
+    this.contactGroups,
+    this.initialGroupIndex = 0,
   });
 
   @override
@@ -115,15 +140,26 @@ class StatusViewScreen extends StatefulWidget {
 class _StatusViewScreenState extends State<StatusViewScreen>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late AnimationController _animController;
+  late List<StatusStoryGroup> _groups;
+  late int _currentGroupIndex;
   late List<StatusStoryItem> _stories;
   int _currentIndex = 0;
   bool _isPopping = false;
   bool _isSheetOpen = false;
+  Timer? _videoStallTimer;
 
   final NativeVideoPlayerController _videoPlayerController = NativeVideoPlayerController();
   bool _isVideoMuted = false;
 
+  StatusStoryGroup get _activeGroup => _groups[_currentGroupIndex];
+  String get _activeContactName => _activeGroup.contactName;
+  String? get _activeAvatarUrl => _activeGroup.avatarUrl;
+  bool get _activeIsMyStatus => _activeGroup.isMyStatus;
+  bool get _activeIsOfficial => _activeGroup.isOfficial;
+  String? get _activeContactUserId => _activeGroup.contactUserId;
+
   void _pauseStory() {
+    _videoStallTimer?.cancel();
     _animController.stop();
     _videoPlayerController.pause();
   }
@@ -148,7 +184,25 @@ class _StatusViewScreenState extends State<StatusViewScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _stories = List<StatusStoryItem>.from(widget.stories);
+    if (widget.contactGroups != null && widget.contactGroups!.isNotEmpty) {
+      _groups = widget.contactGroups!.where((g) => g.stories.isNotEmpty).toList();
+      _currentGroupIndex = widget.initialGroupIndex.clamp(0, _groups.isEmpty ? 0 : _groups.length - 1);
+    } else {
+      _groups = [
+        StatusStoryGroup(
+          contactName: widget.contactName,
+          avatarUrl: widget.avatarUrl,
+          stories: List<StatusStoryItem>.from(widget.stories),
+          isMyStatus: widget.isMyStatus,
+          isOfficial: widget.isOfficial,
+          contactUserId: widget.contactUserId,
+        ),
+      ];
+      _currentGroupIndex = 0;
+    }
+    _stories = _groups.isNotEmpty
+        ? List<StatusStoryItem>.from(_groups[_currentGroupIndex].stories)
+        : <StatusStoryItem>[];
     _animController = AnimationController(
       vsync: this,
       duration: const Duration(seconds: 5),
@@ -171,15 +225,20 @@ class _StatusViewScreenState extends State<StatusViewScreen>
   }
 
   void _startStoryPlayback() {
+    _videoStallTimer?.cancel();
     if (_stories.isEmpty || _currentIndex >= _stories.length) return;
     final story = _stories[_currentIndex];
     _animController.reset();
     if (story.isVideo) {
       _animController.stop();
       _animController.duration = const Duration(seconds: 15);
-      // Safety net: if video takes too long to load or network stalls, advance after 25s
-      Future.delayed(const Duration(seconds: 25), () {
-        if (mounted && !_isPopping && _currentIndex < _stories.length && _stories[_currentIndex].isVideo) {
+      // Cancelable safety net: if video stalls loading, advance after 25s
+      _videoStallTimer = Timer(const Duration(seconds: 25), () {
+        if (mounted &&
+            !_isPopping &&
+            !_isSheetOpen &&
+            _currentIndex < _stories.length &&
+            _stories[_currentIndex].isVideo) {
           if (!_animController.isAnimating && !_animController.isCompleted) {
             _nextStory();
           }
@@ -203,10 +262,24 @@ class _StatusViewScreenState extends State<StatusViewScreen>
           LajuMediaCacheManager.instance.preload(vUrl);
         }
       }
+    } else if (_currentGroupIndex + 1 < _groups.length) {
+      final nextGroupStories = _groups[_currentGroupIndex + 1].stories;
+      if (nextGroupStories.isNotEmpty) {
+        final next = nextGroupStories.first;
+        if (next.isPhoto && next.imageAsset != null && next.imageAsset!.isNotEmpty) {
+          LajuMediaCacheManager.instance.preload(next.imageAsset!);
+        } else if (next.isVideo) {
+          final vUrl = next.videoUrl ?? next.imageAsset;
+          if (vUrl != null && vUrl.isNotEmpty) {
+            LajuMediaCacheManager.instance.preload(vUrl);
+          }
+        }
+      }
     }
   }
 
   void _onVideoPrepared(int durationMs) {
+    _videoStallTimer?.cancel();
     if (!mounted || _stories.isEmpty || _currentIndex >= _stories.length) return;
     final story = _stories[_currentIndex];
     if (story.isVideo && durationMs > 0) {
@@ -226,7 +299,7 @@ class _StatusViewScreenState extends State<StatusViewScreen>
     if (_stories.isNotEmpty && _currentIndex < _stories.length) {
       final story = _stories[_currentIndex];
       if (story.id != null) {
-        if (widget.isOfficial || story.isOfficial) {
+        if (_activeIsOfficial || story.isOfficial) {
           StatusService.instance.markOfficialStatusViewed(story.id!);
         } else {
           StatusService.instance.markStatusViewed(story.id!);
@@ -253,6 +326,7 @@ class _StatusViewScreenState extends State<StatusViewScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _isPopping = true;
+    _videoStallTimer?.cancel();
     _pauseStory();
     _animController.dispose();
     super.dispose();
@@ -261,6 +335,7 @@ class _StatusViewScreenState extends State<StatusViewScreen>
   void _safeClose() {
     if (_isPopping) return;
     _isPopping = true;
+    _videoStallTimer?.cancel();
     _animController.stop();
     _videoPlayerController.pause();
     if (mounted && Navigator.canPop(context)) {
@@ -270,6 +345,7 @@ class _StatusViewScreenState extends State<StatusViewScreen>
 
   void _nextStory() {
     if (_isPopping || _stories.isEmpty) return;
+    _videoStallTimer?.cancel();
     _videoPlayerController.pause();
     if (_currentIndex < _stories.length - 1) {
       setState(() {
@@ -277,6 +353,8 @@ class _StatusViewScreenState extends State<StatusViewScreen>
       });
       _markCurrentViewed();
       _startStoryPlayback();
+    } else if (_currentGroupIndex < _groups.length - 1) {
+      _nextGroup();
     } else {
       _safeClose();
     }
@@ -284,6 +362,7 @@ class _StatusViewScreenState extends State<StatusViewScreen>
 
   void _previousStory() {
     if (_isPopping || _stories.isEmpty) return;
+    _videoStallTimer?.cancel();
     _videoPlayerController.pause();
     if (_currentIndex > 0) {
       setState(() {
@@ -291,6 +370,8 @@ class _StatusViewScreenState extends State<StatusViewScreen>
       });
       _markCurrentViewed();
       _startStoryPlayback();
+    } else if (_currentGroupIndex > 0) {
+      _previousGroup(goToLastStory: true);
     } else {
       _startStoryPlayback();
       if (_stories[_currentIndex].isVideo) {
@@ -300,11 +381,43 @@ class _StatusViewScreenState extends State<StatusViewScreen>
     }
   }
 
+  void _nextGroup() {
+    if (_isPopping || _currentGroupIndex >= _groups.length - 1) {
+      _safeClose();
+      return;
+    }
+    _videoStallTimer?.cancel();
+    _videoPlayerController.pause();
+    setState(() {
+      _currentGroupIndex++;
+      _stories = List<StatusStoryItem>.from(_groups[_currentGroupIndex].stories);
+      _currentIndex = 0;
+    });
+    _markCurrentViewed();
+    _startStoryPlayback();
+  }
+
+  void _previousGroup({bool goToLastStory = false}) {
+    if (_isPopping || _currentGroupIndex <= 0) {
+      _startStoryPlayback();
+      return;
+    }
+    _videoStallTimer?.cancel();
+    _videoPlayerController.pause();
+    setState(() {
+      _currentGroupIndex--;
+      _stories = List<StatusStoryItem>.from(_groups[_currentGroupIndex].stories);
+      _currentIndex = goToLastStory && _stories.isNotEmpty ? _stories.length - 1 : 0;
+    });
+    _markCurrentViewed();
+    _startStoryPlayback();
+  }
+
   void _showMoreOptions() {
     _isSheetOpen = true;
     _pauseStory();
 
-    if (widget.isMyStatus) {
+    if (_activeIsMyStatus) {
       showModalBottomSheet(
         context: context,
         backgroundColor: const Color(0xFF1E293B),
@@ -408,7 +521,7 @@ class _StatusViewScreenState extends State<StatusViewScreen>
                 ListTile(
                   leading: const Icon(Icons.chat_outlined, color: Colors.white),
                   title: Text(
-                    'Kirim pesan ke ${widget.contactName}',
+                    'Kirim pesan ke $_activeContactName',
                     style: const TextStyle(color: Colors.white, fontSize: 16),
                   ),
                   onTap: () {
@@ -417,14 +530,40 @@ class _StatusViewScreenState extends State<StatusViewScreen>
                   },
                 ),
                 ListTile(
-                  leading: const Icon(Icons.volume_off_outlined, color: Colors.white70),
+                  leading: Icon(
+                    (_activeContactUserId != null && StatusService.instance.mutedUserIds.contains(_activeContactUserId))
+                        ? Icons.volume_up_outlined
+                        : Icons.volume_off_outlined,
+                    color: Colors.white70,
+                  ),
                   title: Text(
-                    'Bisukan status ${widget.contactName}',
+                    (_activeContactUserId != null && StatusService.instance.mutedUserIds.contains(_activeContactUserId))
+                        ? 'Bunyikan status $_activeContactName'
+                        : 'Bisukan status $_activeContactName',
                     style: const TextStyle(color: Colors.white70, fontSize: 16),
                   ),
-                  onTap: () {
+                  onTap: () async {
                     Navigator.pop(ctx);
-                    LajuToast.info(context, 'Pembaruan status dari ${widget.contactName} dibisukan');
+                    final targetId = _activeContactUserId;
+                    if (targetId == null || targetId.isEmpty) {
+                      LajuToast.error(context, 'ID kontak tidak tersedia');
+                      return;
+                    }
+                    final currentlyMuted = StatusService.instance.mutedUserIds.contains(targetId);
+                    final ok = currentlyMuted
+                        ? await StatusService.instance.unmuteStatusContact(targetId)
+                        : await StatusService.instance.muteStatusContact(targetId);
+                    if (!mounted) return;
+                    if (ok) {
+                      LajuToast.info(
+                        context,
+                        currentlyMuted
+                            ? 'Pembaruan status dari $_activeContactName dibunyikan kembali'
+                            : 'Pembaruan status dari $_activeContactName dibisukan',
+                      );
+                    } else {
+                      LajuToast.error(context, 'Gagal memperbarui status bisu');
+                    }
                   },
                 ),
                 const SizedBox(height: 8),
@@ -522,7 +661,7 @@ class _StatusViewScreenState extends State<StatusViewScreen>
     return MessageModel(
       id: 'status-${story.id ?? DateTime.now().millisecondsSinceEpoch}',
       conversationId: 'status',
-      senderName: 'Status • ${widget.contactName}',
+      senderName: 'Status • $_activeContactName',
       content: story.isPhoto
           ? (story.text.isNotEmpty ? story.text : 'Foto')
           : (story.isVideo ? (story.text.isNotEmpty ? story.text : 'Video') : story.text),
@@ -538,26 +677,26 @@ class _StatusViewScreenState extends State<StatusViewScreen>
     final convs = ConversationService.instance.conversationsNotifier.value;
     final match = convs.where((c) {
       if (c.isGroup) return false;
-      if (widget.contactUserId != null && widget.contactUserId!.isNotEmpty && c.id.contains(widget.contactUserId!)) {
+      if (_activeContactUserId != null && _activeContactUserId!.isNotEmpty && c.id.contains(_activeContactUserId!)) {
         return true;
       }
-      return c.title.trim().toLowerCase() == widget.contactName.trim().toLowerCase();
+      return c.title.trim().toLowerCase() == _activeContactName.trim().toLowerCase();
     }).toList();
 
     if (match.isNotEmpty) {
       return match.first.id;
     }
 
-    if (widget.contactUserId != null && widget.contactUserId!.isNotEmpty) {
+    if (_activeContactUserId != null && _activeContactUserId!.isNotEmpty) {
       try {
-        final backendId = await ConversationService.instance.createPersonalConversation(widget.contactUserId!);
+        final backendId = await ConversationService.instance.createPersonalConversation(_activeContactUserId!);
         if (backendId != null && backendId.isNotEmpty) {
           return backendId;
         }
       } catch (_) {}
     }
 
-    return 'conv-${widget.contactUserId ?? widget.contactName.toLowerCase().replaceAll(' ', '_')}';
+    return 'conv-${_activeContactUserId ?? _activeContactName.toLowerCase().replaceAll(' ', '_')}';
   }
 
   void _openChatWithQuoted(MessageModel? quotedMsg) async {
@@ -572,9 +711,9 @@ class _StatusViewScreenState extends State<StatusViewScreen>
       MaterialPageRoute(
         builder: (_) => ChatScreen(
           conversationId: convId,
-          title: widget.contactName,
-          avatarUrl: widget.avatarUrl,
-          contactUserId: widget.contactUserId,
+          title: _activeContactName,
+          avatarUrl: _activeAvatarUrl,
+          contactUserId: _activeContactUserId,
           initialReplyTo: quotedMsg,
         ),
       ),
@@ -993,7 +1132,7 @@ class _StatusViewScreenState extends State<StatusViewScreen>
                                   ),
                                   onTap: () async {
                                     Navigator.pop(sheetCtx);
-                                    final author = widget.isMyStatus ? 'Anda' : widget.contactName;
+                                    final author = _activeIsMyStatus ? 'Anda' : _activeContactName;
                                     final effectiveExpiresAt = story.expiresAt ??
                                         (story.createdAt != null
                                             ? story.createdAt!.add(const Duration(hours: 24))
@@ -1116,7 +1255,7 @@ class _StatusViewScreenState extends State<StatusViewScreen>
                                   const Icon(Icons.reply_rounded, size: 12, color: Color(0xFF00A884)),
                                   const SizedBox(width: 4),
                                   Text(
-                                    'Status • ${widget.contactName}',
+                                    'Status • $_activeContactName',
                                     style: const TextStyle(
                                       color: Color(0xFF00A884),
                                       fontWeight: FontWeight.w700,
@@ -1208,7 +1347,7 @@ class _StatusViewScreenState extends State<StatusViewScreen>
                           textCapitalization: TextCapitalization.sentences,
                           style: const TextStyle(color: Colors.white, fontSize: 14.5),
                           decoration: InputDecoration(
-                            hintText: 'Balas ke ${widget.contactName}...',
+                            hintText: 'Balas ke $_activeContactName...',
                             hintStyle: const TextStyle(color: Colors.white38, fontSize: 14),
                             border: InputBorder.none,
                             isDense: true,
@@ -1342,22 +1481,24 @@ class _StatusViewScreenState extends State<StatusViewScreen>
         children: [
           if (story.imageAsset != null && story.imageAsset != story.videoUrl && story.imageAsset!.isNotEmpty)
             _buildStoryImage(story),
-          NativeVideoPlayerWidget(
-            key: ValueKey('video_${story.id ?? story.time}_${story.hashCode}'),
-            videoUrl: videoSrc,
-            autoPlay: true,
-            loop: false,
-            muted: _isVideoMuted,
-            controller: _videoPlayerController,
-            onPrepared: _onVideoPrepared,
-            onCompleted: _onVideoCompleted,
-            onError: (err) {
-              debugPrint('[StatusViewScreen] Video playback error: $err');
-              if (mounted && !_isPopping) {
-                _animController.duration = const Duration(seconds: 5);
-                _animController.forward();
-              }
-            },
+          IgnorePointer(
+            child: NativeVideoPlayerWidget(
+              key: ValueKey('video_${story.id ?? story.time}_${story.hashCode}'),
+              videoUrl: videoSrc,
+              autoPlay: true,
+              loop: false,
+              muted: _isVideoMuted,
+              controller: _videoPlayerController,
+              onPrepared: _onVideoPrepared,
+              onCompleted: _onVideoCompleted,
+              onError: (err) {
+                debugPrint('[StatusViewScreen] Video playback error: $err');
+                if (mounted && !_isPopping) {
+                  _animController.duration = const Duration(seconds: 5);
+                  _animController.forward();
+                }
+              },
+            ),
           ),
         ],
       );
@@ -1385,47 +1526,45 @@ class _StatusViewScreenState extends State<StatusViewScreen>
       },
       child: Scaffold(
         backgroundColor: story.backgroundColor,
-        body: GestureDetector(
-          onTapDown: (details) {
-            if (_isPopping) return;
-            final screenWidth = MediaQuery.of(context).size.width;
-            if (details.globalPosition.dx < screenWidth * 0.3) {
-              _previousStory();
-            } else {
-              _nextStory();
-            }
-          },
-          onLongPressStart: (_) {
-            _pauseStory();
-          },
-          onLongPressEnd: (_) {
-            _resumeStory();
-          },
-          onVerticalDragEnd: (details) {
-            if (_isPopping) return;
-            final vy = details.primaryVelocity ?? 0;
-            if (vy < -200 && !widget.isMyStatus) {
-              // Swipe up to reply (like WhatsApp)
-              _showReplyBottomSheet();
-            } else if (vy > 250) {
-              // Swipe down to dismiss
-              _safeClose();
-            }
-          },
-          child: Stack(
-            children: [
-              // Media Story Visual (Photo or Video)
-              if (story.isPhoto || story.isVideo)
-                Positioned.fill(
-                  child: _buildStoryContent(story),
-                ),
+        body: Stack(
+          fit: StackFit.expand,
+          children: [
+            // Media Story Visual (Photo or Video)
+            if (story.isPhoto || story.isVideo)
+              Positioned.fill(
+                child: _buildStoryContent(story),
+              ),
 
-              // Top dark gradient scrim for top controls
+            // Top dark gradient scrim for top controls
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              height: 140,
+              child: IgnorePointer(
+                child: Container(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [
+                        Colors.black.withValues(alpha: 0.7),
+                        Colors.black.withValues(alpha: 0.35),
+                        Colors.transparent,
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+
+            // Bottom smooth gradient scrim for photo/video caption & reply bar
+            if (story.isPhoto || story.isVideo)
               Positioned(
-                top: 0,
                 left: 0,
                 right: 0,
-                height: 140,
+                bottom: 0,
+                height: 280,
                 child: IgnorePointer(
                   child: Container(
                     decoration: BoxDecoration(
@@ -1433,9 +1572,9 @@ class _StatusViewScreenState extends State<StatusViewScreen>
                         begin: Alignment.topCenter,
                         end: Alignment.bottomCenter,
                         colors: [
-                          Colors.black.withValues(alpha: 0.7),
-                          Colors.black.withValues(alpha: 0.35),
                           Colors.transparent,
+                          Colors.black.withValues(alpha: 0.4),
+                          Colors.black.withValues(alpha: 0.85),
                         ],
                       ),
                     ),
@@ -1443,45 +1582,25 @@ class _StatusViewScreenState extends State<StatusViewScreen>
                 ),
               ),
 
-              // Bottom smooth gradient scrim for photo/video caption & reply bar
-              if (story.isPhoto || story.isVideo)
-                Positioned(
-                  left: 0,
-                  right: 0,
-                  bottom: 0,
-                  height: 280,
-                  child: IgnorePointer(
-                    child: Container(
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.topCenter,
-                          end: Alignment.bottomCenter,
-                          colors: [
-                            Colors.transparent,
-                            Colors.black.withValues(alpha: 0.4),
-                            Colors.black.withValues(alpha: 0.85),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-
-              // Text Story Content (Centered with large font)
-              if (!story.isPhoto && !story.isVideo)
-                Center(
+            // Text Story Content (Centered with large font)
+            if (!story.isPhoto && !story.isVideo)
+              IgnorePointer(
+                child: Center(
                   child: Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 28),
                     child: Text(
                       story.text,
                       textAlign: TextAlign.center,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 22,
                         fontWeight: FontWeight.w700,
+                        fontFamily: story.fontStyle == 'serif'
+                            ? 'serif'
+                            : (story.fontStyle == 'monospace' ? 'monospace' : null),
                         color: Colors.white,
                         height: 1.45,
                         letterSpacing: 0.3,
-                        shadows: [
+                        shadows: const [
                           Shadow(
                             color: Colors.black45,
                             blurRadius: 8,
@@ -1492,6 +1611,53 @@ class _StatusViewScreenState extends State<StatusViewScreen>
                     ),
                   ),
                 ),
+              ),
+
+            // Full-screen opaque gesture overlay ABOVE media/text (captures taps reliably on Text, Photo, and Video)
+            // and BELOW top header & bottom interactive buttons.
+            Positioned.fill(
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTapUp: (details) {
+                  if (_isPopping || _isSheetOpen) return;
+                  final screenWidth = MediaQuery.of(context).size.width;
+                  if (details.globalPosition.dx < screenWidth * 0.35) {
+                    _previousStory();
+                  } else {
+                    _nextStory();
+                  }
+                },
+                onLongPressStart: (_) {
+                  _pauseStory();
+                },
+                onLongPressEnd: (_) {
+                  _resumeStory();
+                },
+                onHorizontalDragEnd: (details) {
+                  if (_isPopping || _isSheetOpen) return;
+                  final vx = details.primaryVelocity ?? 0;
+                  if (vx < -250) {
+                    _nextGroup();
+                  } else if (vx > 250) {
+                    _previousGroup(goToLastStory: false);
+                  }
+                },
+                onVerticalDragEnd: (details) {
+                  if (_isPopping || _isSheetOpen) return;
+                  final vy = details.primaryVelocity ?? 0;
+                  if (vy < -200) {
+                    if (_activeIsMyStatus) {
+                      _showViewersSheet(story);
+                    } else if (!_activeIsOfficial && !story.isOfficial) {
+                      _showReplyBottomSheet();
+                    }
+                  } else if (vy > 250) {
+                    _safeClose();
+                  }
+                },
+                child: const SizedBox.expand(),
+              ),
+            ),
 
               // Top Bar: Progress Bars + Contact Header
               Positioned(
@@ -1552,7 +1718,7 @@ class _StatusViewScreenState extends State<StatusViewScreen>
                             icon: const Icon(Icons.arrow_back_rounded, color: Colors.white, size: 24),
                             onPressed: _safeClose,
                           ),
-                          if (widget.isOfficial || story.isOfficial)
+                          if (_activeIsOfficial || story.isOfficial)
                             Container(
                               width: 38,
                               height: 38,
@@ -1574,9 +1740,9 @@ class _StatusViewScreenState extends State<StatusViewScreen>
                             )
                           else
                             ModernAvatar(
-                              name: widget.contactName,
-                              imagePath: (widget.avatarUrl != null && widget.avatarUrl!.isNotEmpty)
-                                  ? widget.avatarUrl
+                              name: _activeContactName,
+                              imagePath: (_activeAvatarUrl != null && _activeAvatarUrl!.isNotEmpty)
+                                  ? _activeAvatarUrl
                                   : (story.isPhoto && story.imageAsset != null && story.imageAsset!.isNotEmpty
                                       ? story.imageAsset
                                       : _stories.cast<StatusStoryItem?>().firstWhere(
@@ -1595,7 +1761,7 @@ class _StatusViewScreenState extends State<StatusViewScreen>
                                   children: [
                                     Flexible(
                                       child: Text(
-                                        widget.contactName,
+                                        _activeContactName,
                                         style: const TextStyle(
                                           fontSize: 16,
                                           fontWeight: FontWeight.w700,
@@ -1604,7 +1770,7 @@ class _StatusViewScreenState extends State<StatusViewScreen>
                                         overflow: TextOverflow.ellipsis,
                                       ),
                                     ),
-                                    if (widget.isOfficial || story.isOfficial) ...[
+                                    if (_activeIsOfficial || story.isOfficial) ...[
                                       const SizedBox(width: 4),
                                       const Icon(
                                         Icons.verified_rounded,
@@ -1697,7 +1863,7 @@ class _StatusViewScreenState extends State<StatusViewScreen>
                         ],
 
                         // Balas Pill or My Status View
-                        if (widget.isMyStatus)
+                        if (_activeIsMyStatus)
                           Center(
                             child: GestureDetector(
                               onTap: () => _showViewersSheet(story),
@@ -1737,7 +1903,7 @@ class _StatusViewScreenState extends State<StatusViewScreen>
                               ),
                             ),
                           )
-                        else if (widget.isOfficial || story.isOfficial)
+                        else if (_activeIsOfficial || story.isOfficial)
                           Column(
                             mainAxisSize: MainAxisSize.min,
                             children: [
@@ -1874,7 +2040,6 @@ class _StatusViewScreenState extends State<StatusViewScreen>
             ],
           ),
         ),
-      ),
-    );
+      );
   }
 }

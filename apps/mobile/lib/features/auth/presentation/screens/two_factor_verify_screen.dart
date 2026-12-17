@@ -61,8 +61,9 @@ class _TwoFactorVerifyScreenState extends State<TwoFactorVerifyScreen> with Sing
     }
   }
 
-  void _verifyPin() {
-    final isValid = AuthController.instance.verifyTwoFactorPin(_enteredPin);
+  Future<void> _verifyPin() async {
+    final isValid = await AuthController.instance.verifyTwoFactorPinAsync(_enteredPin);
+    if (!mounted) return;
     if (isValid) {
       HapticFeedback.mediumImpact();
       LajuToast.success(context, context.tr('otpVerified'));
@@ -82,7 +83,10 @@ class _TwoFactorVerifyScreenState extends State<TwoFactorVerifyScreen> with Sing
         _isError = true;
         _enteredPin = '';
       });
-      LajuToast.error(context, context.tr('incorrectPin'));
+      LajuToast.error(
+        context,
+        AuthController.instance.lastAuthError ?? context.tr('incorrectPin'),
+      );
     }
   }
 
@@ -93,13 +97,19 @@ class _TwoFactorVerifyScreenState extends State<TwoFactorVerifyScreen> with Sing
       subtitle: context.tr('passkeysHeroDesc'),
     );
     if (authenticated && mounted) {
-      final success = AuthController.instance.verifyTwoFactorBiometric();
+      final success = await AuthController.instance.authenticateWithPasskeyAsync();
+      if (!mounted) return;
       if (success) {
         LajuToast.success(context, context.tr('otpVerified'));
         Navigator.pushAndRemoveUntil(
           context,
           MaterialPageRoute(builder: (context) => const HomeScreen()),
           (route) => false,
+        );
+      } else {
+        LajuToast.warning(
+          context,
+          'Passkey tidak ditemukan untuk akun ini. Silakan masukkan 6-digit PIN Anda.',
         );
       }
     }

@@ -195,6 +195,7 @@ export class MigrationService {
       migrationId: updated.id,
       status: updated.status,
       sasCode,
+      sourceEphemeralKey: migration.sourceEphemeralKey,
       expiresAt: updated.expiresAt.toISOString()
     };
   }
@@ -246,7 +247,10 @@ export class MigrationService {
         status: { in: ['VERIFYING', 'TRANSFERRING'] },
         expiresAt: { gt: new Date() }
       },
-      data: { status: 'COMMITTING' }
+      data: {
+        status: 'COMMITTING',
+        ...(dto.encryptedIdentityPayload ? { encryptedIdentityPayload: dto.encryptedIdentityPayload } : {})
+      }
     });
     if (claimedVerify.count !== 1) {
       throw new BadRequestException('Migration already verified, expired, or no longer verifiable');
@@ -400,6 +404,8 @@ export class MigrationService {
       status: 'COMMITTED',
       targetDeviceId: migration.targetDeviceId,
       sourceDeviceId: migration.sourceDeviceId,
+      sourceEphemeralKey: migration.sourceEphemeralKey,
+      encryptedIdentityPayload: (migration as any).encryptedIdentityPayload ?? null,
       committedAt: now,
       ...tokens
     };
@@ -476,6 +482,8 @@ export class MigrationService {
       migrationId: migration.id,
       status: migration.status,
       sasCode: migration.sasCode,
+      sourceEphemeralKey: migration.sourceEphemeralKey,
+      targetEphemeralKey: migration.targetEphemeralKey,
       targetDevice: migration.targetDevice,
       expiresAt: migration.expiresAt,
       committedAt: migration.committedAt

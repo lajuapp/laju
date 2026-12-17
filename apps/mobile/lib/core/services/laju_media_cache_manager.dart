@@ -27,6 +27,9 @@ class LajuMediaCacheManager {
   bool _isPruning = false;
   DateTime? _lastPrunedAt;
 
+  /// Optional policy callback set by [DataStorageController] to gate background preloads.
+  bool Function(String mediaType)? autoDownloadChecker;
+
   /// Soft cap for local media cache on device storage (200 MB).
   static const int maxCacheBytes = 200 * 1024 * 1024;
   static const int _targetAfterPruneBytes = 160 * 1024 * 1024;
@@ -243,9 +246,10 @@ class LajuMediaCacheManager {
     HttpClient? client;
 
     try {
-      client = HttpClient()
-        ..connectionTimeout = timeout
-        ..badCertificateCallback = kDebugMode ? (cert, host, port) => true : null;
+      client = ApiClient.instance.createHttpClient(timeout: timeout);
+      if (kDebugMode) {
+        client.badCertificateCallback = (cert, host, port) => true;
+      }
       final uri = Uri.parse(url);
       final request = await client.getUrl(uri).timeout(timeout);
 
@@ -310,10 +314,28 @@ class LajuMediaCacheManager {
     return null;
   }
 
+  String _inferMediaType(String urlOrPath) {
+    final ext = _extractExtension(urlOrPath);
+    if (const {'.mp4', '.mov', '.mkv', '.webm', '.avi', '.3gp'}.contains(ext)) {
+      return 'videos';
+    }
+    if (const {'.mp3', '.m4a', '.aac', '.ogg', '.opus', '.wav', '.flac'}.contains(ext)) {
+      return 'audio';
+    }
+    if (const {'.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.zip', '.rar', '.txt', '.csv'}.contains(ext)) {
+      return 'documents';
+    }
+    return 'photos';
+  }
+
   /// Fire-and-forget preloading for media (e.g. next story or chat wallpaper)
-  void preload(String urlOrPath, {Map<String, String>? headers}) {
+  void preload(String urlOrPath, {Map<String, String>? headers, bool bypassAutoDownloadPolicy = false}) {
     if (urlOrPath.trim().isEmpty) return;
     if (isFileCachedSync(urlOrPath)) return;
+    if (!bypassAutoDownloadPolicy && autoDownloadChecker != null) {
+      final mediaType = _inferMediaType(urlOrPath);
+      if (!autoDownloadChecker!(mediaType)) return;
+    }
     unawaited(getSingleFile(urlOrPath, headers: headers));
   }
 

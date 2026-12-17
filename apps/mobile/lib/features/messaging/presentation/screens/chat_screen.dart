@@ -4,8 +4,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import '../../../../core/core.dart';
 import '../../domain/models/message_model.dart';
+import '../../domain/models/scheduled_message_model.dart';
 import '../widgets/chat_bubble.dart';
 import '../widgets/chat_input_bar.dart';
+import '../widgets/schedule_message_sheet.dart';
 import '../../../calls/presentation/screens/active_call_screen.dart';
 import '../../../security/presentation/screens/key_verification_screen.dart';
 import '../../../conversations/domain/conversation_service.dart';
@@ -65,6 +67,8 @@ class _ChatScreenState extends State<ChatScreen> {
   StreamSubscription<Map<String, String>>? _rtDelSub;
   StreamSubscription<Map<String, String>>? _rtReadSub;
   StreamSubscription<String>? _rtPurgedSub;
+  StreamSubscription<Map<String, dynamic>>? _rtWsEventSub;
+  List<ScheduledMessageModel> _scheduledMessages = [];
   bool _showScrollToBottom = false;
   bool _initialScrollDone = false;
 
@@ -104,7 +108,20 @@ class _ChatScreenState extends State<ChatScreen> {
     _messages = mem != null ? List<MessageModel>.from(mem) : [];
     _resolveBackendConversation();
     _loadMessagesFromApi();
+    _loadScheduledMessages();
     _startPolling();
+
+    _rtWsEventSub = ChatWebSocketService.instance.eventStream.listen((ev) {
+      if (!mounted) return;
+      if (ev['type'] == 'SCHEDULED_MESSAGE_SENT') {
+        final convId = ev['conversationId']?.toString() ?? '';
+        final realId = ConversationService.instance.resolveConversationId(_conversationId);
+        if (convId == _conversationId || convId == realId) {
+          _loadScheduledMessages();
+          _syncMessages(incremental: true);
+        }
+      }
+    });
 
     // Listen to 0ms instant real-time message stream from WebSocket
     _rtMsgSub = ConversationService.instance.realtimeMessageStream.listen((msg) {
@@ -363,6 +380,7 @@ class _ChatScreenState extends State<ChatScreen> {
     _rtDelSub?.cancel();
     _rtReadSub?.cancel();
     _rtPurgedSub?.cancel();
+    _rtWsEventSub?.cancel();
     ChatWebSocketService.instance.isConnectedNotifier.removeListener(_onWsConnectionChanged);
     _inChatSearchController.dispose();
     _scrollController.removeListener(_onScroll);
@@ -880,13 +898,83 @@ class _ChatScreenState extends State<ChatScreen> {
                 _messages[idx] = sent;
               }
             });
+            if (loc.isLive) {
+              LocationService.instance.startLiveLocationSharing(
+                conversationId: _conversationId,
+                messageId: sent.id,
+                expiresAt: loc.liveExpiresAt ?? DateTime.now().add(Duration(minutes: loc.liveDurationMinutes ?? 60)),
+                initialLocation: loc,
+              );
+            }
             _syncMessages(incremental: true);
           }
         }
       } else if (result.type == AttachmentType.sticker) {
         _openStickerPicker();
+      } else if (result.type == AttachmentType.schedule) {
+        await _openScheduleMessageComposer();
       }
     }
+  }
+
+  Future<void> _loadScheduledMessages() async {
+    final items = await ConversationService.instance.fetchScheduledMessages(_conversationId);
+    if (mounted) {
+      setState(() {
+        _scheduledMessages = items;
+      });
+    }
+  }
+
+  Future<bool> _openScheduleMessageComposer({String initialText = ''}) async {
+    final draft = await ScheduleMessageSheet.show(
+      context,
+      recipientName: widget.title,
+      initialText: initialText,
+    );
+    if (draft == null || !mounted) return false;
+
+    final replyContext = _replyingTo;
+    LajuToast.info(context, 'Menjadwalkan pesan...');
+    final created = await ConversationService.instance.scheduleMessage(
+      conversationId: _conversationId,
+      scheduledAt: draft.scheduledAt,
+      text: draft.text,
+      messageType: draft.messageType,
+      attachmentPath: draft.attachmentPath,
+      attachmentName: draft.attachmentName,
+      attachmentSize: draft.attachmentSize,
+      replyTo: replyContext,
+    );
+
+    if (!mounted) return false;
+    if (created != null) {
+      if (replyContext != null) {
+        setState(() => _replyingTo = null);
+      }
+      LajuToast.success(context, 'Pesan berhasil dijadwalkan');
+      await _loadScheduledMessages();
+      return true;
+    } else {
+      LajuToast.error(context, 'Gagal menjadwalkan pesan. Periksa koneksi Anda.');
+      return false;
+    }
+  }
+
+  void _openScheduledMessagesSheet() {
+    ScheduledMessagesListSheet.show(
+      context,
+      conversationId: _conversationId,
+      recipientName: widget.title,
+      initialItems: _scheduledMessages,
+      onChanged: () {
+        _loadScheduledMessages();
+        _syncMessages(incremental: true);
+      },
+      onCreateNew: () {
+        _openScheduleMessageComposer();
+      },
+    );
   }
 
   void _openStickerPicker() {
@@ -1386,6 +1474,7 @@ class _ChatScreenState extends State<ChatScreen> {
                           MaterialPageRoute(
                             builder: (context) => KeyVerificationScreen(
                               contactName: widget.title,
+                              peerUserId: widget.contactUserId,
                               safetyNumber: _derivedSafetyNumber,
                             ),
                           ),
@@ -1792,6 +1881,9 @@ class _ChatScreenState extends State<ChatScreen> {
                         editingMessage: _editingMessage,
                         onCancelEdit: _cancelEdit,
                         onConfirmEdit: _confirmEditMessage,
+                        onScheduleMessage: (text) => _openScheduleMessageComposer(initialText: text),
+                        scheduledCount: _scheduledMessages.length,
+                        onOpenScheduledMessages: _openScheduledMessagesSheet,
                         onTypingChanged: (isTyping) {
                           ConversationService.instance.sendTypingStatus(_conversationId, isTyping);
                         },

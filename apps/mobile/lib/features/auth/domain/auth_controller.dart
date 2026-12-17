@@ -1,7 +1,8 @@
-import 'dart:convert' show utf8;
+import 'dart:convert' show base64Decode, base64Encode, jsonDecode, jsonEncode, utf8;
 import 'dart:io' show Platform;
 import 'dart:math' show Random;
 import 'package:crypto/crypto.dart';
+import 'package:cryptography/cryptography.dart' as crypto_pkg;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show MethodChannel;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -720,7 +721,11 @@ class AuthController extends ChangeNotifier {
     return false;
   }
 
-  /// Join QR migration from old phone
+  crypto_pkg.SimpleKeyPair? _hostMigrationEphemeralKeyPair;
+  crypto_pkg.SimpleKeyPair? _targetMigrationEphemeralKeyPair;
+  String? _targetSourceEphemeralPubB64;
+
+  /// Join QR migration from old phone using real X25519 ephemeral keypair
   Future<Map<String, dynamic>?> joinMigrationAsync({
     required String migrationId,
     String? targetDeviceUuid,
@@ -730,8 +735,14 @@ class AuthController extends ChangeNotifier {
 
     try {
       final uuid = targetDeviceUuid ?? await getOrCreateLocalDeviceUuid();
-      final targetEphemeralKey = 'eph_pub_${DateTime.now().millisecondsSinceEpoch}';
-      final targetPublicKey = 'pub_target_${DateTime.now().millisecondsSinceEpoch}';
+      final x25519 = crypto_pkg.X25519();
+      final ephPair = await x25519.newKeyPair();
+      final ephPub = await ephPair.extractPublicKey();
+      _targetMigrationEphemeralKeyPair = ephPair;
+      final targetEphemeralKey = base64Encode(ephPub.bytes);
+
+      final devModel = await getDetectedDeviceModelAsync();
+      final targetPublicKey = LajuE2eeService.instance.myPublicKeyBase64 ?? targetEphemeralKey;
 
       final response = await ApiClient.instance.post(
         ApiEndpoints.migrationJoin(migrationId),
@@ -739,13 +750,15 @@ class AuthController extends ChangeNotifier {
           'targetDeviceUuid': uuid,
           'targetPublicKey': targetPublicKey,
           'targetEphemeralKey': targetEphemeralKey,
-          'platform': 'android',
-          'deviceName': 'New Target Device',
+          'platform': Platform.isIOS ? 'ios' : 'android',
+          'deviceName': devModel.isNotEmpty ? devModel : 'New Target Device',
         },
       );
 
       if (response.isSuccess && response.rawJson is Map) {
-        return Map<String, dynamic>.from(response.rawJson);
+        final data = Map<String, dynamic>.from(response.rawJson as Map);
+        _targetSourceEphemeralPubB64 = data['sourceEphemeralKey']?.toString();
+        return data;
       }
     } catch (_) {
     } finally {
@@ -756,7 +769,7 @@ class AuthController extends ChangeNotifier {
     return null;
   }
 
-  /// Verify SAS and commit migration (2PC)
+  /// Verify SAS (if not yet verified) and commit migration (2PC), decrypting transferred E2EE identity secret
   Future<bool> commitMigrationAsync({
     required String migrationId,
     required String sasCode,
@@ -765,33 +778,76 @@ class AuthController extends ChangeNotifier {
     notifyListeners();
 
     try {
-      // 1. Verify SAS
-      await ApiClient.instance.post(
-        ApiEndpoints.migrationVerify(migrationId),
-        body: {'sasCode': sasCode},
-      );
+      // 1. Check migration status: if host hasn't verified yet, verify now
+      final statusRes = await pollMigrationStatusAsync(migrationId);
+      final curStatus = statusRes?['status']?.toString() ?? '';
+      if (curStatus == 'VERIFYING' || curStatus == 'TRANSFERRING') {
+        await ApiClient.instance.post(
+          ApiEndpoints.migrationVerify(migrationId),
+          body: {'sasCode': sasCode},
+        );
+      }
 
       // 2. Commit Migration
       final commitRes = await ApiClient.instance.post(
         ApiEndpoints.migrationCommit(migrationId),
-        body: {'signature': 'sig_migration_commit'},
+        body: {'signature': sha256.convert(utf8.encode('$migrationId:$sasCode')).toString()},
       );
 
       if (commitRes.isSuccess && commitRes.rawJson is Map) {
-        final data = commitRes.rawJson;
+        final data = commitRes.rawJson as Map;
         final token = data['accessToken'] ?? data['token'];
         if (token != null) {
           ApiClient.instance.setAuth(
-            token: token,
-            deviceId: data['targetDeviceId'],
-            userId: data['user']?['id'],
+            token: token.toString(),
+            deviceId: data['targetDeviceId']?.toString(),
+            userId: data['user']?['id']?.toString(),
           );
         }
+
+        // Decrypt transferred E2EE identity secret via X25519 ECDH + AES-256-GCM
+        final encPayload = data['encryptedIdentityPayload']?.toString();
+        final srcEphB64 = data['sourceEphemeralKey']?.toString() ?? _targetSourceEphemeralPubB64;
+        if (encPayload != null &&
+            encPayload.isNotEmpty &&
+            srcEphB64 != null &&
+            srcEphB64.isNotEmpty &&
+            _targetMigrationEphemeralKeyPair != null) {
+          try {
+            final parsed = jsonDecode(encPayload) as Map<String, dynamic>;
+            final x25519 = crypto_pkg.X25519();
+            final remotePub = crypto_pkg.SimplePublicKey(
+              base64Decode(srcEphB64),
+              type: crypto_pkg.KeyPairType.x25519,
+            );
+            final sharedSecret = await x25519.sharedSecretKey(
+              keyPair: _targetMigrationEphemeralKeyPair!,
+              remotePublicKey: remotePub,
+            );
+            final aes = crypto_pkg.AesGcm.with256bits();
+            final secretBox = crypto_pkg.SecretBox(
+              base64Decode(parsed['ct'] as String),
+              nonce: base64Decode(parsed['iv'] as String),
+              mac: crypto_pkg.Mac(base64Decode(parsed['mac'] as String)),
+            );
+            final clearBytes = await aes.decrypt(secretBox, secretKey: sharedSecret);
+            final identitySecret = utf8.decode(clearBytes).trim();
+            if (identitySecret.isNotEmpty) {
+              await SecureKvStorage.instance.write('laju_identity_secret', identitySecret);
+              await LajuE2eeService.instance.initFromIdentitySecret(identitySecret);
+            }
+          } catch (e) {
+            debugPrint('[AuthController] Failed to decrypt migrated identity secret: $e');
+          }
+        }
+
         if (data['user'] is Map<String, dynamic>) {
           _currentUser = AuthUser.fromJson(data['user']);
           if (_currentUser?.username != null) {
             AccountController.instance.updateProfile(name: _currentUser!.username);
           }
+        } else {
+          await fetchProfileAsync();
         }
         _isAuthenticated = true;
         _requiresTwoFactor = false;
@@ -1230,18 +1286,26 @@ class AuthController extends ChangeNotifier {
     return false;
   }
 
-  /// Initiates device migration session on Old Phone (Host)
+  /// Initiates device migration session on Old Phone (Host) with real X25519 ephemeral key
   Future<Map<String, dynamic>?> startMigrationSessionAsync() async {
     try {
+      final x25519 = crypto_pkg.X25519();
+      final ephPair = await x25519.newKeyPair();
+      final ephPub = await ephPair.extractPublicKey();
+      _hostMigrationEphemeralKeyPair = ephPair;
+      final sourceEphemeralKey = base64Encode(ephPub.bytes);
+
       final response = await ApiClient.instance.post(
         ApiEndpoints.migrationStart,
-        body: {},
+        body: {'sourceEphemeralKey': sourceEphemeralKey},
       );
 
       if (response.isSuccess && response.rawJson is Map) {
         return Map<String, dynamic>.from(response.rawJson as Map);
       }
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('[AuthController] startMigrationSessionAsync error: $e');
+    }
 
     return null;
   }
@@ -1260,17 +1324,115 @@ class AuthController extends ChangeNotifier {
     return null;
   }
 
-  /// Host verifies SAS code on Old Phone
-  Future<bool> verifyMigrationHostAsync(String migrationId, String sasCode) async {
+  /// Host verifies SAS code on Old Phone and uploads ECDH-encrypted E2EE identity secret for Target Phone
+  Future<bool> verifyMigrationHostAsync(
+    String migrationId,
+    String sasCode, {
+    String? targetEphemeralKey,
+  }) async {
     try {
+      String? encryptedIdentityPayload;
+      final identitySecret = await SecureKvStorage.instance.read('laju_identity_secret');
+      if (identitySecret != null &&
+          identitySecret.isNotEmpty &&
+          targetEphemeralKey != null &&
+          targetEphemeralKey.isNotEmpty &&
+          _hostMigrationEphemeralKeyPair != null) {
+        try {
+          final x25519 = crypto_pkg.X25519();
+          final remotePub = crypto_pkg.SimplePublicKey(
+            base64Decode(targetEphemeralKey),
+            type: crypto_pkg.KeyPairType.x25519,
+          );
+          final sharedSecret = await x25519.sharedSecretKey(
+            keyPair: _hostMigrationEphemeralKeyPair!,
+            remotePublicKey: remotePub,
+          );
+          final aes = crypto_pkg.AesGcm.with256bits();
+          final box = await aes.encrypt(
+            utf8.encode(identitySecret),
+            secretKey: sharedSecret,
+          );
+          encryptedIdentityPayload = jsonEncode({
+            'iv': base64Encode(box.nonce),
+            'ct': base64Encode(box.cipherText),
+            'mac': base64Encode(box.mac.bytes),
+          });
+        } catch (e) {
+          debugPrint('[AuthController] Failed encrypting identity secret for migration: $e');
+        }
+      }
+
       final response = await ApiClient.instance.post(
         ApiEndpoints.migrationVerify(migrationId),
-        body: {'sasCode': sasCode},
+        body: {
+          'sasCode': sasCode,
+          if (encryptedIdentityPayload != null)
+            'encryptedIdentityPayload': encryptedIdentityPayload,
+        },
       );
       return response.isSuccess;
     } catch (_) {
       return false;
     }
+  }
+
+  /// Authenticate using a registered local Ed25519 Passkey against backend challenge/verify
+  Future<bool> authenticateWithPasskeyAsync() async {
+    try {
+      final passkeyId = await SecureKvStorage.instance.read('laju_active_passkey_id');
+      if (passkeyId == null || passkeyId.isEmpty) return false;
+      final seedB64 = await SecureKvStorage.instance.read('laju_passkey_seed_$passkeyId');
+      if (seedB64 == null || seedB64.isEmpty) return false;
+
+      final chRes = await ApiClient.instance.post(
+        ApiEndpoints.authPasskeyChallenge,
+        body: {'passkeyId': passkeyId},
+      );
+      if (!chRes.isSuccess || chRes.rawJson is! Map) return false;
+      final challengeId = chRes.rawJson['challengeId']?.toString() ?? '';
+      final challenge = chRes.rawJson['challenge']?.toString() ?? '';
+      if (challengeId.isEmpty || challenge.isEmpty) return false;
+
+      final ed25519 = crypto_pkg.Ed25519();
+      final kp = await ed25519.newKeyPairFromSeed(base64Decode(seedB64));
+      final sig = await ed25519.sign(utf8.encode(challenge), keyPair: kp);
+      final uuid = await getOrCreateLocalDeviceUuid();
+      final devModel = await getDetectedDeviceModelAsync();
+
+      final verifyRes = await ApiClient.instance.post(
+        ApiEndpoints.authPasskeyVerify,
+        body: {
+          'challengeId': challengeId,
+          'passkeyId': passkeyId,
+          'signature': base64Encode(sig.bytes),
+          'deviceUuid': uuid,
+          'deviceName': devModel,
+        },
+      );
+      if (verifyRes.isSuccess && verifyRes.rawJson is Map) {
+        final data = verifyRes.rawJson as Map;
+        final token = data['accessToken']?.toString();
+        if (token != null && token.isNotEmpty) {
+          ApiClient.instance.setAuth(
+            token: token,
+            deviceId: data['device']?['id']?.toString(),
+            userId: data['user']?['id']?.toString(),
+          );
+          if (data['user'] is Map<String, dynamic>) {
+            _currentUser = AuthUser.fromJson(data['user']);
+          }
+          _isAuthenticated = true;
+          _requiresTwoFactor = false;
+          await _saveSessionToPrefs();
+          notifyListeners();
+          return true;
+        }
+      }
+    } catch (e) {
+      debugPrint('[AuthController] authenticateWithPasskeyAsync error: $e');
+    }
+    return false;
   }
 
 
