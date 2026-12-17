@@ -66,7 +66,7 @@ class ApiClient {
 
   final HttpClient _httpClient = HttpClient()
     ..connectionTimeout = const Duration(seconds: 15)
-    ..badCertificateCallback = (cert, host, port) => true;
+    ..badCertificateCallback = kDebugMode ? (cert, host, port) => true : null;
 
   String? _authToken;
   String? _deviceId;
@@ -186,6 +186,112 @@ class ApiClient {
     Duration? timeout,
   }) async {
     return _sendRequest<T>('DELETE', path, body: body, queryParams: queryParams, fromJson: fromJson, timeoutOverride: timeout);
+  }
+
+  /// Streams a local [file] as `multipart/form-data` directly from disk to the
+  /// backend without buffering the full file bytes in Dart heap memory.
+  Future<ApiResponse<T>> postMultipartFile<T>(
+    String path, {
+    required File file,
+    String fieldName = 'file',
+    String? filename,
+    String? mimeType,
+    Map<String, String>? fields,
+    T Function(dynamic json)? fromJson,
+    Duration? timeout,
+  }) async {
+    final uri = _buildUri(path);
+    final effectiveTimeout = timeout ?? const Duration(seconds: 120);
+
+    try {
+      final fileLength = await file.length();
+      final boundary = '----LajuBoundary${DateTime.now().microsecondsSinceEpoch}';
+      final safeFilename = (filename ?? file.path.split(Platform.pathSeparator).last)
+          .replaceAll('"', '')
+          .replaceAll('\r', '')
+          .replaceAll('\n', '');
+      final effectiveMime = (mimeType != null && mimeType.trim().isNotEmpty)
+          ? mimeType.trim()
+          : 'application/octet-stream';
+
+      final headerBuffer = StringBuffer();
+      if (fields != null && fields.isNotEmpty) {
+        fields.forEach((key, value) {
+          headerBuffer
+            ..write('--$boundary\r\n')
+            ..write('Content-Disposition: form-data; name="$key"\r\n\r\n')
+            ..write('$value\r\n');
+        });
+      }
+      headerBuffer
+        ..write('--$boundary\r\n')
+        ..write('Content-Disposition: form-data; name="$fieldName"; filename="$safeFilename"\r\n')
+        ..write('Content-Type: $effectiveMime\r\n\r\n');
+
+      final preambleBytes = utf8.encode(headerBuffer.toString());
+      final closingBytes = utf8.encode('\r\n--$boundary--\r\n');
+      final totalLength = preambleBytes.length + fileLength + closingBytes.length;
+
+      final request = await _httpClient.postUrl(uri).timeout(effectiveTimeout);
+      request.headers.set(HttpHeaders.contentTypeHeader, 'multipart/form-data; boundary=$boundary');
+      request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      request.contentLength = totalLength;
+
+      if (_authToken != null && _authToken!.isNotEmpty) {
+        request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $_authToken');
+      }
+      if (_deviceId != null && _deviceId!.isNotEmpty) {
+        request.headers.set('x-device-id', _deviceId!);
+      }
+
+      request.add(preambleBytes);
+      await request.addStream(file.openRead());
+      request.add(closingBytes);
+
+      final response = await request.close().timeout(effectiveTimeout);
+      final responseBody = await utf8.decodeStream(response).timeout(effectiveTimeout);
+
+      dynamic parsedJson;
+      if (responseBody.isNotEmpty) {
+        try {
+          parsedJson = jsonDecode(responseBody);
+        } catch (_) {
+          parsedJson = responseBody;
+        }
+      }
+
+      final statusCode = response.statusCode;
+      if (statusCode >= 200 && statusCode < 300) {
+        T? parsedData;
+        if (fromJson != null && parsedJson != null) {
+          parsedData = fromJson(parsedJson);
+        } else if (parsedJson is T) {
+          parsedData = parsedJson;
+        }
+        return ApiResponse.success(statusCode, parsedData, parsedJson);
+      }
+
+      if (statusCode == 401) {
+        onUnauthorized?.call();
+      }
+      String errorMsg = 'HTTP error $statusCode';
+      if (parsedJson is Map<String, dynamic>) {
+        if (parsedJson['message'] != null) {
+          errorMsg = parsedJson['message'] is List
+              ? (parsedJson['message'] as List).join(', ')
+              : parsedJson['message'].toString();
+        } else if (parsedJson['error'] != null) {
+          errorMsg = parsedJson['error'].toString();
+        }
+      }
+      return ApiResponse.error(statusCode, errorMsg, parsedJson);
+    } on SocketException catch (e) {
+      debugPrint('[ApiClient] SocketException multipart $uri: ${e.message}');
+      return ApiResponse.error(0, 'Cannot connect to backend server at ${uri.host}:${uri.port}');
+    } catch (e) {
+      debugPrint('[ApiClient] Multipart upload error $uri: $e');
+      return ApiResponse.error(0, e.toString());
+    }
   }
 
   Future<ApiResponse<T>> _sendRequest<T>(

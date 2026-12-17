@@ -222,4 +222,55 @@ describe('ConversationsService', () => {
       expect((res as any)?.permissions).toEqual({ canSendMessages: true });
     });
   });
+
+  describe('listUserConversations (Redis MGET batching)', () => {
+    it('should batch all member and conversation metadata lookups in a single redis.mget call', async () => {
+      redis.mget = jest.fn().mockImplementation((keys: string[]) =>
+        Promise.resolve(
+          keys.map((k) => {
+            if (k === 'user:user-2:avatar') return '/attachments/avatar/u2.jpg';
+            if (k === 'user:user-2:about') return 'Busy';
+            if (k === 'user:user-2:online') return '1';
+            if (k === 'conversation:conv-grp:avatarUrl') return '/attachments/avatar/grp.jpg';
+            return null;
+          })
+        )
+      );
+
+      prisma.conversation.findMany.mockResolvedValue([
+        {
+          id: 'conv-personal',
+          type: 'PERSONAL',
+          title: null,
+          avatarUrl: null,
+          members: [
+            { userId: 'user-1', user: { id: 'user-1', username: 'Alice', avatarUrl: null } },
+            { userId: 'user-2', user: { id: 'user-2', username: 'Bob', avatarUrl: null } },
+          ],
+          messages: [],
+        },
+        {
+          id: 'conv-grp',
+          type: 'GROUP',
+          title: 'Team',
+          avatarUrl: null,
+          members: [
+            { userId: 'user-1', user: { id: 'user-1', username: 'Alice', avatarUrl: null } },
+            { userId: 'user-2', user: { id: 'user-2', username: 'Bob', avatarUrl: null } },
+          ],
+          messages: [],
+        },
+      ]);
+
+      const result = await service.listUserConversations('user-1');
+
+      expect(redis.mget).toHaveBeenCalledTimes(1);
+      expect(redis.get).not.toHaveBeenCalled();
+      expect(result).toHaveLength(2);
+      expect(result[0].isOnline).toBe(true);
+      expect((result[0].members[1].user as any).avatarUrl).toBe('/attachments/avatar/u2.jpg');
+      expect((result[0].members[1].user as any).about).toBe('Busy');
+      expect(result[1].avatarUrl).toBe('/attachments/avatar/grp.jpg');
+    });
+  });
 });

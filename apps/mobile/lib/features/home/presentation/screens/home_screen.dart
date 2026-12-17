@@ -46,6 +46,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Timer? _conversationsSyncTimer;
   static const _systemNotifChannel = MethodChannel('com.laju/system_notifications');
   String? _pendingOpenConversationId;
+  String? _openingConversationId;
 
   @override
   void initState() {
@@ -65,15 +66,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   void _initNotificationChannelListener() {
-    _systemNotifChannel.setMethodCallHandler((call) async {
-      if (call.method == 'onOpenChat') {
-        final args = call.arguments as Map?;
-        final convId = args?['conversationId'] as String?;
-        if (convId != null && convId.isNotEmpty) {
-          _navigateToConversation(convId);
-        }
-      }
-    });
+    CallSessionController.instance.onOpenChatRequested = _navigateToConversation;
   }
 
   void _onAppLockStateChanged() {
@@ -89,54 +82,69 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void _navigateToConversation(String conversationId) async {
     if (!mounted || conversationId.isEmpty) return;
 
+    // Prevent double-push when onOpenChat and _checkDeepLinkPayload overlap,
+    // or if the user is already inside this conversation.
+    if (_openingConversationId == conversationId ||
+        ConversationService.instance.isConversationOpen(conversationId)) {
+      PushNotificationService.cancelMessageNotification(conversationId);
+      return;
+    }
+
     if (AppLockController.instance.isCurrentlyLocked) {
       _pendingOpenConversationId = conversationId;
       return;
     }
 
-    ConversationModel? targetConv;
+    _openingConversationId = conversationId;
     try {
-      targetConv = _conversations.firstWhere((c) => c.id == conversationId);
-    } catch (_) {
+      ConversationModel? targetConv;
       try {
-        final localConvs = await LocalDatabase.instance.getConversations();
-        targetConv = localConvs.firstWhere((c) => c.id == conversationId);
-      } catch (_) {}
-    }
+        targetConv = _conversations.firstWhere((c) => c.id == conversationId);
+      } catch (_) {
+        try {
+          final localConvs = await LocalDatabase.instance.getConversations();
+          targetConv = localConvs.firstWhere((c) => c.id == conversationId);
+        } catch (_) {}
+      }
 
-    if (!mounted) return;
+      if (!mounted) return;
+      final navigator = AppNavigation.navigatorKey.currentState ?? Navigator.of(context);
 
-    if (targetConv != null && targetConv.isGroup) {
-      await Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (context) => GroupChatScreen(
-            groupId: targetConv!.id,
-            groupName: targetConv.title,
-            avatarUrl: targetConv.avatarUrl,
+      if (targetConv != null && targetConv.isGroup) {
+        final groupConv = targetConv;
+        await navigator.push(
+          MaterialPageRoute(
+            builder: (context) => GroupChatScreen(
+              groupId: groupConv.id,
+              groupName: groupConv.title,
+              avatarUrl: groupConv.avatarUrl,
+            ),
           ),
-        ),
-      );
-    } else {
-      await Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (context) => ChatScreen(
-            conversationId: targetConv?.id ?? conversationId,
-            title: targetConv?.title ?? 'Chat',
-            isGroup: targetConv?.isGroup ?? false,
-            avatarUrl: targetConv?.avatarUrl,
-            contactUserId: targetConv?.participantUserId,
-            contactPhone: targetConv?.participantPhone,
-            contactAbout: targetConv?.participantAbout,
-            contactTrustScore: targetConv?.participantTrustScore,
+        );
+      } else {
+        await navigator.push(
+          MaterialPageRoute(
+            builder: (context) => ChatScreen(
+              conversationId: targetConv?.id ?? conversationId,
+              title: targetConv?.title ?? 'Chat',
+              isGroup: targetConv?.isGroup ?? false,
+              avatarUrl: targetConv?.avatarUrl,
+              contactUserId: targetConv?.participantUserId,
+              contactPhone: targetConv?.participantPhone,
+              contactAbout: targetConv?.participantAbout,
+              contactTrustScore: targetConv?.participantTrustScore,
+            ),
           ),
-        ),
-      );
-    }
+        );
+      }
 
-    ConversationService.instance.markConversationAsRead(conversationId);
-    _loadConversations();
+      ConversationService.instance.markConversationAsRead(conversationId);
+      _loadConversations();
+    } finally {
+      if (_openingConversationId == conversationId) {
+        _openingConversationId = null;
+      }
+    }
   }
 
   @override
@@ -191,8 +199,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   void _startConversationsSyncTimer() {
     _conversationsSyncTimer?.cancel();
-    _conversationsSyncTimer = Timer.periodic(const Duration(seconds: 4), (_) {
-      if (mounted && _currentBottomNavIndex == 0 && !_isSearchExpanded) {
+    // WebSocket updates conversationsNotifier in real time; keep only a 30s fallback when WS is offline.
+    _conversationsSyncTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted &&
+          _currentBottomNavIndex == 0 &&
+          !_isSearchExpanded &&
+          !ChatWebSocketService.instance.isConnected) {
         ConversationService.instance.fetchConversations().catchError((_) => <ConversationModel>[]);
       }
     });
@@ -233,10 +245,28 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       if (ApiClient.instance.authToken != null) {
         final resp = await ApiClient.instance.get(ApiEndpoints.callHistory);
         if (resp.isSuccess && resp.rawJson is List) {
+          // Pre-index conversation avatars in O(C) to avoid O(calls * conversations) nested scan
+          final avatarByUserId = <String, String>{};
+          final avatarByPhone = <String, String>{};
+          for (final c in _conversations) {
+            final av = c.avatarUrl;
+            if (av == null || av.isEmpty) continue;
+            if (c.participantUserId != null && c.participantUserId!.isNotEmpty) {
+              avatarByUserId[c.participantUserId!] = av;
+            }
+            if (c.participantPhone != null && c.participantPhone!.isNotEmpty) {
+              avatarByPhone[c.participantPhone!] = av;
+            }
+          }
+
+          final logsToUpsert = <Map<String, dynamic>>[];
+          final serverIds = <String>{};
+
           for (final item in resp.rawJson) {
             if (item is Map) {
               final id = item['id'] as String? ?? '';
               if (id.isEmpty) continue;
+              serverIds.add(id);
 
               final isOutgoing = item['isOutgoing'] == true || item['is_outgoing'] == true || item['is_outgoing'] == 1;
               final contactName = (item['contactName'] as String?) ?? (item['contact_name'] as String?) ?? 'Kontak';
@@ -272,36 +302,28 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 }
               }
 
-              // Resolve avatar from existing conversations
-              String? avatarUrl;
-              for (final c in _conversations) {
-                if (contactId != null && contactId.isNotEmpty && c.participantUserId == contactId) {
-                  avatarUrl = c.avatarUrl;
-                  break;
-                }
-                if (contactPhone != null && contactPhone.isNotEmpty && c.participantPhone == contactPhone) {
-                  avatarUrl = c.avatarUrl;
-                  break;
-                }
-              }
+              final avatarUrl = (contactId != null && contactId.isNotEmpty ? avatarByUserId[contactId] : null) ??
+                  (contactPhone != null && contactPhone.isNotEmpty ? avatarByPhone[contactPhone] : null);
 
-              await LocalDatabase.instance.insertCallLog(
-                id: id,
-                contactName: contactName,
-                contactId: contactId,
-                contactPhone: contactPhone,
-                avatarUrl: avatarUrl,
-                isVideo: isVideo,
-                isOutgoing: isOutgoing,
-                status: status,
-                durationSeconds: durationSeconds,
-                timestamp: timestamp,
-              );
+              logsToUpsert.add({
+                'id': id,
+                'contactName': contactName,
+                'contactId': contactId,
+                'contactPhone': contactPhone,
+                'avatarUrl': avatarUrl,
+                'isVideo': isVideo,
+                'isOutgoing': isOutgoing,
+                'status': status,
+                'durationSeconds': durationSeconds,
+                'timestamp': timestamp,
+              });
             }
           }
 
+          // Single SQLite batch transaction instead of N individual inserts
+          await LocalDatabase.instance.upsertCallLogs(logsToUpsert);
+
           // Reconcile: remove local calls that were deleted from server
-          final serverIds = resp.rawJson.whereType<Map>().map((m) => m['id'] as String?).whereType<String>().toSet();
           await LocalDatabase.instance.syncCallLogsWithServerIds(serverIds);
 
           final updatedLogs = await LocalDatabase.instance.getCallLogs();
@@ -376,6 +398,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     AppLockController.instance.removeListener(_onAppLockStateChanged);
     _conversationsSyncTimer?.cancel();
     ConversationService.instance.conversationsNotifier.removeListener(_onConversationsSync);
+    if (CallSessionController.instance.onOpenChatRequested == _navigateToConversation) {
+      CallSessionController.instance.onOpenChatRequested = null;
+    }
     CallSessionController.instance.removeListener(_onCallSessionChanged);
     HomeScreen.activeTabNotifier.removeListener(_onTabChanged);
     _searchController.dispose();

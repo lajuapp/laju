@@ -327,74 +327,94 @@ class MessageModel {
     );
   }
 
-  /// Deduplicates a list of messages, collapsing optimistic temporary IDs
-  /// with confirmed server messages, and removing redundant duplicates.
+  static bool _isTempId(String id) {
+    return id.startsWith('msg-') ||
+        id.startsWith('img-') ||
+        id.startsWith('doc-') ||
+        id.startsWith('aud-') ||
+        id.startsWith('voice-') ||
+        id.startsWith('loc-') ||
+        id.startsWith('stk-');
+  }
+
+  /// Deduplicates a list of messages in O(N log N) using O(1) hash maps,
+  /// collapsing optimistic temporary IDs with confirmed server messages without
+  /// dropping intentionally repeated outgoing messages (e.g. "ok", "ok").
   static List<MessageModel> deduplicate(List<MessageModel> list) {
     if (list.isEmpty) return [];
 
     final result = <MessageModel>[];
+    final idToIndex = <String, int>{};
+    final clientIdToIndex = <String, int>{};
+    final tempOutgoingIndices = <int>[];
+
     final sorted = List<MessageModel>.from(list)
       ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
 
     for (final inc in sorted) {
-      final idx = result.indexWhere((m) {
-        if (m.id == inc.id) return true;
+      final isIncTemp = _isTempId(inc.id);
+      int? idx = idToIndex[inc.id];
 
-        if (inc.clientMessageId != null && inc.clientMessageId!.isNotEmpty) {
-          if (m.id == inc.clientMessageId || m.clientMessageId == inc.clientMessageId) {
-            return true;
+      final incClientId = inc.clientMessageId;
+      if (idx == null && incClientId != null && incClientId.isNotEmpty) {
+        idx = idToIndex[incClientId] ?? clientIdToIndex[incClientId];
+      }
+      if (idx == null) {
+        idx = clientIdToIndex[inc.id];
+      }
+
+      // Fallback heuristic ONLY for collapsing an optimistic temp message with its confirmed server echo
+      // (never collapses two distinct confirmed server messages that happen to have identical text).
+      if (idx == null && inc.isOutgoing) {
+        final incTrimmed = inc.content.trim();
+        if (isIncTemp) {
+          // Incoming is optimistic temp: check recent tail of result within 15s
+          for (int i = result.length - 1; i >= 0; i--) {
+            final m = result[i];
+            if (inc.timestamp.difference(m.timestamp).abs().inSeconds >= 15) {
+              break;
+            }
+            if (m.isOutgoing && m.contentType == inc.contentType && m.content.trim() == incTrimmed) {
+              idx = i;
+              break;
+            }
+          }
+        } else if (tempOutgoingIndices.isNotEmpty) {
+          // Incoming is confirmed server message: only match against pending optimistic temp messages
+          for (int k = tempOutgoingIndices.length - 1; k >= 0; k--) {
+            final candidateIdx = tempOutgoingIndices[k];
+            final m = result[candidateIdx];
+            if (m.contentType == inc.contentType &&
+                m.content.trim() == incTrimmed &&
+                m.timestamp.difference(inc.timestamp).abs().inSeconds < 15) {
+              idx = candidateIdx;
+              break;
+            }
           }
         }
-        if (m.clientMessageId != null && m.clientMessageId!.isNotEmpty) {
-          if (inc.id == m.clientMessageId || inc.clientMessageId == m.clientMessageId) {
-            return true;
-          }
-        }
+      }
 
-        // Match outgoing messages with same content and timestamp within 15 seconds
-        if (m.isOutgoing && inc.isOutgoing &&
-            m.contentType == inc.contentType &&
-            m.content.trim() == inc.content.trim() &&
-            (m.timestamp.difference(inc.timestamp).abs().inSeconds < 15)) {
-          return true;
-        }
-
-        return false;
-      });
-
-      if (idx != -1) {
+      if (idx != null) {
         final existing = result[idx];
         final isRecalledNow = existing.isRecalled || inc.isRecalled;
+        final isExistingTemp = _isTempId(existing.id);
 
-        final isExistingTemp = existing.id.startsWith('msg-') ||
-            existing.id.startsWith('img-') ||
-            existing.id.startsWith('doc-') ||
-            existing.id.startsWith('aud-') ||
-            existing.id.startsWith('voice-') ||
-            existing.id.startsWith('loc-') ||
-            existing.id.startsWith('stk-');
-        final isIncTemp = inc.id.startsWith('msg-') ||
-            inc.id.startsWith('img-') ||
-            inc.id.startsWith('doc-') ||
-            inc.id.startsWith('aud-') ||
-            inc.id.startsWith('voice-') ||
-            inc.id.startsWith('loc-') ||
-            inc.id.startsWith('stk-');
-
+        MessageModel merged;
         if (isRecalledNow) {
           final base = (isExistingTemp && !isIncTemp) ? inc : existing;
-          result[idx] = base.asRecalled().copyWith(
+          merged = base.asRecalled().copyWith(
             clientMessageId: inc.clientMessageId ?? existing.clientMessageId,
             status: inc.status != MessageDeliveryStatus.sending ? inc.status : existing.status,
           );
         } else if (isExistingTemp && !isIncTemp) {
-          result[idx] = inc.copyWith(
+          merged = inc.copyWith(
             clientMessageId: inc.clientMessageId ?? existing.clientMessageId ?? existing.id,
             attachmentPath: existing.attachmentPath ?? inc.attachmentPath,
             attachmentName: existing.attachmentName ?? inc.attachmentName,
             attachmentSize: existing.attachmentSize ?? inc.attachmentSize,
             replyTo: existing.replyTo ?? inc.replyTo,
           );
+          tempOutgoingIndices.remove(idx);
         } else {
           final resolvedStatus = (existing.status == MessageDeliveryStatus.read || inc.status == MessageDeliveryStatus.read)
               ? MessageDeliveryStatus.read
@@ -402,7 +422,7 @@ class MessageModel {
                   ? MessageDeliveryStatus.delivered
                   : (inc.status != MessageDeliveryStatus.sending ? inc.status : existing.status));
 
-          result[idx] = existing.copyWith(
+          merged = existing.copyWith(
             clientMessageId: existing.clientMessageId ?? inc.clientMessageId,
             content: (inc.content.isNotEmpty && inc.content != existing.content) ? inc.content : existing.content,
             isEdited: inc.isEdited || existing.isEdited,
@@ -414,8 +434,26 @@ class MessageModel {
             replyTo: existing.replyTo ?? inc.replyTo,
           );
         }
+
+        result[idx] = merged;
+        idToIndex[merged.id] = idx;
+        if (existing.id != merged.id) {
+          idToIndex[existing.id] = idx;
+        }
+        if (merged.clientMessageId != null && merged.clientMessageId!.isNotEmpty) {
+          clientIdToIndex[merged.clientMessageId!] = idx;
+        }
       } else {
-        result.add(inc.isRecalled ? inc.asRecalled() : inc);
+        final newIdx = result.length;
+        final item = inc.isRecalled ? inc.asRecalled() : inc;
+        result.add(item);
+        idToIndex[item.id] = newIdx;
+        if (item.clientMessageId != null && item.clientMessageId!.isNotEmpty) {
+          clientIdToIndex[item.clientMessageId!] = newIdx;
+        }
+        if (isIncTemp && item.isOutgoing) {
+          tempOutgoingIndices.add(newIdx);
+        }
       }
     }
 

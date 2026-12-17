@@ -14,6 +14,8 @@ import { RedisService } from '../../infrastructure/redis/redis.service';
 @Injectable()
 export class JwtAuthGuard implements CanActivate {
   private static lastTouchMap = new Map<string, number>();
+  private static readonly MAX_TOUCH_ENTRIES = 5_000;
+  private static readonly AUTH_CACHE_TTL_SEC = 15;
 
   constructor(
     private readonly jwtService: JwtService,
@@ -21,6 +23,14 @@ export class JwtAuthGuard implements CanActivate {
     private readonly prisma: PrismaService,
     @Optional() private readonly redis?: RedisService
   ) {}
+
+  private static setTouchEntry(key: string, now: number) {
+    if (JwtAuthGuard.lastTouchMap.size >= JwtAuthGuard.MAX_TOUCH_ENTRIES) {
+      const oldestKey = JwtAuthGuard.lastTouchMap.keys().next().value;
+      if (oldestKey) JwtAuthGuard.lastTouchMap.delete(oldestKey);
+    }
+    JwtAuthGuard.lastTouchMap.set(key, now);
+  }
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const request = context.switchToHttp().getRequest();
@@ -48,47 +58,71 @@ export class JwtAuthGuard implements CanActivate {
         }
       }
 
-      // Verify device and user status
-      const user = await this.prisma.user.findUnique({
-        where: { id: payload.sub }
-      });
-      if (!user) {
-        throw new UnauthorizedException('User not found');
-      }
-      if (user.status === 'SUSPENDED') {
-        throw new ForbiddenException({
-          statusCode: 403,
-          error: 'ACCOUNT_SUSPENDED',
-          message: 'Akun Anda telah ditangguhkan.',
-          reason: user.suspendedReason || 'Pelanggaran ketentuan layanan'
-        });
-      }
-      if (user.status !== 'ACTIVE') {
-        throw new UnauthorizedException('User is not active');
+      const authCacheKey = `auth:ok:${payload.sub}:${payload.deviceId || 'nodev'}`;
+      let cachedOk = false;
+      if (this.redis) {
+        try {
+          cachedOk = (await this.redis.get(authCacheKey)) === '1';
+        } catch (_) {}
       }
 
-      if (payload.deviceId) {
-        try {
-          const device = await this.prisma.device.findUnique({
-            where: { id: payload.deviceId }
+      if (!cachedOk) {
+        // Run minimal-column user, device, and session checks in parallel (1 roundtrip instead of 3 serial)
+        const [user, device, session] = await Promise.all([
+          this.prisma.user.findUnique({
+            where: { id: payload.sub },
+            select: { id: true, status: true, suspendedReason: true },
+          }),
+          payload.deviceId
+            ? this.prisma.device
+                .findUnique({
+                  where: { id: payload.deviceId },
+                  select: { id: true, status: true },
+                })
+                .catch(() => null)
+            : Promise.resolve(null),
+          payload.deviceId
+            ? this.prisma.session
+                .findFirst({
+                  where: { userId: payload.sub, deviceId: payload.deviceId },
+                  select: { id: true },
+                })
+                .catch(() => ({ id: 'db-fallback' }))
+            : Promise.resolve({ id: 'no-device' }),
+        ]);
+
+        if (!user) {
+          throw new UnauthorizedException('User not found');
+        }
+        if (user.status === 'SUSPENDED') {
+          throw new ForbiddenException({
+            statusCode: 403,
+            error: 'ACCOUNT_SUSPENDED',
+            message: 'Akun Anda telah ditangguhkan.',
+            reason: user.suspendedReason || 'Pelanggaran ketentuan layanan'
           });
-          if (device && (device.status === 'REVOKED' || device.status === 'CONTAINED' || device.status === 'DECOMMISSIONED' || device.status === 'INACTIVE')) {
+        }
+        if (user.status !== 'ACTIVE') {
+          throw new UnauthorizedException('User is not active');
+        }
+
+        if (payload.deviceId) {
+          if (
+            device &&
+            (device.status === 'REVOKED' ||
+              device.status === 'CONTAINED' ||
+              device.status === 'DECOMMISSIONED' ||
+              device.status === 'INACTIVE')
+          ) {
             throw new UnauthorizedException('Device session has been displaced or inactivated');
           }
-
-          // Verify that this device still holds an active, non-expired session
-          const session = await this.prisma.session.findFirst({
-            where: {
-              userId: payload.sub,
-              deviceId: payload.deviceId
-            }
-          });
           if (!session) {
             throw new UnauthorizedException('Session has been terminated or displaced');
           }
-        } catch (err: any) {
-          if (err instanceof UnauthorizedException) throw err;
-          // DB lookup error — allow through so the request can proceed
+        }
+
+        if (this.redis) {
+          this.redis.set(authCacheKey, '1', 'EX', JwtAuthGuard.AUTH_CACHE_TTL_SEC).catch(() => {});
         }
       }
 
@@ -97,26 +131,21 @@ export class JwtAuthGuard implements CanActivate {
         deviceId: payload.deviceId
       };
 
-      // Realtime online presence update in Redis (TTL: 120s)
-      if (this.redis) {
-        this.redis.set(`user:${payload.sub}:online`, '1', 'EX', 120).catch(() => {});
-      }
-
-      // Throttled update of device lastSeenAt (at most once every 20s)
+      // Throttled presence + lastSeenAt update (at most once every 20s per device/user)
       const now = Date.now();
-      if (payload.deviceId) {
-        const lastTouch = JwtAuthGuard.lastTouchMap.get(payload.deviceId) || 0;
-        if (now - lastTouch > 20000) {
-          JwtAuthGuard.lastTouchMap.set(payload.deviceId, now);
+      const touchKey = payload.deviceId || `user_${payload.sub}`;
+      const lastTouch = JwtAuthGuard.lastTouchMap.get(touchKey) || 0;
+      if (now - lastTouch > 20000) {
+        JwtAuthGuard.setTouchEntry(touchKey, now);
+        if (this.redis) {
+          this.redis.set(`user:${payload.sub}:online`, '1', 'EX', 120).catch(() => {});
+        }
+        if (payload.deviceId) {
           this.prisma.device.update({
             where: { id: payload.deviceId },
             data: { lastSeenAt: new Date() }
           }).catch(() => {});
-        }
-      } else {
-        const lastTouch = JwtAuthGuard.lastTouchMap.get(`user_${payload.sub}`) || 0;
-        if (now - lastTouch > 20000) {
-          JwtAuthGuard.lastTouchMap.set(`user_${payload.sub}`, now);
+        } else {
           this.prisma.device.updateMany({
             where: { userId: payload.sub, status: 'ACTIVE' },
             data: { lastSeenAt: new Date() }

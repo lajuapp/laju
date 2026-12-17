@@ -189,19 +189,28 @@ export class UsersService {
       this.prisma.user.count({ where: whereClause })
     ]);
 
-    const usersWithAvatar = await Promise.all(
-      users.map(async (u) => {
-        const [avatarUrl, onlineRaw] = await Promise.all([
-          this.redis.get(`user:${u.id}:avatar`),
-          this.redis.get(`user:${u.id}:online`),
-        ]);
-        return {
-          ...u,
-          avatarUrl: avatarUrl || u.avatarUrl || null,
-          isOnline: onlineRaw === '1'
-        };
-      })
-    );
+    // Batch Redis avatar & online lookups in a single MGET instead of 2*N individual gets
+    const keys = users.flatMap((u) => [`user:${u.id}:avatar`, `user:${u.id}:online`]);
+    let redisVals: (string | null)[] = [];
+    if (keys.length > 0 && this.redis) {
+      try {
+        if (typeof this.redis.mget === 'function') {
+          redisVals = await this.redis.mget(keys);
+        } else {
+          redisVals = await Promise.all(keys.map((k) => this.redis.get(k).catch(() => null)));
+        }
+      } catch (_) {}
+    }
+
+    const usersWithAvatar = users.map((u, idx) => {
+      const avatarUrl = redisVals[idx * 2] ?? null;
+      const onlineRaw = redisVals[idx * 2 + 1] ?? null;
+      return {
+        ...u,
+        avatarUrl: avatarUrl || u.avatarUrl || null,
+        isOnline: onlineRaw === '1'
+      };
+    });
 
     return {
       users: usersWithAvatar,

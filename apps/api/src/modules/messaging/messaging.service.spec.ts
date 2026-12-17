@@ -13,6 +13,9 @@ describe('MessagingService', () => {
       conversationMember: {
         findFirst: jest.fn()
       },
+      conversation: {
+        update: jest.fn().mockResolvedValue({ id: 'conv1' })
+      },
       message: {
         findUnique: jest.fn(),
         create: jest.fn(),
@@ -75,7 +78,7 @@ describe('MessagingService', () => {
     expect(prisma.outboxEvent.create).not.toHaveBeenCalled();
   });
 
-  it('should atomically create message, conversation_event, and outbox_event in transaction', async () => {
+  it('should atomically create message, conversation_event, and update conversation in transaction', async () => {
     prisma.conversationMember.findFirst.mockResolvedValue({ id: 'mem1', userId: 'user1' });
     prisma.message.findUnique.mockResolvedValue(null);
 
@@ -93,9 +96,6 @@ describe('MessagingService', () => {
     const createdConvEvent = { id: 'evt-uuid' };
     prisma.conversationEvent.create.mockResolvedValue(createdConvEvent);
 
-    const createdOutboxEvent = { id: 'outbox-uuid' };
-    prisma.outboxEvent.create.mockResolvedValue(createdOutboxEvent);
-
     const result = await service.sendMessage('user1', 'dev1', 'conv1', {
       clientMessageId: 'msg-unique-123',
       ciphertext: 'enc-data',
@@ -106,13 +106,7 @@ describe('MessagingService', () => {
     expect(prisma.$transaction).toHaveBeenCalled();
     expect(prisma.message.create).toHaveBeenCalled();
     expect(prisma.conversationEvent.create).toHaveBeenCalled();
-    expect(prisma.outboxEvent.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({
-        aggregateType: 'CONVERSATION',
-        aggregateId: 'conv1',
-        eventType: 'MESSAGE_SENT',
-        status: 'PENDING'
-      })
-    });
+    expect(prisma.conversation.update).toHaveBeenCalled();
+    expect(prisma.outboxEvent.create).not.toHaveBeenCalled();
   });
 });

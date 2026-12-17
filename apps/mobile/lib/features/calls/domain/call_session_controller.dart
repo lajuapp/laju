@@ -77,6 +77,7 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
 
   static const MethodChannel _audioChannel = MethodChannel('com.laju/call_audio');
   static const MethodChannel _systemNotifChannel = MethodChannel('com.laju/system_notifications');
+  void Function(String conversationId)? onOpenChatRequested;
 
   String? _callId;
   String _title = '';
@@ -103,6 +104,8 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
   Timer? _timer;
   Timer? _incomingCallPoller;
   Timer? _statusPoller;
+  bool _isPollingCallStatus = false;
+  bool _initialSignalsFetched = false;
   Timer? _ringingTimeoutTimer;
   String? _declinedCallId;
   String? _lastRingingCallId;
@@ -161,8 +164,12 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
 
   void _startIncomingCallPoller() {
     _incomingCallPoller?.cancel();
-    _incomingCallPoller = Timer.periodic(const Duration(seconds: 2), (_) {
-      checkForIncomingCalls();
+    // WebSocket (/ws/chat & /ws/calls) delivers CALL_INCOMING instantaneously;
+    // fallback HTTP polling runs every 15s ONLY while WS is disconnected.
+    _incomingCallPoller = Timer.periodic(const Duration(seconds: 15), (_) {
+      if (!ChatWebSocketService.instance.isConnected) {
+        checkForIncomingCalls();
+      }
     });
   }
 
@@ -356,49 +363,76 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
 
   void _startCallStatusPoller() {
     _statusPoller?.cancel();
-    _statusPoller = Timer.periodic(const Duration(seconds: 1), (_) async {
-      final curCallId = _callId;
-      if (!_isActive || curCallId == null || curCallId.startsWith('call-') || curCallId.startsWith('group-')) {
-        return;
-      }
+    _isPollingCallStatus = false;
+    _initialSignalsFetched = false;
+    _scheduleNextCallStatusPoll(const Duration(milliseconds: 1500));
+  }
 
-      try {
-        final resp = await ApiClient.instance.get(ApiEndpoints.callById(curCallId));
-        if (resp.isSuccess && resp.rawJson is Map) {
-          final data = resp.rawJson;
-          final callState = (data['state'] as String?)?.toUpperCase() ?? '';
+  void _scheduleNextCallStatusPoll(Duration delay) {
+    _statusPoller?.cancel();
+    if (!_isActive) return;
+    _statusPoller = Timer(delay, _pollCallStatusOnce);
+  }
 
-          if (callState == 'INITIATED') {
-            final participants = data['participants'] as List? ?? [];
-            final callee = participants.firstWhere(
-              (p) => (p is Map) && p['userId'] != data['initiatorId'],
-              orElse: () => null,
-            );
-            if (callee != null && callee['state'] == 'RINGING') {
-              if (_status != CallStatus.ringing) {
-                _status = CallStatus.ringing;
-                _playCallTone('ringback');
-                notifyListeners();
-              }
-            }
-          } else if (callState == 'CONNECTED') {
-            if (_status != CallStatus.connected) {
-              _status = CallStatus.connected;
-              _playCallTone('stop');
-              _durationSeconds = 0;
-              _startTimer();
-              _initCallAudio();
+  Future<void> _pollCallStatusOnce() async {
+    final curCallId = _callId;
+    if (!_isActive || curCallId == null || curCallId.startsWith('call-') || curCallId.startsWith('group-')) {
+      return;
+    }
+    if (_isPollingCallStatus) {
+      return;
+    }
+    _isPollingCallStatus = true;
+
+    try {
+      final resp = await ApiClient.instance.get(ApiEndpoints.callById(curCallId));
+      if (!_isActive || _callId != curCallId) return;
+
+      if (resp.isSuccess && resp.rawJson is Map) {
+        final data = resp.rawJson;
+        final callState = (data['state'] as String?)?.toUpperCase() ?? '';
+
+        if (callState == 'INITIATED') {
+          final participants = data['participants'] as List? ?? [];
+          final callee = participants.firstWhere(
+            (p) => (p is Map) && p['userId'] != data['initiatorId'],
+            orElse: () => null,
+          );
+          if (callee != null && callee['state'] == 'RINGING') {
+            if (_status != CallStatus.ringing) {
+              _status = CallStatus.ringing;
+              _playCallTone('ringback');
               notifyListeners();
-
-              if (_isOutgoing) {
-                WebRTCCallService.instance.ensureOfferCreatedAndSent();
-              }
             }
+          }
+        } else if (callState == 'CONNECTED') {
+          final justConnected = _status != CallStatus.connected;
+          if (justConnected) {
+            _status = CallStatus.connected;
+            _playCallTone('stop');
+            _durationSeconds = 0;
+            _startTimer();
+            _initCallAudio();
+            notifyListeners();
 
-            // Fetch signals to discover remote peer's direct IP & WebRTC signals
+            if (_isOutgoing) {
+              WebRTCCallService.instance.ensureOfferCreatedAndSent();
+            }
+          }
+
+          // Only poll REST signals while WebRTC P2P is NOT yet established (or once on initial connect)
+          // to avoid hammering GET /calls/:id/signals every second during an active 30-min call.
+          final rtcState = WebRTCCallService.instance.connectionStateNotifier.value;
+          final isWebRtcConnected = rtcState == RTCPeerConnectionState.RTCPeerConnectionStateConnected;
+          final shouldFetchSignals = !isWebRtcConnected &&
+              (!_initialSignalsFetched || !WebRTCCallService.instance.isConnected);
+
+          if (shouldFetchSignals) {
             try {
               final sigResp = await ApiClient.instance.get(ApiEndpoints.callSignals(curCallId));
+              if (!_isActive || _callId != curCallId) return;
               if (sigResp.isSuccess && sigResp.rawJson is List) {
+                _initialSignalsFetched = true;
                 for (final item in sigResp.rawJson) {
                   if (item is Map && item['fromUserId'] != ApiClient.instance.userId) {
                     final sig = item['signal'];
@@ -421,46 +455,70 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
                 }
               }
             } catch (_) {}
-          } else if (callState == 'REJECTED') {
-            if (_status != CallStatus.rejected) {
-              _status = CallStatus.rejected;
-              _playCallTone('busy');
-              notifyListeners();
-
-              // Insert to local database
-              _saveCallLog(status: 'rejected');
-
-              Future.delayed(const Duration(milliseconds: 1800), () {
-                endCall();
-              });
-            }
-          } else if (callState == 'ENDED') {
-            if (_status != CallStatus.ended) {
-              final finalDur = _durationSeconds;
-              final isOut = _isOutgoing;
-              final logStatus = finalDur > 0 ? 'completed' : (isOut ? 'cancelled' : 'missed');
-
-              _playCallTone('stop');
-              _status = CallStatus.ended;
-
-              // Insert to local database first so UI gets updated immediately
-              await _saveCallLog(status: logStatus, duration: finalDur);
-
-              notifyListeners();
-
-              Future.delayed(const Duration(milliseconds: 1000), () {
-                endCall();
-              });
-            }
           }
+        } else if (callState == 'REJECTED') {
+          if (_status != CallStatus.rejected) {
+            _status = CallStatus.rejected;
+            _playCallTone('busy');
+            notifyListeners();
+
+            // Insert to local database
+            _saveCallLog(status: 'rejected');
+
+            Future.delayed(const Duration(milliseconds: 1800), () {
+              endCall();
+            });
+          }
+          return;
+        } else if (callState == 'ENDED') {
+          if (_status != CallStatus.ended) {
+            final finalDur = _durationSeconds;
+            final isOut = _isOutgoing;
+            final logStatus = finalDur > 0 ? 'completed' : (isOut ? 'cancelled' : 'missed');
+
+            _playCallTone('stop');
+            _status = CallStatus.ended;
+
+            // Insert to local database first so UI gets updated immediately
+            await _saveCallLog(status: logStatus, duration: finalDur);
+
+            notifyListeners();
+
+            Future.delayed(const Duration(milliseconds: 1000), () {
+              endCall();
+            });
+          }
+          return;
         }
-      } catch (_) {}
-    });
+      }
+    } catch (_) {
+    } finally {
+      _isPollingCallStatus = false;
+      if (_isActive && _callId == curCallId && _status != CallStatus.ended && _status != CallStatus.rejected) {
+        final wsHealthy = WebRTCCallService.instance.isConnected;
+        final rtcConnected = WebRTCCallService.instance.connectionStateNotifier.value ==
+            RTCPeerConnectionState.RTCPeerConnectionStateConnected;
+        final Duration nextInterval;
+        if (_status == CallStatus.connected && rtcConnected) {
+          // Call & WebRTC P2P already live: low-frequency safety fallback (WS handles instant hangup)
+          nextInterval = wsHealthy ? const Duration(seconds: 10) : const Duration(seconds: 4);
+        } else if (_status == CallStatus.connected) {
+          // Handshaking WebRTC ICE/SDP
+          nextInterval = wsHealthy ? const Duration(seconds: 3) : const Duration(seconds: 2);
+        } else {
+          // Connecting / ringing phase
+          nextInterval = wsHealthy ? const Duration(seconds: 2) : const Duration(milliseconds: 1500);
+        }
+        _scheduleNextCallStatusPoll(nextInterval);
+      }
+    }
   }
 
   void _stopCallStatusPoller() {
     _statusPoller?.cancel();
     _statusPoller = null;
+    _isPollingCallStatus = false;
+    _initialSignalsFetched = false;
   }
 
   Future<void> _initCallAudio() async {
@@ -967,6 +1025,14 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
         if (convId != null && convId.isNotEmpty) {
           ConversationService.instance.fetchMessages(convId).catchError((_) => <MessageModel>[]);
         }
+      } else if (call.method == 'onOpenChat') {
+        final args = call.arguments as Map?;
+        final convId = args?['conversationId'] as String?;
+        if (convId != null && convId.isNotEmpty && onOpenChatRequested != null) {
+          onOpenChatRequested!(convId);
+          return true;
+        }
+        return false;
       }
     });
   }

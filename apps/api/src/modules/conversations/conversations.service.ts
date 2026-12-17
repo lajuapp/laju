@@ -11,6 +11,7 @@ import { PrismaService } from '../../infrastructure/prisma/prisma.service';
 
 import { RedisService } from '../../infrastructure/redis/redis.service';
 import { SeaweedFsService } from '../../infrastructure/seaweedfs/seaweedfs.service';
+import { withPersonalConvLock } from '../../common/utils/pair-lock';
 import { CreateConversationDto, AddMemberDto, ChangeMemberRoleDto, UpdateConversationDto } from './dto/conversation.dto';
 import { ConversationType, ConversationRole } from '@secure-messenger/shared-types';
 
@@ -97,12 +98,13 @@ export class ConversationsService {
       throw new NotFoundException('Pengguna saat ini tidak ditemukan');
     }
 
-    // Resolve all participant identifiers
-    const resolvedParticipants: { raw: string; user: any }[] = [];
-    for (const rawId of dto.participantUserIds) {
-      const u = await this.resolveUser(rawId);
-      resolvedParticipants.push({ raw: rawId, user: u });
-    }
+    // Resolve all participant identifiers in parallel
+    const resolvedParticipants = await Promise.all(
+      dto.participantUserIds.map(async (rawId) => ({
+        raw: rawId,
+        user: await this.resolveUser(rawId),
+      }))
+    );
 
     if (dto.type === ConversationType.PERSONAL) {
       const target = resolvedParticipants[0];
@@ -117,67 +119,18 @@ export class ConversationsService {
       }
 
       const otherUserId = target.user.id;
-
-      // Check if conversation already exists between these 2 users
-      const existing = await this.prisma.conversation.findFirst({
-        where: {
-          type: 'PERSONAL',
-          AND: [
-            { members: { some: { userId: currentUserId, leftAt: null } } },
-            { members: { some: { userId: otherUserId, leftAt: null } } }
-          ]
-        },
-        include: {
-          members: {
-            include: {
-              user: {
-                select: { id: true, username: true, phoneNumber: true, status: true, trustScore: true }
-              }
-            }
-          }
-        }
-      });
-
-      if (existing) {
-        return existing;
-      }
-
       const allUserIds = [currentUserId, otherUserId];
 
-      return this.prisma.$transaction(async (tx) => {
-        const conv = await tx.conversation.create({
-          data: {
-            type: dto.type,
-            title: dto.title || null
-          }
-        });
-
-        // Add members with valid resolved user IDs
-        for (const userId of allUserIds) {
-          await tx.conversationMember.create({
-            data: {
-              conversationId: conv.id,
-              userId,
-              role: ConversationRole.MEMBER
-            }
-          });
-        }
-
-        // Create conversation event
-        await tx.conversationEvent.create({
-          data: {
-            conversationId: conv.id,
-            eventType: 'CONVERSATION_CREATED',
-            payload: JSON.stringify({
-              type: dto.type,
-              creatorId: currentUserId,
-              participants: allUserIds
-            })
-          }
-        });
-
-        return tx.conversation.findUnique({
-          where: { id: conv.id },
+      // Serialize PERSONAL check-then-create per canonical user pair to prevent duplicate 1-on-1 rooms
+      return withPersonalConvLock(this.redis, currentUserId, otherUserId, async () => {
+        const existing = await this.prisma.conversation.findFirst({
+          where: {
+            type: 'PERSONAL',
+            AND: [
+              { members: { some: { userId: currentUserId, leftAt: null } } },
+              { members: { some: { userId: otherUserId, leftAt: null } } }
+            ]
+          },
           include: {
             members: {
               include: {
@@ -187,6 +140,56 @@ export class ConversationsService {
               }
             }
           }
+        });
+
+        if (existing) {
+          return existing;
+        }
+
+        return this.prisma.$transaction(async (tx) => {
+          const conv = await tx.conversation.create({
+            data: {
+              type: dto.type,
+              title: dto.title || null
+            }
+          });
+
+          // Add members with valid resolved user IDs
+          for (const userId of allUserIds) {
+            await tx.conversationMember.create({
+              data: {
+                conversationId: conv.id,
+                userId,
+                role: ConversationRole.MEMBER
+              }
+            });
+          }
+
+          // Create conversation event
+          await tx.conversationEvent.create({
+            data: {
+              conversationId: conv.id,
+              eventType: 'CONVERSATION_CREATED',
+              payload: JSON.stringify({
+                type: dto.type,
+                creatorId: currentUserId,
+                participants: allUserIds
+              })
+            }
+          });
+
+          return tx.conversation.findUnique({
+            where: { id: conv.id },
+            include: {
+              members: {
+                include: {
+                  user: {
+                    select: { id: true, username: true, phoneNumber: true, status: true, trustScore: true }
+                  }
+                }
+              }
+            }
+          });
         });
       });
     } else {
@@ -210,24 +213,36 @@ export class ConversationsService {
           }
         });
 
-        // Add creator as OWNER
-        await tx.conversationMember.create({
-          data: {
-            conversationId: conv.id,
-            userId: currentUserId,
-            role: ConversationRole.OWNER
-          }
-        });
-
-        // Add other valid members
-        for (const memberId of uniqueMemberIds) {
+        // Bulk-insert creator (OWNER) + all group members in 1 query when createMany is available
+        if (typeof tx.conversationMember.createMany === 'function') {
+          await tx.conversationMember.createMany({
+            data: [
+              { conversationId: conv.id, userId: currentUserId, role: ConversationRole.OWNER },
+              ...uniqueMemberIds.map((memberId) => ({
+                conversationId: conv.id,
+                userId: memberId,
+                role: ConversationRole.MEMBER,
+              })),
+            ],
+            skipDuplicates: true,
+          });
+        } else {
           await tx.conversationMember.create({
             data: {
               conversationId: conv.id,
-              userId: memberId,
-              role: ConversationRole.MEMBER
+              userId: currentUserId,
+              role: ConversationRole.OWNER
             }
           });
+          for (const memberId of uniqueMemberIds) {
+            await tx.conversationMember.create({
+              data: {
+                conversationId: conv.id,
+                userId: memberId,
+                role: ConversationRole.MEMBER
+              }
+            });
+          }
         }
 
         // Create conversation event
@@ -313,6 +328,18 @@ export class ConversationsService {
     }
   }
 
+  private async redisMgetSafe(keys: string[]): Promise<(string | null)[]> {
+    if (keys.length === 0 || !this.redis) return keys.map(() => null);
+    try {
+      if (typeof this.redis.mget === 'function') {
+        return await this.redis.mget(keys);
+      }
+      return await Promise.all(keys.map((k) => this.redis.get(k).catch(() => null)));
+    } catch (_) {
+      return keys.map(() => null);
+    }
+  }
+
   async listUserConversations(userId: string) {
     const convs = await this.prisma.conversation.findMany({
       where: {
@@ -324,7 +351,7 @@ export class ConversationsService {
           where: { leftAt: null },
           include: {
             user: {
-              select: { id: true, username: true, phoneNumber: true, status: true, trustScore: true }
+              select: { id: true, username: true, phoneNumber: true, status: true, trustScore: true, avatarUrl: true }
             }
           }
         },
@@ -335,46 +362,85 @@ export class ConversationsService {
       }
     });
 
-    return Promise.all(
-      convs.map(async (conv) => {
-        const [enrichedMembers, convAvatarUrl, purgedAt] = await Promise.all([
-          Promise.all(
-            conv.members.map(async (m) => {
-              const [avatarUrl, about, onlineRaw] = await Promise.all([
-                this.redis.get(`user:${m.userId}:avatar`),
-                this.redis.get(`user:${m.userId}:about`),
-                this.redis.get(`user:${m.userId}:online`),
-              ]);
-              return {
-                ...m,
-                user: {
-                  ...m.user,
-                  avatarUrl,
-                  about: about ?? 'Available',
-                  isOnline: onlineRaw === '1'
-                }
-              };
-            })
-          ),
-          conv.type === 'GROUP'
-            ? this.redis?.get(`conversation:${conv.id}:avatarUrl`).catch(() => null)
-            : Promise.resolve(null),
-          this.redis?.get(`conversation:${conv.id}:purgedAt`).catch(() => null),
-        ]);
-        const otherMember = conv.type === 'PERSONAL'
-          ? enrichedMembers.find((m) => m.userId !== userId)
-          : null;
-        const convIsOnline = otherMember ? (otherMember.user as any).isOnline === true : false;
+    if (convs.length === 0) {
+      return [];
+    }
 
+    // Collect all unique user & conversation Redis keys and fetch in a single batched MGET
+    const uniqueUserIds = new Set<string>();
+    const groupConvIds: string[] = [];
+    const allConvIds: string[] = [];
+
+    for (const conv of convs) {
+      allConvIds.push(conv.id);
+      if (conv.type === 'GROUP') {
+        groupConvIds.push(conv.id);
+      }
+      for (const m of conv.members) {
+        uniqueUserIds.add(m.userId);
+      }
+    }
+
+    const userIdList = Array.from(uniqueUserIds);
+    const allKeys: string[] = [];
+    const keyIndex = new Map<string, number>();
+    const registerKey = (key: string) => {
+      if (!keyIndex.has(key)) {
+        keyIndex.set(key, allKeys.length);
+        allKeys.push(key);
+      }
+    };
+
+    for (const uid of userIdList) {
+      registerKey(`user:${uid}:avatar`);
+      registerKey(`user:${uid}:about`);
+      registerKey(`user:${uid}:online`);
+    }
+    for (const cid of groupConvIds) {
+      registerKey(`conversation:${cid}:avatarUrl`);
+    }
+    for (const cid of allConvIds) {
+      registerKey(`conversation:${cid}:purgedAt`);
+    }
+
+    const values = await this.redisMgetSafe(allKeys);
+    const getVal = (key: string): string | null => {
+      const idx = keyIndex.get(key);
+      return idx !== undefined ? (values[idx] ?? null) : null;
+    };
+
+    return convs.map((conv) => {
+      const enrichedMembers = conv.members.map((m) => {
+        const avatarUrl = getVal(`user:${m.userId}:avatar`) || (m.user as any).avatarUrl || null;
+        const about = getVal(`user:${m.userId}:about`);
+        const onlineRaw = getVal(`user:${m.userId}:online`);
         return {
-          ...conv,
-          isOnline: convIsOnline,
-          avatarUrl: conv.avatarUrl ?? convAvatarUrl ?? undefined,
-          purgedAt: purgedAt ?? undefined,
-          members: enrichedMembers
+          ...m,
+          user: {
+            ...m.user,
+            avatarUrl,
+            about: about ?? 'Available',
+            isOnline: onlineRaw === '1'
+          }
         };
-      })
-    );
+      });
+
+      const convAvatarUrl = conv.type === 'GROUP' ? getVal(`conversation:${conv.id}:avatarUrl`) : null;
+      const purgedAt = getVal(`conversation:${conv.id}:purgedAt`);
+
+      const otherMember = conv.type === 'PERSONAL'
+        ? enrichedMembers.find((m) => m.userId !== userId)
+        : null;
+      const convIsOnline = otherMember ? (otherMember.user as any).isOnline === true : false;
+
+      return {
+        ...conv,
+        isOnline: convIsOnline,
+        avatarUrl: conv.avatarUrl ?? convAvatarUrl ?? undefined,
+        purgedAt: purgedAt ?? undefined,
+        members: enrichedMembers
+      };
+    });
   }
 
   async getConversation(userId: string, conversationId: string) {
@@ -401,39 +467,60 @@ export class ConversationsService {
       return null;
     }
 
-    const enrichedMembers = await Promise.all(
-      conv.members.map(async (m) => {
-        const [avatarUrl, about, onlineRaw] = await Promise.all([
-          this.redis.get(`user:${m.userId}:avatar`),
-          this.redis.get(`user:${m.userId}:about`),
-          this.redis.get(`user:${m.userId}:online`),
-        ]);
-        return {
-          ...m,
-          user: {
-            ...m.user,
-            avatarUrl,
-            about: about ?? 'Available',
-            isOnline: onlineRaw === '1'
-          }
-        };
-      })
-    );
+    // Single batched Redis MGET for all member profiles + conversation metadata
+    const allKeys: string[] = [];
+    const keyIndex = new Map<string, number>();
+    const registerKey = (key: string) => {
+      if (!keyIndex.has(key)) {
+        keyIndex.set(key, allKeys.length);
+        allKeys.push(key);
+      }
+    };
+
+    for (const m of conv.members) {
+      registerKey(`user:${m.userId}:avatar`);
+      registerKey(`user:${m.userId}:about`);
+      registerKey(`user:${m.userId}:online`);
+    }
+    const metaKeys = [
+      `conversation:${conversationId}:description`,
+      `conversation:${conversationId}:avatarUrl`,
+      `conversation:${conversationId}:permissions`,
+      `conversation:${conversationId}:wallpaperId`,
+      `conversation:${conversationId}:killPinHash`,
+      `conversation:${conversationId}:authorizedWipeUserIds`,
+      `conversation:${conversationId}:purgedAt`,
+    ];
+    for (const k of metaKeys) registerKey(k);
+
+    const vals = await this.redisMgetSafe(allKeys);
+    const getVal = (key: string): string | null => {
+      const idx = keyIndex.get(key);
+      return idx !== undefined ? (vals[idx] ?? null) : null;
+    };
+
+    const enrichedMembers = conv.members.map((m) => ({
+      ...m,
+      user: {
+        ...m.user,
+        avatarUrl: getVal(`user:${m.userId}:avatar`) || (m.user as any).avatarUrl || null,
+        about: getVal(`user:${m.userId}:about`) ?? 'Available',
+        isOnline: getVal(`user:${m.userId}:online`) === '1',
+      }
+    }));
 
     const otherMember = conv.type === 'PERSONAL'
       ? enrichedMembers.find((m) => m.userId !== userId)
       : null;
     const convIsOnline = otherMember ? (otherMember.user as any).isOnline === true : false;
 
-    const [description, avatarUrl, permissionsStr, wallpaperId, killPinHash, authWipeStr, purgedAt] = await Promise.all([
-      this.redis?.get(`conversation:${conversationId}:description`).catch(() => null),
-      this.redis?.get(`conversation:${conversationId}:avatarUrl`).catch(() => null),
-      this.redis?.get(`conversation:${conversationId}:permissions`).catch(() => null),
-      this.redis?.get(`conversation:${conversationId}:wallpaperId`).catch(() => null),
-      this.redis?.get(`conversation:${conversationId}:killPinHash`).catch(() => null),
-      this.redis?.get(`conversation:${conversationId}:authorizedWipeUserIds`).catch(() => null),
-      this.redis?.get(`conversation:${conversationId}:purgedAt`).catch(() => null)
-    ]);
+    const description = getVal(metaKeys[0]);
+    const avatarUrl = getVal(metaKeys[1]);
+    const permissionsStr = getVal(metaKeys[2]);
+    const wallpaperId = getVal(metaKeys[3]);
+    const killPinHash = getVal(metaKeys[4]);
+    const authWipeStr = getVal(metaKeys[5]);
+    const purgedAt = getVal(metaKeys[6]);
 
     let permissions: any = undefined;
     if (permissionsStr) {
@@ -511,6 +598,7 @@ export class ConversationsService {
         }
       });
 
+      this.invalidateConversationMembersCache(conversationId);
       return { success: true };
     });
   }
@@ -523,7 +611,7 @@ export class ConversationsService {
       throw new NotFoundException('Not a member');
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    await this.prisma.$transaction(async (tx) => {
       if (member.role === 'OWNER') {
         const otherActiveMembers = await tx.conversationMember.findMany({
           where: { conversationId, userId: { not: userId }, leftAt: null },
@@ -565,9 +653,9 @@ export class ConversationsService {
           payload: JSON.stringify({ userId })
         }
       });
-
-      return { success: true };
     });
+
+    this.invalidateConversationMembersCache(conversationId);
 
     try {
       const activeMembers = await this.prisma.conversationMember.findMany({
@@ -839,6 +927,7 @@ export class ConversationsService {
       })
     ]);
 
+    this.invalidateConversationMembersCache(conversationId);
     return { success: true };
   }
 
@@ -948,19 +1037,31 @@ export class ConversationsService {
           }
         }
       }
+      if (convTyping.size === 0) {
+        this.typingMap.delete(effectiveConversationId);
+      }
     }
 
-    const purgedAt = await this.redis?.get(`conversation:${effectiveConversationId}:purgedAt`).catch(() => null);
-
-    const convInfo = await this.prisma.conversation.findUnique({
-      where: { id: effectiveConversationId },
-      include: {
-        members: {
-          where: { leftAt: null },
-          select: { userId: true, role: true }
+    const [convInfo, metaVals] = await Promise.all([
+      this.prisma.conversation.findUnique({
+        where: { id: effectiveConversationId },
+        include: {
+          members: {
+            where: { leftAt: null },
+            select: { userId: true, role: true }
+          }
         }
-      }
-    });
+      }),
+      this.redisMgetSafe([
+        `conversation:${effectiveConversationId}:purgedAt`,
+        `conversation:${effectiveConversationId}:avatarUrl`,
+        `conversation:${effectiveConversationId}:description`,
+      ]),
+    ]);
+
+    const purgedAt = metaVals[0];
+    const convAvatarUrl = metaVals[1];
+    const convDesc = metaVals[2];
 
     let peerOnline = false;
     let otherUserId: string | undefined;
@@ -975,14 +1076,12 @@ export class ConversationsService {
 
     let groupInfo: any = undefined;
     if (convInfo?.type === 'GROUP') {
-      const convAvatarUrl = await this.redis?.get(`conversation:${effectiveConversationId}:avatarUrl`).catch(() => null);
-      const convDesc = await this.redis?.get(`conversation:${effectiveConversationId}:description`).catch(() => null);
       const isMember = convInfo.members.some((m) => m.userId === userId);
       const currentRole = convInfo.members.find((m) => m.userId === userId)?.role;
       groupInfo = {
         title: convInfo.title,
-        description: convDesc ?? undefined,
-        avatarUrl: convAvatarUrl ?? undefined,
+        description: convDesc ?? convInfo.description ?? undefined,
+        avatarUrl: convAvatarUrl ?? convInfo.avatarUrl ?? undefined,
         memberCount: convInfo.members.length,
         isMember,
         role: currentRole
@@ -1004,42 +1103,88 @@ export class ConversationsService {
 
   private readonly typingMap = new Map<string, Map<string, { timestamp: number; username?: string }>>();
 
-  async setTyping(userId: string, conversationId: string, isTyping: boolean) {
-    const member = await this.prisma.conversationMember.findFirst({
-      where: { conversationId, userId, leftAt: null },
-      include: { user: { select: { username: true } } }
+  private invalidateConversationMembersCache(conversationId: string) {
+    if (typeof this.redis?.del === 'function') {
+      this.redis.del(`conv:members:${conversationId}`).catch(() => {});
+    }
+  }
+
+  private async getCachedActiveMembers(
+    conversationId: string
+  ): Promise<Array<{ userId: string; username?: string }>> {
+    const cacheKey = `conv:members:${conversationId}`;
+    if (this.redis) {
+      try {
+        const cached = await this.redis.get(cacheKey);
+        if (cached) {
+          const parsed = JSON.parse(cached);
+          if (Array.isArray(parsed)) return parsed;
+        }
+      } catch (_) {}
+    }
+
+    const members = await this.prisma.conversationMember.findMany({
+      where: { conversationId, leftAt: null },
+      select: {
+        userId: true,
+        user: { select: { username: true } },
+      },
     });
+    const normalized = members.map((m) => ({
+      userId: m.userId,
+      username: m.user?.username,
+    }));
+
+    if (this.redis) {
+      this.redis.set(cacheKey, JSON.stringify(normalized), 'EX', 60).catch(() => {});
+    }
+    return normalized;
+  }
+
+  async setTyping(userId: string, conversationId: string, isTyping: boolean) {
+    const members = await this.getCachedActiveMembers(conversationId);
+    const member = members.find((m) => m.userId === userId);
     if (!member) {
       throw new ForbiddenException('Not a member of this conversation');
     }
 
-    if (!this.typingMap.has(conversationId)) {
-      this.typingMap.set(conversationId, new Map());
-    }
-    const convTyping = this.typingMap.get(conversationId)!;
-
     if (isTyping) {
-      convTyping.set(userId, { timestamp: Date.now(), username: member.user?.username });
+      if (!this.typingMap.has(conversationId)) {
+        // Bound map size to prevent unbounded memory growth
+        if (this.typingMap.size >= 1000) {
+          const oldestKey = this.typingMap.keys().next().value;
+          if (oldestKey) this.typingMap.delete(oldestKey);
+        }
+        this.typingMap.set(conversationId, new Map());
+      }
+      this.typingMap.get(conversationId)!.set(userId, {
+        timestamp: Date.now(),
+        username: member.username,
+      });
     } else {
-      convTyping.delete(userId);
+      const convTyping = this.typingMap.get(conversationId);
+      if (convTyping) {
+        convTyping.delete(userId);
+        if (convTyping.size === 0) {
+          this.typingMap.delete(conversationId);
+        }
+      }
     }
 
     try {
       const publisher = this.redis.getClient();
       if (publisher) {
-        const otherMembers = await this.prisma.conversationMember.findMany({
-          where: { conversationId, leftAt: null, userId: { not: userId } },
-          select: { userId: true }
-        });
         const payload = JSON.stringify({
           type: 'TYPING',
           conversationId,
           userId,
-          username: member.user?.username,
+          username: member.username,
           isTyping
         });
-        for (const m of otherMembers) {
-          publisher.publish(`user:${m.userId}`, payload).catch(() => {});
+        for (const m of members) {
+          if (m.userId !== userId) {
+            publisher.publish(`user:${m.userId}`, payload).catch(() => {});
+          }
         }
       }
     } catch (_) {}
@@ -1067,6 +1212,7 @@ export class ConversationsService {
       where: { id: conversationId }
     });
 
+    this.invalidateConversationMembersCache(conversationId);
     return { success: true };
   }
 
@@ -1292,6 +1438,7 @@ export class ConversationsService {
         ]);
       } catch (_) {}
     }
+    this.invalidateConversationMembersCache(conversationId);
 
     // 4. Cascade delete database records (messages, members, events, and conversation itself)
     await this.prisma.$transaction(async (tx) => {

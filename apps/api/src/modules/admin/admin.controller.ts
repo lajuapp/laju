@@ -22,6 +22,7 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { Request, Response } from 'express';
 import { AdminService } from './admin.service';
 import { SeaweedFsService } from '../../infrastructure/seaweedfs/seaweedfs.service';
+import { pipeStreamSafely } from '../../common/utils/safe-stream';
 import {
   AdminLoginDto,
   AdminPasswordLoginDto,
@@ -533,13 +534,15 @@ export class AdminController {
               'Access-Control-Allow-Origin': '*',
               'Cross-Origin-Resource-Policy': 'cross-origin',
             });
-            return stream.pipe(res);
+            pipeStreamSafely(stream, res, this.logger, safeBlobId);
+            return;
           }
 
           res.setHeader('Content-Type', mime);
           res.setHeader('Content-Length', fileSize);
           const stream = fs.createReadStream(localFilePath);
-          return stream.pipe(res);
+          pipeStreamSafely(stream, res, this.logger, safeBlobId);
+          return;
         } catch (err: any) {
           this.logger.error(`Error reading local file: ${err.message}`);
         }
@@ -949,7 +952,8 @@ export class AdminController {
         res.setHeader('Content-Type', 'application/vnd.android.package-archive');
         res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
         res.setHeader('Cache-Control', 'no-cache');
-        return fs.createReadStream(targetPath).pipe(res);
+        pipeStreamSafely(fs.createReadStream(targetPath), res, this.logger, filename);
+        return;
       }
     }
 

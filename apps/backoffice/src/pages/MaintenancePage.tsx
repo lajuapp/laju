@@ -459,7 +459,9 @@ export function MaintenancePage() {
               </div>
               <p className="text-[11px] text-amber-800 mt-0.5 leading-relaxed">
                 Purge all regular client tester accounts, device sessions, and Signal cryptokeys.
-                <strong className="ml-1 text-neutral-900">Admin accounts will not be deleted.</strong>
+                <strong className="ml-1 text-neutral-900">
+                  Admin accounts &amp; Play Store Review accounts (playstore_reviewer, laju_support) are protected and will not be deleted.
+                </strong>
               </p>
             </div>
           </label>
@@ -583,7 +585,11 @@ export function MaintenancePage() {
               {resetUserStatuses && <li>Delete all user stories</li>}
               {resetCalls && <li>Delete all call history logs</li>}
               {resetUserAccountStatuses && <li>Reset all user account statuses to ACTIVE</li>}
-              {wipeAllUsers && <li className="text-rose-600 font-bold">Wipe all test user accounts and devices</li>}
+              {wipeAllUsers && (
+                <li className="text-rose-600 font-bold">
+                  Wipe all non-protected user accounts &amp; devices (keeps <span className="font-mono">playstore_reviewer</span> &amp; <span className="font-mono">laju_support</span>)
+                </li>
+              )}
               {reseedDefaults && <li className="text-emerald-700 font-medium">Synchronize / reseed default data</li>}
               {deleteWallpapers && <li className="text-rose-600 font-bold">Delete all chat wallpapers</li>}
               {deleteStickers && <li className="text-rose-600 font-bold">Delete all sticker packs</li>}

@@ -327,22 +327,10 @@ export class AdminService {
       this.prisma.user.count({ where: { createdAt: { gte: thirtyDaysAgo } } }),
       // Messages Today
       this.prisma.message.count({ where: { createdAt: { gte: todayStart } } }),
-      // Distinct active users
-      this.prisma.device.findMany({
-        where: { lastSeenAt: { gte: twentyFourHoursAgo } },
-        select: { userId: true },
-        distinct: ['userId']
-      }),
-      this.prisma.device.findMany({
-        where: { lastSeenAt: { gte: sevenDaysAgo } },
-        select: { userId: true },
-        distinct: ['userId']
-      }),
-      this.prisma.device.findMany({
-        where: { lastSeenAt: { gte: thirtyDaysAgo } },
-        select: { userId: true },
-        distinct: ['userId']
-      }),
+      // Distinct active users (SQL COUNT(DISTINCT) instead of loading all rows into RAM)
+      this.countDistinctActiveUsers(twentyFourHoursAgo),
+      this.countDistinctActiveUsers(sevenDaysAgo),
+      this.countDistinctActiveUsers(thirtyDaysAgo),
       // Trust and Safety
       (this.prisma as any).userReport.count({ where: { status: 'PENDING' } }),
       (this.prisma as any).userReport.count(),
@@ -351,15 +339,9 @@ export class AdminService {
       // Calls
       this.prisma.call.count({ where: { startedAt: { gte: todayStart } } }),
       this.prisma.call.count(),
-      // Time series data
-      this.prisma.user.findMany({
-        where: { createdAt: { gte: fourteenDaysAgo } },
-        select: { createdAt: true }
-      }),
-      this.prisma.message.findMany({
-        where: { createdAt: { gte: sevenDaysAgo } },
-        select: { createdAt: true }
-      }),
+      // Time series data aggregated in PostgreSQL (returns <= 14 rows instead of 100k+ rows)
+      this.getDailyCounts('users', fourteenDaysAgo),
+      this.getDailyCounts('messages', sevenDaysAgo),
       // Distributions
       (this.prisma.device as any).groupBy({
         by: ['platform'],
@@ -377,9 +359,9 @@ export class AdminService {
       })
     ]);
 
-    const dau = Math.max(dauDevices.length, onlineDevicesCount);
-    const wau = Math.max(wauDevices.length, dau);
-    const mau = Math.max(mauDevices.length, wau);
+    const dau = Math.max(typeof dauDevices === 'number' ? dauDevices : (dauDevices as any).length, onlineDevicesCount);
+    const wau = Math.max(typeof wauDevices === 'number' ? wauDevices : (wauDevices as any).length, dau);
+    const mau = Math.max(typeof mauDevices === 'number' ? mauDevices : (mauDevices as any).length, wau);
     const stickinessRatio = mau > 0 ? Math.round((dau / mau) * 100) : (totalUsers > 0 ? Math.round((dau / totalUsers) * 100) : 0);
 
     let userGrowthRatePercent = 0;
@@ -400,9 +382,8 @@ export class AdminService {
     const dailyRegistrations: { date: string; label: string; count: number }[] = [];
     for (let i = 13; i >= 0; i--) {
       const d = new Date(todayStart.getTime() - i * 24 * 60 * 60 * 1000);
-      const nextD = new Date(d.getTime() + 24 * 60 * 60 * 1000);
       const dateStr = d.toISOString().split('T')[0];
-      const count = recentUsers14d.filter(u => u.createdAt >= d && u.createdAt < nextD).length;
+      const count = recentUsers14d instanceof Map ? (recentUsers14d.get(dateStr) ?? 0) : 0;
       dailyRegistrations.push({
         date: dateStr,
         label: d.toLocaleDateString('id-ID', { day: 'numeric', month: 'short' }),
@@ -414,9 +395,8 @@ export class AdminService {
     const dailyMessages: { date: string; label: string; count: number }[] = [];
     for (let i = 6; i >= 0; i--) {
       const d = new Date(todayStart.getTime() - i * 24 * 60 * 60 * 1000);
-      const nextD = new Date(d.getTime() + 24 * 60 * 60 * 1000);
       const dateStr = d.toISOString().split('T')[0];
-      const count = recentMessages7d.filter(m => m.createdAt >= d && m.createdAt < nextD).length;
+      const count = recentMessages7d instanceof Map ? (recentMessages7d.get(dateStr) ?? 0) : 0;
       dailyMessages.push({
         date: dateStr,
         label: d.toLocaleDateString('id-ID', { day: 'numeric', month: 'short' }),
@@ -565,11 +545,7 @@ export class AdminService {
       this.prisma.user.count({ where: { createdAt: { gte: todayStart } } }),
       this.prisma.user.count({ where: { createdAt: { gte: sevenDaysAgo } } }),
       this.prisma.user.count({ where: { createdAt: { gte: thirtyDaysAgo } } }),
-      this.prisma.device.findMany({
-        where: { lastSeenAt: { gte: twentyFourHoursAgo } },
-        select: { userId: true },
-        distinct: ['userId']
-      }).then(list => list.length).catch(() => 0),
+      this.countDistinctActiveUsers(twentyFourHoursAgo),
       this.prisma.device.groupBy({
         by: ['deviceModel'],
         _count: { id: true },
@@ -591,14 +567,8 @@ export class AdminService {
         orderBy: { _count: { id: 'desc' } },
         take: 8
       }).catch(() => []),
-      (this.prisma as any).downloadAnalyticsEvent?.findMany({
-        where: { createdAt: { gte: fourteenDaysAgo } },
-        select: { createdAt: true, source: true, os: true, browser: true }
-      }).catch(() => []) ?? Promise.resolve([]),
-      this.prisma.user.findMany({
-        where: { createdAt: { gte: fourteenDaysAgo } },
-        select: { createdAt: true }
-      }).catch(() => []),
+      this.getDailyCounts('download_analytics_events', fourteenDaysAgo),
+      this.getDailyCounts('users', fourteenDaysAgo),
       (this.prisma as any).downloadAnalyticsEvent?.groupBy({
         by: ['source'],
         _count: { id: true },
@@ -610,10 +580,9 @@ export class AdminService {
     const trend: { date: string; label: string; downloads: number; registrations: number }[] = [];
     for (let i = 13; i >= 0; i--) {
       const d = new Date(todayStart.getTime() - i * 24 * 60 * 60 * 1000);
-      const nextD = new Date(d.getTime() + 24 * 60 * 60 * 1000);
       const dateStr = d.toISOString().split('T')[0];
-      const dlCount = (recentDownloads14d || []).filter((item: any) => item.createdAt >= d && item.createdAt < nextD).length;
-      const regCount = (recentUsers14d || []).filter((item: any) => item.createdAt >= d && item.createdAt < nextD).length;
+      const dlCount = recentDownloads14d instanceof Map ? (recentDownloads14d.get(dateStr) ?? 0) : 0;
+      const regCount = recentUsers14d instanceof Map ? (recentUsers14d.get(dateStr) ?? 0) : 0;
       trend.push({
         date: dateStr,
         label: d.toLocaleDateString('id-ID', { day: 'numeric', month: 'short' }),
@@ -694,8 +663,64 @@ export class AdminService {
     };
   }
 
+  private async countDistinctActiveUsers(since: Date): Promise<number> {
+    try {
+      if (typeof (this.prisma as any).$queryRaw === 'function') {
+        const rows = await (this.prisma as any).$queryRaw<Array<{ cnt: number | bigint }>>`
+          SELECT COUNT(DISTINCT user_id)::int AS cnt FROM devices WHERE last_seen_at >= ${since}
+        `;
+        return Number(rows?.[0]?.cnt ?? 0);
+      }
+      const list = await this.prisma.device.findMany({
+        where: { lastSeenAt: { gte: since } },
+        select: { userId: true },
+        distinct: ['userId'],
+      });
+      return list.length;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  private async getDailyCounts(
+    table: 'users' | 'messages' | 'download_analytics_events',
+    since: Date
+  ): Promise<Map<string, number>> {
+    const map = new Map<string, number>();
+    try {
+      if (typeof (this.prisma as any).$queryRawUnsafe === 'function') {
+        const rows = await (this.prisma as any).$queryRawUnsafe(
+          `SELECT TO_CHAR(DATE_TRUNC('day', created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS day, COUNT(*)::int AS cnt FROM "${table}" WHERE created_at >= $1 GROUP BY 1`,
+          since
+        );
+        if (Array.isArray(rows)) {
+          for (const row of rows) {
+            if (row?.day) {
+              map.set(String(row.day), Number(row.cnt ?? 0));
+            }
+          }
+        }
+      }
+    } catch (_) {}
+    return map;
+  }
+
+  private async invalidateAuthCacheForUser(userId: string) {
+    if (typeof this.redisService?.del !== 'function') return;
+    try {
+      const devices = await this.prisma.device.findMany({
+        where: { userId },
+        select: { id: true },
+      });
+      const keys = [`auth:ok:${userId}:nodev`, ...devices.map((d) => `auth:ok:${userId}:${d.id}`)];
+      await Promise.all(keys.map((k) => this.redisService!.del(k).catch(() => {})));
+    } catch (_) {}
+  }
+
   async listUsers() {
     return this.prisma.user.findMany({
+      orderBy: { createdAt: 'desc' },
+      take: 500,
       select: {
         id: true,
         username: true,
@@ -713,7 +738,8 @@ export class AdminService {
   async listDeletedAccounts() {
     const events = await this.prisma.adminAuditEvent.findMany({
       where: { action: 'ACCOUNT_DELETED' },
-      orderBy: { createdAt: 'desc' }
+      orderBy: { createdAt: 'desc' },
+      take: 200
     });
     return events.map((e) => {
       let parsed: any = {};
@@ -733,7 +759,7 @@ export class AdminService {
   }
 
   async suspendUser(userId: string, reason?: string) {
-    return this.prisma.$transaction([
+    const result = await this.prisma.$transaction([
       this.prisma.user.update({
         where: { id: userId },
         data: {
@@ -746,6 +772,8 @@ export class AdminService {
         where: { userId }
       })
     ]);
+    await this.invalidateAuthCacheForUser(userId);
+    return result;
   }
 
   async restoreUser(userId: string) {
@@ -765,7 +793,8 @@ export class AdminService {
       include: {
         user: { select: { id: true, username: true } }
       },
-      orderBy: { lastSeenAt: 'desc' }
+      orderBy: { lastSeenAt: 'desc' },
+      take: 500
     });
 
     return devices.map((d) => {
@@ -778,7 +807,11 @@ export class AdminService {
   }
 
   async revokeDevice(deviceId: string) {
-    return this.prisma.$transaction([
+    const existing = await this.prisma.device.findUnique({
+      where: { id: deviceId },
+      select: { userId: true },
+    });
+    const result = await this.prisma.$transaction([
       this.prisma.device.update({
         where: { id: deviceId },
         data: { status: 'INACTIVE' }
@@ -787,10 +820,16 @@ export class AdminService {
         where: { deviceId }
       })
     ]);
+    if (existing?.userId && typeof this.redisService?.del === 'function') {
+      await this.redisService.del(`auth:ok:${existing.userId}:${deviceId}`).catch(() => {});
+    }
+    return result;
   }
 
   async listConversations() {
     return this.prisma.conversation.findMany({
+      orderBy: { updatedAt: 'desc' },
+      take: 200,
       include: {
         members: {
           include: { user: { select: { id: true, username: true } } }
@@ -803,6 +842,8 @@ export class AdminService {
   async listGroups() {
     return this.prisma.conversation.findMany({
       where: { type: 'GROUP' },
+      orderBy: { updatedAt: 'desc' },
+      take: 200,
       include: {
         members: {
           include: { user: { select: { id: true, username: true } } }
@@ -896,9 +937,10 @@ export class AdminService {
       );
     }
 
-    return this.prisma.message.findMany({
+    const msgs = await this.prisma.message.findMany({
       where: { conversationId },
-      orderBy: { sequence: 'asc' },
+      orderBy: { sequence: 'desc' },
+      take: 500,
       select: {
         id: true,
         sequence: true,
@@ -911,13 +953,15 @@ export class AdminService {
         createdAt: true
       }
     });
+    return msgs.reverse();
   }
 
   async getLocationTrails() {
     return this.prisma.location.findMany({
       where: { expiresAt: { gt: new Date() } },
       include: { user: { select: { id: true, username: true } } },
-      orderBy: { createdAt: 'desc' }
+      orderBy: { createdAt: 'desc' },
+      take: 500
     });
   }
 
@@ -1342,64 +1386,87 @@ export class AdminService {
   // System Announcements & Push Broadcast
   async listAnnouncements() {
     const announcements = await this.prisma.systemAnnouncement.findMany({
-      orderBy: { createdAt: 'desc' }
+      orderBy: { createdAt: 'desc' },
+      take: 100
     });
 
-    if (!this.redisService) return announcements;
+    if (!this.redisService || announcements.length === 0) return announcements;
 
-    return Promise.all(
-      announcements.map(async (a) => {
-        let meta: any = {};
-        let target: any = { targetType: 'ALL' };
-        let viewsCount = 0;
+    const kvKeys = announcements.flatMap((a) => [
+      `announcement:${a.id}:meta`,
+      `announcement:${a.id}:target`,
+    ]);
+    let kvVals: (string | null)[] = [];
+    try {
+      if (typeof this.redisService.mget === 'function') {
+        kvVals = await this.redisService.mget(kvKeys);
+      } else {
+        kvVals = await Promise.all(kvKeys.map((k) => this.redisService!.get(k).catch(() => null)));
+      }
+    } catch (_) {}
 
-        try {
-          const metaStr = await this.redisService!.get(`announcement:${a.id}:meta`);
-          if (metaStr) meta = JSON.parse(metaStr);
-        } catch (_) {}
+    let viewCounts: number[] = announcements.map(() => 0);
+    try {
+      const client = this.redisService.getClient();
+      if (client && typeof client.pipeline === 'function') {
+        const pipe = client.pipeline();
+        for (const a of announcements) {
+          pipe.scard(`announcement:${a.id}:views`);
+        }
+        const results = await pipe.exec();
+        if (Array.isArray(results)) {
+          viewCounts = results.map(([, val]) => Number(val ?? 0));
+        }
+      }
+    } catch (_) {}
 
-        try {
-          const targetMeta = await this.redisService!.get(`announcement:${a.id}:target`);
-          if (targetMeta) target = JSON.parse(targetMeta);
-        } catch (_) {}
-
-        try {
-          viewsCount = await this.redisService!.getClient().scard(`announcement:${a.id}:views`);
-        } catch (_) {}
-
-        return { ...a, ...meta, ...target, viewsCount };
-      })
-    );
+    return announcements.map((a, i) => {
+      let meta: any = {};
+      let target: any = { targetType: 'ALL' };
+      const metaStr = kvVals[i * 2];
+      const targetStr = kvVals[i * 2 + 1];
+      if (metaStr) {
+        try { meta = JSON.parse(metaStr); } catch (_) {}
+      }
+      if (targetStr) {
+        try { target = JSON.parse(targetStr); } catch (_) {}
+      }
+      return { ...a, ...meta, ...target, viewsCount: viewCounts[i] ?? 0 };
+    });
   }
 
   async getActiveAnnouncements(userId?: string) {
     const announcements = await this.prisma.systemAnnouncement.findMany({
       where: { isActive: true },
-      orderBy: { createdAt: 'desc' }
+      orderBy: { createdAt: 'desc' },
+      take: 50
     });
 
-    if (!userId || !this.redisService) {
+    if (!userId || !this.redisService || announcements.length === 0) {
       return announcements;
     }
 
-    const filtered = await Promise.all(
-      announcements.map(async (a) => {
-        try {
-          const targetMeta = await this.redisService!.get(`announcement:${a.id}:target`);
-          if (targetMeta) {
-            const parsed = JSON.parse(targetMeta);
-            if (parsed.targetType === 'ALL') return a;
-            if (Array.isArray(parsed.targetUserIds) && parsed.targetUserIds.includes(userId)) {
-              return a;
-            }
-            return null;
-          }
-        } catch (_) {}
-        return a;
-      })
-    );
+    const keys = announcements.map((a) => `announcement:${a.id}:target`);
+    let targetVals: (string | null)[] = [];
+    try {
+      if (typeof this.redisService.mget === 'function') {
+        targetVals = await this.redisService.mget(keys);
+      } else {
+        targetVals = await Promise.all(keys.map((k) => this.redisService!.get(k).catch(() => null)));
+      }
+    } catch (_) {}
 
-    return filtered.filter(Boolean);
+    return announcements.filter((a, idx) => {
+      const targetMeta = targetVals[idx];
+      if (!targetMeta) return true;
+      try {
+        const parsed = JSON.parse(targetMeta);
+        if (parsed.targetType === 'ALL') return true;
+        return Array.isArray(parsed.targetUserIds) && parsed.targetUserIds.includes(userId);
+      } catch (_) {
+        return true;
+      }
+    });
   }
 
   async createAnnouncement(dto: CreateAnnouncementDto) {
@@ -1433,7 +1500,39 @@ export class AdminService {
     }
 
     const targetType = (dto.targetType || 'ALL').toUpperCase();
-    let matchedUsers: any[] = [];
+    const announcementEventJson = JSON.stringify({
+      type: 'SYSTEM_ANNOUNCEMENT',
+      id: announcement.id,
+      title: announcement.title,
+      content: announcement.content,
+      announcementType: announcement.type,
+      targetType,
+      createdAt: announcement.createdAt
+    });
+
+    let totalRecipients = 0;
+    let pushDeliveredCount = 0;
+
+    const dispatchTokenBatch = async (tokens: string[]) => {
+      if (!this.gotifyService || tokens.length === 0) return 0;
+      let sent = 0;
+      const CHUNK = 10;
+      for (let i = 0; i < tokens.length; i += CHUNK) {
+        const chunk = tokens.slice(i, i + CHUNK);
+        const results = await Promise.allSettled(
+          chunk.map((tok) =>
+            this.gotifyService!.sendPushNotification({
+              targetToken: tok,
+              title: `[Pengumuman] ${announcement.title}`,
+              message: announcement.content,
+              priority: 6
+            })
+          )
+        );
+        sent += results.filter((r) => r.status === 'fulfilled' && r.value).length;
+      }
+      return sent;
+    };
 
     if (targetType === 'SPECIFIC' || targetType === 'BULK') {
       const rawIdentifiers = dto.targetUserIds || [];
@@ -1454,141 +1553,135 @@ export class AdminService {
         }
       }
 
-      if (cleanIdentifiers.length > 0) {
-        matchedUsers = await this.prisma.user.findMany({
-          where: {
-            status: 'ACTIVE',
-            OR: [
-              { id: { in: cleanIdentifiers } },
-              { username: { in: cleanIdentifiers, mode: 'insensitive' } },
-              { phoneNumber: { in: cleanIdentifiers } }
-            ]
-          },
-          include: {
-            devices: {
-              where: { status: 'ACTIVE' },
-              include: { pushDevices: true }
+      const matchedUsers =
+        cleanIdentifiers.length > 0
+          ? await this.prisma.user.findMany({
+              where: {
+                status: 'ACTIVE',
+                OR: [
+                  { id: { in: cleanIdentifiers } },
+                  { username: { in: cleanIdentifiers, mode: 'insensitive' } },
+                  { phoneNumber: { in: cleanIdentifiers } }
+                ]
+              },
+              select: {
+                id: true,
+                devices: {
+                  where: { status: 'ACTIVE' },
+                  select: {
+                    pushToken: true,
+                    pushDevices: { select: { clientToken: true } }
+                  }
+                }
+              }
+            })
+          : [];
+
+      const targetUserIds = matchedUsers.map((u) => u.id);
+      totalRecipients = matchedUsers.length;
+
+      if (this.redisService) {
+        await this.redisService
+          .set(
+            `announcement:${announcement.id}:target`,
+            JSON.stringify({ targetType, targetUserIds, totalRecipients })
+          )
+          .catch(() => {});
+      }
+
+      if (dto.isActive !== false) {
+        const uniqueTokens = new Set<string>();
+        const redisClient = this.redisService?.getClient();
+        for (const user of matchedUsers) {
+          redisClient?.publish(`user:${user.id}`, announcementEventJson).catch(() => {});
+          for (const dev of user.devices || []) {
+            for (const pd of dev.pushDevices || []) {
+              if (pd.clientToken) uniqueTokens.add(pd.clientToken);
             }
+            if (dev.pushToken) uniqueTokens.add(dev.pushToken);
           }
-        });
+        }
+        pushDeliveredCount = await dispatchTokenBatch(Array.from(uniqueTokens));
       }
     } else {
-      // ALL
-      matchedUsers = await this.prisma.user.findMany({
-        where: { status: 'ACTIVE' },
-        include: {
-          devices: {
-            where: { status: 'ACTIVE' },
-            include: { pushDevices: true }
-          }
-        }
-      });
-    }
+      // ALL: avoid loading all users into RAM or storing huge UUID arrays in Redis
+      totalRecipients = await this.prisma.user.count({ where: { status: 'ACTIVE' } });
 
-    const targetUserIds = matchedUsers.map((u) => u.id);
-
-    // Save targeting metadata in Redis
-    if (this.redisService) {
-      try {
-        await this.redisService.set(
-          `announcement:${announcement.id}:target`,
-          JSON.stringify({
-            targetType,
-            targetUserIds,
-            totalRecipients: matchedUsers.length
-          })
-        );
-      } catch (_) {}
-    }
-
-    // Broadcast Push Notification if active
-    let pushDeliveredCount = 0;
-    if (dto.isActive !== false) {
-      for (const user of matchedUsers) {
-        // Publish to user Redis real-time channel
-        if (this.redisService) {
-          try {
-            await this.redisService.getClient().publish(
-              `user:${user.id}`,
-              JSON.stringify({
-                type: 'SYSTEM_ANNOUNCEMENT',
-                id: announcement.id,
-                title: announcement.title,
-                content: announcement.content,
-                announcementType: announcement.type,
-                targetType,
-                createdAt: announcement.createdAt
-              })
-            );
-          } catch (_) {}
-        }
-
-        // Send Gotify/FCM push to each device
-        if (this.gotifyService && user.devices) {
-          for (const dev of user.devices) {
-            const tokens: string[] = [];
-            if (dev.pushDevices) {
-              for (const pd of dev.pushDevices) {
-                if (pd.clientToken) tokens.push(pd.clientToken);
-              }
-            }
-            if (dev.pushToken && !tokens.includes(dev.pushToken)) {
-              tokens.push(dev.pushToken);
-            }
-
-            if (tokens.length === 0) {
-              await this.gotifyService.sendPushNotification({
-                title: `[Pengumuman] ${announcement.title}`,
-                message: announcement.content,
-                priority: 6
-              }).catch(() => {});
-              pushDeliveredCount++;
-            } else {
-              for (const tok of tokens) {
-                await this.gotifyService.sendPushNotification({
-                  targetToken: tok,
-                  title: `[Pengumuman] ${announcement.title}`,
-                  message: announcement.content,
-                  priority: 6
-                }).catch(() => {});
-                pushDeliveredCount++;
-              }
-            }
-          }
-        }
+      if (this.redisService) {
+        await this.redisService
+          .set(
+            `announcement:${announcement.id}:target`,
+            JSON.stringify({ targetType: 'ALL', totalRecipients })
+          )
+          .catch(() => {});
       }
 
-      // If targetType is ALL, also publish to global Gotify app stream & global Redis channel
-      if (targetType === 'ALL') {
-        if (this.gotifyService) {
-          await this.gotifyService.sendPushNotification({
-            title: `[Pengumuman] ${announcement.title}`,
-            message: announcement.content,
-            priority: 6
-          }).catch(() => {});
-        }
+      if (dto.isActive !== false) {
+        // 1. Instant global Redis + single global Gotify broadcast
         if (this.redisService) {
-          try {
-            await this.redisService.getClient().publish(
-              'announcements:global',
-              JSON.stringify({
-                type: 'SYSTEM_ANNOUNCEMENT',
-                id: announcement.id,
-                title: announcement.title,
-                content: announcement.content,
-                announcementType: announcement.type,
-                createdAt: announcement.createdAt
-              })
-            );
-          } catch (_) {}
+          this.redisService.getClient().publish('announcements:global', announcementEventJson).catch(() => {});
         }
+        if (this.gotifyService) {
+          await this.gotifyService
+            .sendPushNotification({
+              title: `[Pengumuman] ${announcement.title}`,
+              message: announcement.content,
+              priority: 6
+            })
+            .catch(() => {});
+          pushDeliveredCount = 1;
+        }
+
+        // 2. Non-blocking cursor-paginated fan-out to user:<id> & device tokens (constant memory)
+        setImmediate(async () => {
+          try {
+            const PAGE_SIZE = 200;
+            let cursorId: string | undefined;
+            const redisClient = this.redisService?.getClient();
+
+            while (true) {
+              const batch = await this.prisma.user.findMany({
+                where: { status: 'ACTIVE' },
+                orderBy: { id: 'asc' },
+                take: PAGE_SIZE,
+                ...(cursorId ? { cursor: { id: cursorId }, skip: 1 } : {}),
+                select: {
+                  id: true,
+                  devices: {
+                    where: { status: 'ACTIVE' },
+                    select: {
+                      pushToken: true,
+                      pushDevices: { select: { clientToken: true } }
+                    }
+                  }
+                }
+              });
+              if (batch.length === 0) break;
+
+              const batchTokens = new Set<string>();
+              for (const user of batch) {
+                redisClient?.publish(`user:${user.id}`, announcementEventJson).catch(() => {});
+                for (const dev of user.devices || []) {
+                  for (const pd of dev.pushDevices || []) {
+                    if (pd.clientToken) batchTokens.add(pd.clientToken);
+                  }
+                  if (dev.pushToken) batchTokens.add(dev.pushToken);
+                }
+              }
+
+              await dispatchTokenBatch(Array.from(batchTokens));
+              cursorId = batch[batch.length - 1].id;
+              if (batch.length < PAGE_SIZE) break;
+            }
+          } catch (_) {}
+        });
       }
     }
 
     return {
       ...announcement,
       targetType,
-      targetUserCount: matchedUsers.length,
+      targetUserCount: totalRecipients,
       deliveredPushCount: pushDeliveredCount
     };
   }
@@ -2271,6 +2364,34 @@ export class AdminService {
 
     const results: Record<string, any> = {};
 
+    // Akun Play Store Review & kontak demo pendukung yang selalu dilindungi saat Wipe Users
+    const PROTECTED_REVIEW_USERNAMES = ['playstore_reviewer', 'laju_support'];
+    let protectedUsers: Array<{ id: string; username: string }> = [];
+    let protectedUserIds: string[] = [];
+    let protectedConvIds: string[] = [];
+
+    if (dto.wipeAllUsers) {
+      protectedUsers = await this.prisma.user.findMany({
+        where: { username: { in: PROTECTED_REVIEW_USERNAMES } },
+        select: { id: true, username: true }
+      });
+      protectedUserIds = protectedUsers.map((u) => u.id);
+
+      if (protectedUserIds.length > 0) {
+        const reviewerConvs = await this.prisma.conversation.findMany({
+          where: {
+            type: 'PERSONAL',
+            members: {
+              some: { userId: { in: protectedUserIds } },
+              every: { userId: { in: protectedUserIds } }
+            }
+          },
+          select: { id: true }
+        });
+        protectedConvIds = reviewerConvs.map((c) => c.id);
+      }
+    }
+
     // 1. Reset Status Pengguna ke ACTIVE (jika diminta)
     if (dto.resetUserAccountStatuses) {
       const updated = await this.prisma.user.updateMany({
@@ -2282,28 +2403,70 @@ export class AdminService {
 
     // 2. Reset Status Pengguna / Stories
     if (dto.resetUserStatuses || dto.wipeAllUsers) {
-      const deletedViews = await this.prisma.statusStoryView.deleteMany({});
-      const deletedStories = await this.prisma.userStatusStory.deleteMany({});
-      results.userStatusesReset = {
-        views: deletedViews.count,
-        stories: deletedStories.count
-      };
+      const preserveProtectedStories = dto.wipeAllUsers && !dto.resetUserStatuses && protectedUserIds.length > 0;
+      if (preserveProtectedStories) {
+        const deletedViews = await this.prisma.statusStoryView.deleteMany({
+          where: {
+            OR: [
+              { viewerId: { notIn: protectedUserIds } },
+              { story: { userId: { notIn: protectedUserIds } } }
+            ]
+          }
+        });
+        const deletedStories = await this.prisma.userStatusStory.deleteMany({
+          where: { userId: { notIn: protectedUserIds } }
+        });
+        results.userStatusesReset = {
+          views: deletedViews.count,
+          stories: deletedStories.count
+        };
+      } else {
+        const deletedViews = await this.prisma.statusStoryView.deleteMany({});
+        const deletedStories = await this.prisma.userStatusStory.deleteMany({});
+        results.userStatusesReset = {
+          views: deletedViews.count,
+          stories: deletedStories.count
+        };
+      }
     }
 
     // 3. Reset Riwayat Panggilan (Calls)
     if (dto.resetCalls || dto.wipeAllUsers) {
-      const deletedParticipants = await this.prisma.callParticipant.deleteMany({});
-      const deletedCalls = await this.prisma.call.deleteMany({});
-      results.callsReset = {
-        participants: deletedParticipants.count,
-        calls: deletedCalls.count
-      };
+      const preserveProtectedCalls = dto.wipeAllUsers && !dto.resetCalls && protectedUserIds.length > 0;
+      if (preserveProtectedCalls) {
+        const deletedParticipants = await this.prisma.callParticipant.deleteMany({
+          where: { userId: { notIn: protectedUserIds } }
+        });
+        const deletedCalls = await this.prisma.call.deleteMany({
+          where: {
+            OR: [
+              { initiatorId: { notIn: protectedUserIds } },
+              { participants: { none: {} } }
+            ]
+          }
+        });
+        results.callsReset = {
+          participants: deletedParticipants.count,
+          calls: deletedCalls.count
+        };
+      } else {
+        const deletedParticipants = await this.prisma.callParticipant.deleteMany({});
+        const deletedCalls = await this.prisma.call.deleteMany({});
+        results.callsReset = {
+          participants: deletedParticipants.count,
+          calls: deletedCalls.count
+        };
+      }
     }
 
     // 4. Reset Direct Chats (Personal)
     if (dto.resetChats || dto.wipeAllUsers) {
+      const directWhere: any = { type: 'PERSONAL' };
+      if (dto.wipeAllUsers && !dto.resetChats && protectedConvIds.length > 0) {
+        directWhere.id = { notIn: protectedConvIds };
+      }
       const directConvs = await this.prisma.conversation.findMany({
-        where: { type: 'PERSONAL' },
+        where: directWhere,
         select: { id: true }
       });
       const directIds = directConvs.map((c) => c.id);
@@ -2380,39 +2543,168 @@ export class AdminService {
       }
     }
 
-    // 6. Wipe All Users (Hapus seluruh data pengguna tester, perangkat, dan sesi)
+    // 6. Wipe All Users (Hapus seluruh pengguna non-terlindungi; akun Play Store Review tetap utuh)
     if (dto.wipeAllUsers) {
-      // Pastikan seluruh percakapan & pesan sudah bersih
-      await this.prisma.messageReaction.deleteMany({});
-      await this.prisma.messageDelivery.deleteMany({});
-      await this.prisma.attachment.deleteMany({});
-      await this.prisma.message.deleteMany({});
-      await this.prisma.conversationEvent.deleteMany({});
-      await this.prisma.conversationAccessApproval.deleteMany({});
-      await this.prisma.conversationAccessGrant.deleteMany({});
-      await this.prisma.conversationMember.deleteMany({});
-      await this.prisma.conversation.deleteMany({});
+      const targetUsers = await this.prisma.user.findMany({
+        where: protectedUserIds.length > 0 ? { id: { notIn: protectedUserIds } } : {},
+        select: { id: true }
+      });
+      const targetUserIds = targetUsers.map((u) => u.id);
 
-      // Bersihkan data user lainnya
-      await this.prisma.location.deleteMany({});
-      await this.prisma.userReport.deleteMany({});
-      await this.prisma.supportTicket.deleteMany({});
-      await this.prisma.securityEvent.deleteMany({});
-      await this.prisma.outboxEvent.deleteMany({});
-      await this.prisma.incidentTarget.deleteMany({});
-      await this.prisma.pushDevice.deleteMany({});
-      await this.prisma.deviceKey.deleteMany({});
-      await this.prisma.preKey.deleteMany({});
-      await this.prisma.deviceMigration.deleteMany({});
-      await this.prisma.deviceTransferRequest.deleteMany({});
-      await this.prisma.session.deleteMany({});
-      const delDevices = await this.prisma.device.deleteMany({});
-      await this.prisma.otpCode.deleteMany({});
-      const delUsers = await this.prisma.user.deleteMany({});
+      const targetDevices = await this.prisma.device.findMany({
+        where: protectedUserIds.length > 0 ? { userId: { notIn: protectedUserIds } } : {},
+        select: { id: true }
+      });
+      const targetDeviceIds = targetDevices.map((d) => d.id);
+
+      // Pastikan seluruh percakapan non-protected sudah bersih
+      const remainingConvs = await this.prisma.conversation.findMany({
+        where: protectedConvIds.length > 0 ? { id: { notIn: protectedConvIds } } : {},
+        select: { id: true }
+      });
+      const remainingConvIds = remainingConvs.map((c) => c.id);
+      if (remainingConvIds.length > 0) {
+        const remMsgs = await this.prisma.message.findMany({
+          where: { conversationId: { in: remainingConvIds } },
+          select: { id: true }
+        });
+        const remMsgIds = remMsgs.map((m) => m.id);
+        if (remMsgIds.length > 0) {
+          await this.prisma.messageReaction.deleteMany({ where: { messageId: { in: remMsgIds } } });
+          await this.prisma.messageDelivery.deleteMany({ where: { messageId: { in: remMsgIds } } });
+          await this.prisma.attachment.deleteMany({ where: { messageId: { in: remMsgIds } } });
+          await this.prisma.message.deleteMany({ where: { id: { in: remMsgIds } } });
+        }
+        await this.prisma.conversationEvent.deleteMany({ where: { conversationId: { in: remainingConvIds } } });
+        const remGrants = await this.prisma.conversationAccessGrant.findMany({
+          where: { conversationId: { in: remainingConvIds } },
+          select: { id: true }
+        });
+        const remGrantIds = remGrants.map((g) => g.id);
+        if (remGrantIds.length > 0) {
+          await this.prisma.conversationAccessApproval.deleteMany({ where: { grantId: { in: remGrantIds } } });
+          await this.prisma.conversationAccessGrant.deleteMany({ where: { id: { in: remGrantIds } } });
+        }
+        await this.prisma.conversationMember.deleteMany({ where: { conversationId: { in: remainingConvIds } } });
+        await this.prisma.conversation.deleteMany({ where: { id: { in: remainingConvIds } } });
+      }
+
+      let delDevicesCount = 0;
+      let delUsersCount = 0;
+
+      if (targetUserIds.length > 0 || targetDeviceIds.length > 0) {
+        // Bersihkan sisa pesan/reaction/delivery milik target user/device (jika ada)
+        if (targetUserIds.length > 0) {
+          await this.prisma.messageReaction.deleteMany({ where: { userId: { in: targetUserIds } } });
+        }
+        if (targetDeviceIds.length > 0) {
+          await this.prisma.messageDelivery.deleteMany({ where: { deviceId: { in: targetDeviceIds } } });
+        }
+        const strayMsgs = await this.prisma.message.findMany({
+          where: {
+            OR: [
+              ...(targetUserIds.length > 0 ? [{ senderUserId: { in: targetUserIds } }] : []),
+              ...(targetDeviceIds.length > 0 ? [{ senderDeviceId: { in: targetDeviceIds } }] : [])
+            ]
+          },
+          select: { id: true }
+        });
+        const strayMsgIds = strayMsgs.map((m) => m.id);
+        if (strayMsgIds.length > 0) {
+          await this.prisma.messageReaction.deleteMany({ where: { messageId: { in: strayMsgIds } } });
+          await this.prisma.messageDelivery.deleteMany({ where: { messageId: { in: strayMsgIds } } });
+          await this.prisma.attachment.deleteMany({ where: { messageId: { in: strayMsgIds } } });
+          await this.prisma.message.deleteMany({ where: { id: { in: strayMsgIds } } });
+        }
+
+        // Bersihkan data user lainnya (hanya milik user non-protected)
+        if (targetUserIds.length > 0) {
+          await this.prisma.conversationMember.deleteMany({ where: { userId: { in: targetUserIds } } });
+          await this.prisma.location.deleteMany({ where: { userId: { in: targetUserIds } } });
+          await this.prisma.userReport.deleteMany({
+            where: {
+              OR: [
+                { reporterId: { in: targetUserIds } },
+                { reportedUserId: { in: targetUserIds } }
+              ]
+            }
+          });
+          await this.prisma.supportTicket.deleteMany({ where: { userId: { in: targetUserIds } } });
+          await this.prisma.incidentTarget.deleteMany({ where: { userId: { in: targetUserIds } } });
+        }
+
+        await this.prisma.securityEvent.deleteMany({
+          where: {
+            OR: [
+              ...(targetUserIds.length > 0 ? [{ userId: { in: targetUserIds } }] : []),
+              ...(targetDeviceIds.length > 0 ? [{ deviceId: { in: targetDeviceIds } }] : [])
+            ]
+          }
+        });
+        await this.prisma.outboxEvent.deleteMany({});
+
+        if (targetDeviceIds.length > 0) {
+          await this.prisma.pushDevice.deleteMany({ where: { deviceId: { in: targetDeviceIds } } });
+          await this.prisma.deviceKey.deleteMany({ where: { deviceId: { in: targetDeviceIds } } });
+          await this.prisma.preKey.deleteMany({ where: { deviceId: { in: targetDeviceIds } } });
+        }
+
+        await this.prisma.deviceMigration.deleteMany({
+          where: {
+            OR: [
+              ...(targetUserIds.length > 0 ? [{ identityId: { in: targetUserIds } }] : []),
+              ...(targetDeviceIds.length > 0
+                ? [
+                    { sourceDeviceId: { in: targetDeviceIds } },
+                    { targetDeviceId: { in: targetDeviceIds } }
+                  ]
+                : [])
+            ]
+          }
+        });
+        await this.prisma.deviceTransferRequest.deleteMany({
+          where: {
+            OR: [
+              ...(targetUserIds.length > 0 ? [{ userId: { in: targetUserIds } }] : []),
+              ...(targetDeviceIds.length > 0 ? [{ sourceDeviceId: { in: targetDeviceIds } }] : [])
+            ]
+          }
+        });
+        await this.prisma.session.deleteMany({
+          where: {
+            OR: [
+              ...(targetUserIds.length > 0 ? [{ userId: { in: targetUserIds } }] : []),
+              ...(targetDeviceIds.length > 0 ? [{ deviceId: { in: targetDeviceIds } }] : [])
+            ]
+          }
+        });
+
+        if (targetDeviceIds.length > 0) {
+          const delDevices = await this.prisma.device.deleteMany({ where: { id: { in: targetDeviceIds } } });
+          delDevicesCount = delDevices.count;
+        }
+        await this.prisma.otpCode.deleteMany({});
+        if (targetUserIds.length > 0) {
+          const delUsers = await this.prisma.user.deleteMany({ where: { id: { in: targetUserIds } } });
+          delUsersCount = delUsers.count;
+        }
+
+        // Bersihkan cache Redis auth & presence milik user yang dihapus agar token lama langsung ditolak
+        if (targetUserIds.length > 0 && typeof this.redisService?.del === 'function') {
+          await Promise.allSettled(
+            targetUserIds.flatMap((uid) => [
+              this.redisService!.del(`auth:ok:${uid}`),
+              this.redisService!.del(`user:${uid}:online`),
+              this.redisService!.del(`user:${uid}:avatar`)
+            ])
+          );
+        }
+      }
 
       results.usersWiped = {
-        users: delUsers.count,
-        devices: delDevices.count
+        users: delUsersCount,
+        devices: delDevicesCount,
+        protectedUsersKept: protectedUsers.map((u) => u.username)
       };
     }
 

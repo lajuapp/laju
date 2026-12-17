@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import '../config/env_config.dart';
 import 'api_client.dart';
@@ -22,6 +23,9 @@ class ChatWebSocketService {
   Timer? _reconnectTimer;
   bool _isConnecting = false;
   bool _shouldReconnect = true;
+  int _reconnectAttempts = 0;
+  int _connectGeneration = 0;
+  final math.Random _random = math.Random();
 
   final ValueNotifier<bool> isConnectedNotifier = ValueNotifier<bool>(false);
   bool get isConnected => isConnectedNotifier.value;
@@ -34,6 +38,7 @@ class ChatWebSocketService {
   /// Callbacks
   Function(Map<String, dynamic> message)? onNewMessage;
   Function(String conversationId, String messageId)? onMessageDeleted;
+  Function(String conversationId, String messageId)? onMessageRead;
   Function(String conversationId, String userId, String? username, bool isTyping)? onTyping;
   Function(String conversationId)? onConversationPurged;
   Function(String conversationId)? onGroupDeleted;
@@ -47,11 +52,15 @@ class ChatWebSocketService {
       return;
     }
 
+    _reconnectTimer?.cancel();
+
     if (force && _ws != null) {
-      try {
-        _ws?.close();
-      } catch (_) {}
+      final oldWs = _ws;
       _ws = null;
+      _pingTimer?.cancel();
+      try {
+        oldWs?.close();
+      } catch (_) {}
     }
 
     final token = ApiClient.instance.authToken;
@@ -60,6 +69,7 @@ class ChatWebSocketService {
       return;
     }
 
+    final int gen = ++_connectGeneration;
     _isConnecting = true;
     _shouldReconnect = true;
 
@@ -68,31 +78,44 @@ class ChatWebSocketService {
       final uri = Uri.parse('$wsBase/ws/chat?token=${Uri.encodeComponent(token)}');
 
       debugPrint('[ChatWS] Connecting to $uri');
-      _ws = await WebSocket.connect(uri.toString()).timeout(const Duration(seconds: 8));
+      final socket = await WebSocket.connect(uri.toString()).timeout(const Duration(seconds: 8));
 
+      // Guard against disconnect() or a newer connect(force: true) firing while awaiting connect
+      if (gen != _connectGeneration || !_shouldReconnect) {
+        try {
+          socket.close();
+        } catch (_) {}
+        return;
+      }
+
+      _ws = socket;
       _isConnecting = false;
+      _reconnectAttempts = 0;
       isConnectedNotifier.value = true;
       debugPrint('[ChatWS] Connected successfully to /ws/chat');
 
       _startPing();
 
-      _ws!.listen(
+      socket.listen(
         _handleMessage,
         onError: (err) {
           debugPrint('[ChatWS] Error: $err');
-          _handleDisconnect();
+          _handleDisconnect(socket);
         },
         onDone: () {
           debugPrint('[ChatWS] Disconnected (done)');
-          _handleDisconnect();
+          _handleDisconnect(socket);
         },
         cancelOnError: false,
       );
     } catch (e) {
+      if (gen != _connectGeneration) return;
       _isConnecting = false;
       isConnectedNotifier.value = false;
       debugPrint('[ChatWS] Connection error: $e');
-      _scheduleReconnect();
+      if (_shouldReconnect) {
+        _scheduleReconnect();
+      }
     }
   }
 
@@ -112,10 +135,19 @@ class ChatWebSocketService {
 
       switch (type) {
         case 'NEW_MESSAGE':
+        case 'MESSAGE_SYNC':
           final msgMap = (map['message'] is Map)
               ? Map<String, dynamic>.from(map['message'] as Map)
               : map;
           onNewMessage?.call(msgMap);
+          break;
+
+        case 'MESSAGE_READ':
+          final convId = map['conversationId'] as String? ?? '';
+          final msgId = map['messageId'] as String? ?? '';
+          if (msgId.isNotEmpty) {
+            onMessageRead?.call(convId, msgId);
+          }
           break;
 
         case 'MESSAGE_DELETED':
@@ -175,7 +207,11 @@ class ChatWebSocketService {
     }
   }
 
-  void _handleDisconnect() {
+  void _handleDisconnect([WebSocket? source]) {
+    if (source != null && !identical(_ws, source)) {
+      // Stale socket closing after a newer socket already replaced _ws; ignore.
+      return;
+    }
     _pingTimer?.cancel();
     _ws = null;
     isConnectedNotifier.value = false;
@@ -184,9 +220,26 @@ class ChatWebSocketService {
     }
   }
 
+  /// Computes exponential backoff with random jitter to prevent thundering herd
+  /// reconnect storms when the server restarts after high load / OOM:
+  /// attempt 0: 2–4s, attempt 1: 4–8s, attempt 2: 8–16s, attempt 3+: 15–30s.
+  Duration computeReconnectDelay(int attempt) {
+    const int baseMs = 2000;
+    const int maxMs = 30000;
+    final int exp = math.min(attempt, 4);
+    final int windowStart = math.min(baseMs * (1 << exp), maxMs ~/ 2);
+    final int windowEnd = math.min(windowStart * 2, maxMs);
+    final int span = math.max(1, windowEnd - windowStart);
+    final int delayMs = windowStart + _random.nextInt(span + 1);
+    return Duration(milliseconds: delayMs);
+  }
+
   void _scheduleReconnect() {
     _reconnectTimer?.cancel();
-    _reconnectTimer = Timer(const Duration(seconds: 3), () {
+    final delay = computeReconnectDelay(_reconnectAttempts);
+    _reconnectAttempts++;
+    debugPrint('[ChatWS] Scheduling reconnect attempt #$_reconnectAttempts in ${delay.inMilliseconds}ms');
+    _reconnectTimer = Timer(delay, () {
       if (_shouldReconnect && ApiClient.instance.authToken != null) {
         connect();
       }
@@ -233,13 +286,17 @@ class ChatWebSocketService {
 
   /// Disconnect explicitly (e.g. on user logout)
   void disconnect() {
+    ++_connectGeneration;
+    _isConnecting = false;
     _shouldReconnect = false;
+    _reconnectAttempts = 0;
     _pingTimer?.cancel();
     _reconnectTimer?.cancel();
-    try {
-      _ws?.close();
-    } catch (_) {}
+    final oldWs = _ws;
     _ws = null;
+    try {
+      oldWs?.close();
+    } catch (_) {}
     isConnectedNotifier.value = false;
   }
 }

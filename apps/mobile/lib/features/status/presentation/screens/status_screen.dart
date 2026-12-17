@@ -85,8 +85,12 @@ class StatusScreenState extends State<StatusScreen> with AutomaticKeepAliveClien
     ChatWebSocketService.instance.onStatusUpdate = (_) {
       if (mounted) _loadStatuses();
     };
-    // Background polling every 15 seconds for live updates from contacts
-    _pollingTimer = Timer.periodic(const Duration(seconds: 15), (_) => _loadStatuses());
+    // WebSocket-first: fallback polling every 30s ONLY while WebSocket is disconnected
+    _pollingTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (!ChatWebSocketService.instance.isConnected) {
+        _loadStatuses();
+      }
+    });
   }
 
   bool _areMyStoriesEqual(List<StatusStoryItem> a, List<StatusStoryItem> b) {

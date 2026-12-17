@@ -24,6 +24,12 @@ class LajuMediaCacheManager {
   final Map<String, Future<File?>> _inFlightDownloads = {};
   final Set<String> _cachedFileKeys = {};
   bool _isInitialized = false;
+  bool _isPruning = false;
+  DateTime? _lastPrunedAt;
+
+  /// Soft cap for local media cache on device storage (200 MB).
+  static const int maxCacheBytes = 200 * 1024 * 1024;
+  static const int _targetAfterPruneBytes = 160 * 1024 * 1024;
 
   /// Initializes the cache directory and populates the in-memory cache index
   Future<void> init() async {
@@ -239,7 +245,7 @@ class LajuMediaCacheManager {
     try {
       client = HttpClient()
         ..connectionTimeout = timeout
-        ..badCertificateCallback = (cert, host, port) => true;
+        ..badCertificateCallback = kDebugMode ? (cert, host, port) => true : null;
       final uri = Uri.parse(url);
       final request = await client.getUrl(uri).timeout(timeout);
 
@@ -277,6 +283,7 @@ class LajuMediaCacheManager {
           destinationFile.deleteSync();
         }
         await tmpFile.rename(destinationFile.path);
+        unawaited(_pruneDiskCacheIfNeeded());
         return destinationFile;
       }
     } catch (e) {
@@ -308,6 +315,52 @@ class LajuMediaCacheManager {
     if (urlOrPath.trim().isEmpty) return;
     if (isFileCachedSync(urlOrPath)) return;
     unawaited(getSingleFile(urlOrPath, headers: headers));
+  }
+
+  /// Evicts oldest cached media files when local disk cache exceeds [maxCacheBytes].
+  Future<void> _pruneDiskCacheIfNeeded() async {
+    if (_isPruning) return;
+    final now = DateTime.now();
+    if (_lastPrunedAt != null && now.difference(_lastPrunedAt!) < const Duration(minutes: 5)) {
+      return;
+    }
+    _isPruning = true;
+    _lastPrunedAt = now;
+
+    try {
+      final dir = await getCacheDirectory();
+      if (!dir.existsSync()) return;
+
+      final entries = <({File file, int size, DateTime modified})>[];
+      int totalBytes = 0;
+
+      await for (final entity in dir.list(followLinks: false)) {
+        if (entity is File && !entity.path.endsWith('.tmp')) {
+          try {
+            final stat = await entity.stat();
+            totalBytes += stat.size;
+            entries.add((file: entity, size: stat.size, modified: stat.modified));
+          } catch (_) {}
+        }
+      }
+
+      if (totalBytes <= maxCacheBytes) return;
+
+      // Sort oldest first and evict until under target size
+      entries.sort((a, b) => a.modified.compareTo(b.modified));
+      for (final entry in entries) {
+        if (totalBytes <= _targetAfterPruneBytes) break;
+        try {
+          await entry.file.delete();
+          _cachedFileKeys.remove(p.basenameWithoutExtension(entry.file.path));
+          totalBytes -= entry.size;
+        } catch (_) {}
+      }
+    } catch (e) {
+      debugPrint('[LajuMediaCacheManager] _pruneDiskCacheIfNeeded error: $e');
+    } finally {
+      _isPruning = false;
+    }
   }
 
   /// Clears all media cached on disk

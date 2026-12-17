@@ -96,12 +96,19 @@ class AppNotificationService extends ChangeNotifier {
     VoidCallback? onOpenChat,
     void Function(String replyText)? onQuickReply,
   }) async {
-    // 0. Do not display notification or play ringtone if the conversation is currently active on screen
+    // 0. Never play in-app ringtone/banner while app is in background or screen locked;
+    //    LajuPushService owns background system notifications & ringtone playback.
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (lifecycle != null && lifecycle != AppLifecycleState.resumed) {
+      return;
+    }
+
+    // 1. Do not display notification or play ringtone if the conversation is currently active on screen
     if (ConversationService.instance.isConversationOpen(conversationId)) {
       return;
     }
 
-    // 1. Play real ringtone and vibrate according to saved preferences
+    // 2. Play real ringtone and vibrate according to saved preferences
     await LajuSoundService.playIncomingNotification(isGroup: isGroup);
 
     final prefs = await SharedPreferences.getInstance();

@@ -39,7 +39,10 @@ class ChatBubble extends StatelessWidget {
 
   static const List<String> kQuickReactions = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
 
-  // Static in-memory caches to prevent base64 re-decoding and frame blinking during scroll
+  // Bounded LRU in-memory caches to prevent base64 re-decoding while capping Dart heap RAM
+  static const int _maxBase64CacheEntries = 48;
+  static const int _maxBase64EntryBytes = 2 * 1024 * 1024; // Skip caching blobs > 2 MB in static RAM
+  static const int _maxImageProviderCacheEntries = 80;
   static final Map<String, Uint8List> _base64BytesCache = {};
   static final Map<String, ImageProvider> _imageProviderCache = {};
 
@@ -48,7 +51,9 @@ class ChatBubble extends StatelessWidget {
     final trimmed = rawPath.trim();
 
     if (_imageProviderCache.containsKey(trimmed)) {
-      return _imageProviderCache[trimmed];
+      final hit = _imageProviderCache.remove(trimmed)!;
+      _imageProviderCache[trimmed] = hit;
+      return hit;
     }
 
     String path = trimmed;
@@ -64,13 +69,17 @@ class ChatBubble extends StatelessWidget {
     if (path.startsWith('data:image') || path.startsWith('data:application') || path.startsWith('data:')) {
       try {
         final b64 = path.contains(',') ? path.split(',').last : path;
-        var bytes = _base64BytesCache[b64];
-        if (bytes == null) {
-          bytes = base64Decode(b64);
-          if (_base64BytesCache.length > 250) {
-            _base64BytesCache.clear();
-          }
+        var bytes = _base64BytesCache.remove(b64);
+        if (bytes != null) {
           _base64BytesCache[b64] = bytes;
+        } else {
+          bytes = base64Decode(b64);
+          if (bytes.lengthInBytes <= _maxBase64EntryBytes) {
+            while (_base64BytesCache.length >= _maxBase64CacheEntries) {
+              _base64BytesCache.remove(_base64BytesCache.keys.first);
+            }
+            _base64BytesCache[b64] = bytes;
+          }
         }
         provider = MemoryImage(bytes);
       } catch (_) {}
@@ -98,8 +107,8 @@ class ChatBubble extends StatelessWidget {
     }
 
     if (provider != null) {
-      if (_imageProviderCache.length > 250) {
-        _imageProviderCache.clear();
+      while (_imageProviderCache.length >= _maxImageProviderCacheEntries) {
+        _imageProviderCache.remove(_imageProviderCache.keys.first);
       }
       _imageProviderCache[trimmed] = provider;
     }
@@ -553,8 +562,8 @@ class ChatBubble extends StatelessWidget {
                         // Non-text attachment / voice note content & timestamp below
                         if (_shouldShowMessageContent()) ...[
                           const SizedBox(height: 3),
-                          Text(
-                            message.content,
+                          LajuLinkText(
+                            text: message.content,
                             style: TextStyle(
                               fontSize: 14 * ChatAppearanceController.instance.fontScale,
                               color: isOut
@@ -984,8 +993,8 @@ class ChatBubble extends StatelessWidget {
                 if (caption.isNotEmpty)
                   Padding(
                     padding: const EdgeInsets.fromLTRB(10, 6, 10, 2),
-                    child: Text(
-                      caption,
+                    child: LajuLinkText(
+                      text: caption,
                       style: TextStyle(
                         fontSize: 14 * ChatAppearanceController.instance.fontScale,
                         color: isOut
@@ -1675,8 +1684,8 @@ class ChatBubble extends StatelessWidget {
             const SizedBox(height: 5),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 4),
-              child: Text(
-                message.content,
+              child: LajuLinkText(
+                text: message.content,
                 style: TextStyle(
                   fontSize: 14.5 * ChatAppearanceController.instance.fontScale,
                   color: isDark ? const Color(0xFFE9EDEF) : const Color(0xFF111B21),
@@ -1962,61 +1971,57 @@ class ChatBubble extends StatelessWidget {
 
     final fontScale = ChatAppearanceController.instance.fontScale;
 
-    return RichText(
-      text: TextSpan(
-        children: [
-          TextSpan(
-            text: message.content,
-            style: TextStyle(
-              fontSize: 14.5 * fontScale,
-              color: textColor,
-              height: 1.32,
-            ),
-          ),
-          const WidgetSpan(
-            alignment: PlaceholderAlignment.middle,
-            child: SizedBox(width: 8),
-          ),
-          WidgetSpan(
-            alignment: PlaceholderAlignment.bottom,
-            child: Padding(
-              padding: const EdgeInsets.only(bottom: 0.5),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.center,
-                children: [
-                  if (message.isDisappearing) ...[
-                    Icon(Icons.timer_outlined, size: 10.5, color: timeColor),
-                    const SizedBox(width: 2.5),
-                  ],
-                  if (message.isEdited) ...[
-                    Text(
-                      'diedit ',
-                      style: TextStyle(
-                        fontSize: 9.5,
-                        fontStyle: FontStyle.italic,
-                        color: timeColor,
-                      ),
-                    ),
-                  ],
+    return LajuLinkText(
+      text: message.content,
+      style: TextStyle(
+        fontSize: 14.5 * fontScale,
+        color: textColor,
+        height: 1.32,
+      ),
+      trailingSpans: [
+        const WidgetSpan(
+          alignment: PlaceholderAlignment.middle,
+          child: SizedBox(width: 8),
+        ),
+        WidgetSpan(
+          alignment: PlaceholderAlignment.bottom,
+          child: Padding(
+            padding: const EdgeInsets.only(bottom: 0.5),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                if (message.isDisappearing) ...[
+                  Icon(Icons.timer_outlined, size: 10.5, color: timeColor),
+                  const SizedBox(width: 2.5),
+                ],
+                if (message.isEdited) ...[
                   Text(
-                    timeStr,
+                    'diedit ',
                     style: TextStyle(
-                      fontSize: 10.5,
+                      fontSize: 9.5,
+                      fontStyle: FontStyle.italic,
                       color: timeColor,
-                      fontWeight: FontWeight.w400,
                     ),
                   ),
-                  if (isOut) ...[
-                    const SizedBox(width: 3.5),
-                    _buildStatusIcon(message.status, isOut: true, isDark: isDark),
-                  ],
                 ],
-              ),
+                Text(
+                  timeStr,
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    color: timeColor,
+                    fontWeight: FontWeight.w400,
+                  ),
+                ),
+                if (isOut) ...[
+                  const SizedBox(width: 3.5),
+                  _buildStatusIcon(message.status, isOut: true, isDark: isDark),
+                ],
+              ],
             ),
           ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 
@@ -2633,8 +2638,7 @@ class ChatBubble extends StatelessWidget {
         ext == 'HEIC' ||
         ext == 'BMP' ||
         (message.attachmentPath != null &&
-            (message.attachmentPath!.startsWith('data:image') ||
-             message.attachmentPath!.startsWith('data:')));
+            message.attachmentPath!.startsWith('data:image'));
 
     final isVideo = ext == 'MP4' ||
         ext == 'MOV' ||
@@ -2706,6 +2710,11 @@ class ChatBubble extends StatelessWidget {
                 : (message.senderName.isNotEmpty ? message.senderName : 'Video'),
             subtitle: DateFormat('dd MMMM yyyy, HH:mm').format(message.timestamp.toLocal()),
           );
+        } else if (message.attachmentPath != null &&
+            (message.attachmentPath!.startsWith('http://') ||
+             message.attachmentPath!.startsWith('https://') ||
+             message.attachmentPath!.startsWith('/attachments/'))) {
+          LinkHelper.openUrl(context, resolveMediaUrl(message.attachmentPath!));
         } else {
           LajuToast.info(context, 'Membuka $fileName');
         }

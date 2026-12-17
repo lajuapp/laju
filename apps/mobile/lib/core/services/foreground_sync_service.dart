@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'package:flutter/widgets.dart';
 import '../network/api_client.dart';
 import '../network/chat_websocket_service.dart';
@@ -15,43 +16,75 @@ class ForegroundSyncService with WidgetsBindingObserver {
   static final ForegroundSyncService instance = ForegroundSyncService._();
 
   Timer? _poller;
+  Timer? _reconnectSyncTimer;
   bool _isPolling = false;
   bool _isInitialized = false;
-  int _transferCheckTickCount = 0;
+  bool _isInBackground = false;
+  final math.Random _random = math.Random();
 
   void init() {
     if (_isInitialized) return;
     _isInitialized = true;
     WidgetsBinding.instance.addObserver(this);
+    ChatWebSocketService.instance.isConnectedNotifier.addListener(_onWsConnectionChanged);
     start();
   }
 
-  void start() {
+  void _onWsConnectionChanged() {
+    if (_isInBackground) return;
+    final wsConnected = ChatWebSocketService.instance.isConnected;
+    _schedulePoller();
+    if (wsConnected) {
+      // Jittered one-shot catch-up sync (300–1800ms) so thousands of reconnecting clients
+      // do not hit GET /conversations simultaneously (anti-thundering-herd).
+      _reconnectSyncTimer?.cancel();
+      final jitterMs = 300 + _random.nextInt(1501);
+      _reconnectSyncTimer = Timer(Duration(milliseconds: jitterMs), () {
+        if (!_isInBackground) {
+          tick();
+        }
+      });
+    }
+  }
+
+  void _schedulePoller() {
     _poller?.cancel();
-    _poller = Timer.periodic(const Duration(milliseconds: 1500), (_) {
+    final wsConnected = ChatWebSocketService.instance.isConnected;
+    // WebSocket-first:
+    // - When WS is connected, only run a lightweight 30s safety-net check (transfer & drift guard).
+    // - When WS is disconnected, fallback poll every 15s (30s in background).
+    final interval = _isInBackground
+        ? const Duration(seconds: 30)
+        : (wsConnected ? const Duration(seconds: 30) : const Duration(seconds: 15));
+    _poller = Timer.periodic(interval, (_) {
       tick();
     });
-    // Fire an immediate tick
+  }
+
+  void start() {
+    _isInBackground = false;
+    _schedulePoller();
+    // Fire an immediate catch-up tick on startup / resume
     tick();
   }
 
   void stop() {
     _poller?.cancel();
     _poller = null;
+    _reconnectSyncTimer?.cancel();
+    _reconnectSyncTimer = null;
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      start();
+      _isInBackground = false;
       ChatWebSocketService.instance.connect();
+      start();
       CallSessionController.instance.checkLaunchPayload();
     } else if (state == AppLifecycleState.paused || state == AppLifecycleState.detached) {
-      // Keep slow-polling in background (every 8 seconds)
-      _poller?.cancel();
-      _poller = Timer.periodic(const Duration(seconds: 8), (_) {
-        tick();
-      });
+      _isInBackground = true;
+      _schedulePoller();
     }
   }
 
@@ -59,13 +92,18 @@ class ForegroundSyncService with WidgetsBindingObserver {
     if (_isPolling || ApiClient.instance.authToken == null) return;
     _isPolling = true;
     try {
+      final wsConnected = ChatWebSocketService.instance.isConnected;
       final futures = <Future<dynamic>>[
-        CallSessionController.instance.checkForIncomingCalls(),
-        ConversationService.instance.syncForegroundMessages(),
+        _checkDeviceTransferStatus(),
       ];
-      _transferCheckTickCount++;
-      if (_transferCheckTickCount % 2 == 0) {
-        futures.add(_checkDeviceTransferStatus());
+      // When WS is connected, incoming calls & new messages arrive over /ws/chat in real time.
+      // Only fetch conversations / poll calls on fallback ticks or when WS is offline.
+      if (!wsConnected) {
+        futures.add(CallSessionController.instance.checkForIncomingCalls());
+        futures.add(ConversationService.instance.fetchConversations());
+      } else if (!_isInBackground) {
+        // Light 30s reconciliation while foregrounded
+        futures.add(ConversationService.instance.fetchConversations());
       }
       await Future.wait(futures);
     } catch (_) {

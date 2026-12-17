@@ -183,6 +183,7 @@ model Device {
   targetMigrations       DeviceMigration[]       @relation("TargetMigrations")
   sourceTransferRequests DeviceTransferRequest[] @relation("SourceTransferRequests")
 
+  @@index([userId, status])
   @@map("devices")
 }
 
@@ -279,6 +280,8 @@ model Session {
   user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   device       Device   @relation(fields: [deviceId], references: [id], onDelete: Cascade)
 
+  @@index([userId])
+  @@index([expiresAt])
   @@map("sessions")
 }
 
@@ -312,6 +315,7 @@ model ConversationMember {
   user           User             @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([conversationId, userId])
+  @@index([userId, leftAt])
   @@map("conversation_members")
 }
 
@@ -339,6 +343,9 @@ model Message {
 
   @@unique([senderDeviceId, clientMessageId])
   @@index([conversationId, sequence])
+  @@index([conversationId, createdAt])
+  @@index([conversationId, state, createdAt])
+  @@index([expiresAt])
   @@map("messages")
 }
 
@@ -455,6 +462,7 @@ model CallParticipant {
   user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([callId, deviceId])
+  @@index([userId, state])
   @@map("call_participants")
 }
 

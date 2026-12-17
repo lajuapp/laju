@@ -14,6 +14,8 @@ class LocalDatabase {
   static final LocalDatabase instance = LocalDatabase._();
 
   Database? _db;
+  Future<void>? _initFuture;
+  Set<String>? _deletedForMeCache;
 
   static const int _version = 1;
   static const String _dbName = 'laju_cache.db';
@@ -89,7 +91,22 @@ class LocalDatabase {
 
   // ── Lifecycle ─────────────────────────────────────────────────────────────
 
-  Future<void> init() async {
+  Future<void> init() {
+    if (_db != null) return Future.value();
+    final existing = _initFuture;
+    if (existing != null) return existing;
+
+    final future = _openDatabaseInternal();
+    _initFuture = future;
+    future.whenComplete(() {
+      if (identical(_initFuture, future)) {
+        _initFuture = null;
+      }
+    });
+    return future;
+  }
+
+  Future<void> _openDatabaseInternal() async {
     if (_db != null) return;
     final dbPath = await getDatabasesPath();
     final path = p.join(dbPath, _dbName);
@@ -101,6 +118,7 @@ class LocalDatabase {
         await db.execute(_createMessages);
         await db.execute(_createCallLogs);
         await db.execute('CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id)');
+        await db.execute('CREATE INDEX IF NOT EXISTS idx_messages_conv_ts ON messages(conversation_id, timestamp)');
         await db.execute('CREATE INDEX IF NOT EXISTS idx_messages_client ON messages(client_message_id)');
         await db.execute('CREATE INDEX IF NOT EXISTS idx_calls_ts ON call_logs(timestamp)');
       },
@@ -143,6 +161,9 @@ class LocalDatabase {
         } catch (_) {}
         try {
           await db.execute('CREATE TABLE IF NOT EXISTS deleted_for_me_messages (id TEXT PRIMARY KEY)');
+        } catch (_) {}
+        try {
+          await db.execute('CREATE INDEX IF NOT EXISTS idx_messages_conv_ts ON messages(conversation_id, timestamp)');
         } catch (_) {}
 
         // Fix existing corrupted oversized rows from prior sessions that break SQLite CursorWindow (2MB limit)
@@ -381,16 +402,21 @@ class LocalDatabase {
         {'id': messageId},
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
+      _deletedForMeCache?.add(messageId);
     } catch (e) {
       debugPrint('[LocalDatabase] deleteMessageForMe error: $e');
     }
   }
 
-  /// Returns set of message IDs deleted by user on this device.
+  /// Returns set of message IDs deleted by user on this device (cached in memory).
   Future<Set<String>> getDeletedForMeIds() async {
+    if (_deletedForMeCache != null) {
+      return _deletedForMeCache!;
+    }
     try {
       final rows = await _database.query('deleted_for_me_messages');
-      return rows.map((r) => r['id'] as String).toSet();
+      _deletedForMeCache = rows.map((r) => r['id'] as String).toSet();
+      return _deletedForMeCache!;
     } catch (_) {
       return {};
     }
@@ -419,6 +445,7 @@ class LocalDatabase {
 
   /// Delete all cached data. Call on logout.
   Future<void> clearAll() async {
+    _deletedForMeCache = null;
     try {
       await _database.delete('messages');
       await _database.delete('conversations');
@@ -669,6 +696,46 @@ class LocalDatabase {
       debugPrint('[LocalDatabase] insertCallLog saved: $safeName (out=$isOutgoing, status=$status, dur=$durationSeconds)');
     } catch (e) {
       debugPrint('[LocalDatabase] insertCallLog error: $e');
+    }
+  }
+
+  /// Batch-inserts or replaces multiple call logs in a single SQLite transaction
+  /// (avoids N+1 disk flushes when syncing call history from server).
+  Future<void> upsertCallLogs(List<Map<String, dynamic>> logs) async {
+    if (logs.isEmpty) return;
+    try {
+      final batch = _database.batch();
+      final now = DateTime.now().millisecondsSinceEpoch;
+      for (final log in logs) {
+        final contactName = (log['contactName'] as String? ?? '').trim();
+        final contactPhone = (log['contactPhone'] as String?)?.trim();
+        final contactId = (log['contactId'] as String?)?.trim();
+        final safeName = contactName.isNotEmpty
+            ? contactName
+            : (contactPhone?.isNotEmpty == true
+                ? contactPhone!
+                : (contactId?.isNotEmpty == true ? contactId! : 'Panggilan'));
+
+        batch.insert(
+          'call_logs',
+          {
+            'id': log['id'],
+            'contact_name': safeName,
+            'contact_id': contactId,
+            'contact_phone': contactPhone,
+            'avatar_url': log['avatarUrl'],
+            'is_video': (log['isVideo'] == true) ? 1 : 0,
+            'is_outgoing': (log['isOutgoing'] == true) ? 1 : 0,
+            'status': log['status'] ?? 'completed',
+            'duration_seconds': log['durationSeconds'] ?? 0,
+            'timestamp': log['timestamp'] ?? now,
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      await batch.commit(noResult: true);
+    } catch (e) {
+      debugPrint('[LocalDatabase] upsertCallLogs error: $e');
     }
   }
 

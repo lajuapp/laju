@@ -28,7 +28,7 @@ class LajuPushService : Service() {
 
     companion object {
         const val CHANNEL_CALLS = "laju_calls"
-        const val CHANNEL_MESSAGES = "laju_messages"
+        const val CHANNEL_MESSAGES = "laju_messages_v2"
         const val CHANNEL_BACKGROUND = "laju_sync"
         const val NOTIFICATION_ID_CALL = 9999
         const val NOTIFICATION_ID_SYNC = 9001
@@ -139,6 +139,8 @@ class LajuPushService : Service() {
     @Volatile private var currentBaseUrl = ""
     @Volatile private var lastStreamActivityMs = 0L
     @Volatile private var activeConnection: HttpURLConnection? = null
+    private val streamLock = Any()
+    private val streamGeneration = java.util.concurrent.atomic.AtomicLong(0L)
     private var streamThread: Thread? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var callWakeLock: PowerManager.WakeLock? = null
@@ -493,22 +495,20 @@ class LajuPushService : Service() {
             }
             nm.createNotificationChannel(callChannel)
 
-            // Messages Channel
-            val msgUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-            val msgAttrs = AudioAttributes.Builder()
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                .setUsage(AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_INSTANT)
-                .build()
+            // Clean up legacy channel that had default phone ringtone hardcoded
+            try {
+                nm.deleteNotificationChannel("laju_messages")
+            } catch (_: Exception) {}
 
+            // Messages Channel (silent so OS default ringtone never overlaps LAJU's custom ringtone)
             val msgChannel = NotificationChannel(
                 CHANNEL_MESSAGES,
                 "Pesan Masuk LAJU",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
                 description = "Notifikasi pesan baru terenkripsi"
-                setSound(msgUri, msgAttrs)
-                enableVibration(true)
-                vibrationPattern = longArrayOf(0, 250, 150, 250)
+                setSound(null, null)
+                enableVibration(false)
                 lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
             }
             nm.createNotificationChannel(msgChannel)
@@ -516,106 +516,127 @@ class LajuPushService : Service() {
     }
 
     private fun startPushStream(baseUrl: String, token: String) {
+        val myGen: Long
         val effectiveToken = resolveLatestToken(token)
-        val now = System.currentTimeMillis()
-        val isStreamHealthy = isRunning &&
-            streamThread?.isAlive == true &&
-            (now - lastStreamActivityMs) < 75_000L &&
-            effectiveToken == currentToken &&
-            baseUrl == currentBaseUrl
+        synchronized(streamLock) {
+            val now = System.currentTimeMillis()
+            val isStreamHealthy = isRunning &&
+                streamThread?.isAlive == true &&
+                (now - lastStreamActivityMs) < 75_000L &&
+                effectiveToken == currentToken &&
+                baseUrl == currentBaseUrl
 
-        if (isStreamHealthy) return
+            if (isStreamHealthy) return
 
-        stopStream()
-        isRunning = true
-        currentToken = effectiveToken
-        currentBaseUrl = baseUrl
-        lastStreamActivityMs = now
+            stopStreamLocked()
+            myGen = streamGeneration.incrementAndGet()
+            isRunning = true
+            currentToken = effectiveToken
+            currentBaseUrl = baseUrl
+            lastStreamActivityMs = now
 
-        streamThread = thread(start = true, isDaemon = true) {
-            var retryDelay = 3000L
+            streamThread = thread(start = true, isDaemon = true) {
+                var retryDelay = 2000L
 
-            while (isRunning) {
-                var conn: HttpURLConnection? = null
-                var reader: BufferedReader? = null
+                while (isRunning && streamGeneration.get() == myGen) {
+                    var conn: HttpURLConnection? = null
+                    var reader: BufferedReader? = null
 
-                try {
-                    acquireStreamWakeLock(12000L)
-                    currentToken = resolveLatestToken(currentToken)
-
-                    val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                    val sinceTs = prefs.getLong(KEY_LAST_EVENT_TS, System.currentTimeMillis() - 15 * 60 * 1000L)
-
-                    val cleanBase = if (baseUrl.endsWith("/")) baseUrl.substring(0, baseUrl.length - 1) else baseUrl
-                    val rawBase = if (cleanBase.endsWith("/api/v1")) cleanBase.substring(0, cleanBase.length - 7) else cleanBase
-                    val streamUrl = "$rawBase/devices/push-stream?since=$sinceTs"
-                    val url = URL(streamUrl)
-
-                    // Server sends heartbeat every 25s; 65s read timeout detects dead/half-open NAT sockets fast
-                    conn = (url.openConnection() as HttpURLConnection).apply {
-                        requestMethod = "GET"
-                        setRequestProperty("Authorization", "Bearer $currentToken")
-                        setRequestProperty("Accept", "text/event-stream")
-                        setRequestProperty("Cache-Control", "no-cache")
-                        connectTimeout = 15000
-                        readTimeout = 65000
-                        doInput = true
-                    }
-                    activeConnection = conn
-
-                    val code = conn.responseCode
-                    if (code == 200) {
-                        retryDelay = 3000L // Reset backoff
-                        lastStreamActivityMs = System.currentTimeMillis()
-                        reader = BufferedReader(InputStreamReader(conn.inputStream))
-
-                        var line: String? = null
-                        // Blocking readLine on kernel socket wait: 0.0% CPU utilization
-                        while (isRunning && reader.readLine().also { line = it } != null) {
-                            lastStreamActivityMs = System.currentTimeMillis()
-                            val l = line?.trim() ?: continue
-                            if (l.startsWith("data:")) {
-                                acquireStreamWakeLock(10000L)
-                                val dataStr = l.substring(5).trim()
-                                handlePushEvent(dataStr)
-                            }
-                        }
-                    } else if (code == 401) {
-                        // Attempt background token refresh before giving up
-                        val refreshed = tryRefreshTokenInBackground(rawBase, currentToken)
-                        if (!refreshed.isNullOrEmpty()) {
-                            currentToken = refreshed
-                            retryDelay = 1000L
-                        } else {
-                            val flutterPrefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-                            val stillAuth = flutterPrefs.getBoolean("flutter.laju_is_authenticated", true)
-                            if (!stillAuth) {
-                                isRunning = false
-                                break
-                            }
-                            retryDelay = 30000L
-                        }
-                    }
-                } catch (_: Exception) {
-                    // Normal network timeout / transition handover
-                } finally {
-                    try { reader?.close() } catch (_: Exception) {}
-                    try { conn?.disconnect() } catch (_: Exception) {}
-                    activeConnection = null
-                    releaseStreamWakeLock()
-                }
-
-                if (isRunning) {
                     try {
-                        Thread.sleep(retryDelay)
-                        retryDelay = (retryDelay * 1.5).toLong().coerceAtMost(30000L)
-                    } catch (_: Exception) {}
+                        acquireStreamWakeLock(12000L)
+                        currentToken = resolveLatestToken(currentToken)
+
+                        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        val sinceTs = prefs.getLong(KEY_LAST_EVENT_TS, System.currentTimeMillis() - 15 * 60 * 1000L)
+
+                        val cleanBase = if (baseUrl.endsWith("/")) baseUrl.substring(0, baseUrl.length - 1) else baseUrl
+                        val rawBase = if (cleanBase.endsWith("/api/v1")) cleanBase.substring(0, cleanBase.length - 7) else cleanBase
+                        val streamUrl = "$rawBase/devices/push-stream?since=$sinceTs"
+                        val url = URL(streamUrl)
+
+                        // Server sends heartbeat every 25s; 65s read timeout detects dead/half-open NAT sockets fast
+                        conn = (url.openConnection() as HttpURLConnection).apply {
+                            requestMethod = "GET"
+                            setRequestProperty("Authorization", "Bearer $currentToken")
+                            setRequestProperty("Accept", "text/event-stream")
+                            setRequestProperty("Cache-Control", "no-cache")
+                            connectTimeout = 15000
+                            readTimeout = 65000
+                            doInput = true
+                        }
+                        if (streamGeneration.get() != myGen) break
+                        activeConnection = conn
+
+                        val code = conn.responseCode
+                        if (code == 200) {
+                            retryDelay = 2000L // Reset exponential backoff on healthy stream
+                            lastStreamActivityMs = System.currentTimeMillis()
+                            reader = BufferedReader(InputStreamReader(conn.inputStream))
+
+                            var line: String? = null
+                            // Blocking readLine on kernel socket wait: 0.0% CPU utilization
+                            while (isRunning && streamGeneration.get() == myGen && reader.readLine().also { line = it } != null) {
+                                lastStreamActivityMs = System.currentTimeMillis()
+                                val l = line?.trim() ?: continue
+                                if (l.startsWith("data:")) {
+                                    acquireStreamWakeLock(10000L)
+                                    val dataStr = l.substring(5).trim()
+                                    handlePushEvent(dataStr)
+                                }
+                            }
+                        } else if (code == 401) {
+                            // Attempt background token refresh before giving up
+                            val refreshed = tryRefreshTokenInBackground(rawBase, currentToken)
+                            if (!refreshed.isNullOrEmpty()) {
+                                currentToken = refreshed
+                                retryDelay = 1500L
+                            } else {
+                                val flutterPrefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+                                val stillAuth = flutterPrefs.getBoolean("flutter.laju_is_authenticated", true)
+                                if (!stillAuth) {
+                                    isRunning = false
+                                    break
+                                }
+                                retryDelay = 30000L
+                            }
+                        } else if (code == 429 || code == 503) {
+                            // Server is load-shedding or rate-limiting: back off smoothly
+                            retryDelay = retryDelay.coerceAtLeast(5000L)
+                        }
+                    } catch (_: Exception) {
+                        // Normal network timeout / transition handover
+                    } finally {
+                        try { reader?.close() } catch (_: Exception) {}
+                        try { conn?.disconnect() } catch (_: Exception) {}
+                        if (activeConnection === conn) {
+                            activeConnection = null
+                        }
+                        releaseStreamWakeLock()
+                    }
+
+                    if (isRunning && streamGeneration.get() == myGen) {
+                        try {
+                            // Exponential backoff + ±30% random jitter prevents thundering-herd OOM on server restarts
+                            val jitterRange = (retryDelay * 0.3).toLong().coerceAtLeast(500L)
+                            val jitter = kotlin.random.Random.nextLong(-jitterRange, jitterRange + 1L)
+                            val sleepMs = (retryDelay + jitter).coerceIn(1000L, 35000L)
+                            Thread.sleep(sleepMs)
+                            retryDelay = (retryDelay * 2L).coerceAtMost(30000L)
+                        } catch (_: Exception) {}
+                    }
                 }
             }
         }
     }
 
     private fun stopStream() {
+        synchronized(streamLock) {
+            stopStreamLocked()
+        }
+    }
+
+    private fun stopStreamLocked() {
+        streamGeneration.incrementAndGet()
         isRunning = false
         interruptCurrentConnection()
         try {
@@ -732,6 +753,7 @@ class LajuPushService : Service() {
                     val convId = obj.optString("conversationId", "")
                     val senderName = obj.optString("senderName", "Pesan Baru")
                     val preview = obj.optString("preview", "Pesan baru terenkripsi")
+                    val isGroup = obj.optBoolean("isGroup", convId.startsWith("grp-"))
 
                     val isActiveChat = MainActivity.isAppInForeground &&
                         MainActivity.activeConversationId != null &&
@@ -752,8 +774,8 @@ class LajuPushService : Service() {
                         return
                     }
 
-                    // App is in background or device is locked: post native system notification
-                    showMessageNotification(convId, senderName, preview)
+                    // App is in background or device is locked: post silent native banner + play LAJU ringtone once
+                    showMessageNotification(convId, senderName, preview, isGroup)
                     MainActivity.instance?.dispatchPushMessage(convId, senderName, preview)
                 }
                 "MESSAGE_SYNC" -> {
@@ -767,7 +789,7 @@ class LajuPushService : Service() {
                     val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
                     nm.cancel(NOTIFICATION_ID_CALL)
                     nm.cancel(9999)
-                    MainActivity.instance?.stopCurrentRingtone()
+                    LajuRingtonePlayer.stopCurrentRingtone()
                     MainActivity.instance?.stopCallTone()
                     MainActivity.instance?.disableShowWhenLocked()
                 }
@@ -879,12 +901,13 @@ class LajuPushService : Service() {
         nm.notify(NOTIFICATION_ID_CALL, builder.build())
     }
 
-    private fun showMessageNotification(conversationId: String, senderName: String, preview: String) {
+    private fun showMessageNotification(conversationId: String, senderName: String, preview: String, isGroup: Boolean = false) {
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
 
         val intent = Intent(this, MainActivity::class.java).apply {
-            action = Intent.ACTION_VIEW
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            action = Intent.ACTION_MAIN
+            addCategory(Intent.CATEGORY_LAUNCHER)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra("laju_type", "chat")
             putExtra("laju_id", conversationId)
         }
@@ -895,28 +918,29 @@ class LajuPushService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val msgUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-
         val builder = NotificationCompat.Builder(this, CHANNEL_MESSAGES)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(senderName)
             .setContentText(preview)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-            .setSound(msgUri)
-            .setVibrate(longArrayOf(0, 250, 150, 250))
+            .setSound(null)
+            .setVibrate(null)
+            .setDefaults(0)
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
 
         nm.notify(conversationId.hashCode(), builder.build())
+        LajuRingtonePlayer.playIncomingMessageAlert(applicationContext, isGroup = isGroup)
     }
 
     private fun showAnnouncementNotification(title: String, content: String) {
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
 
         val intent = Intent(this, MainActivity::class.java).apply {
-            action = Intent.ACTION_VIEW
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            action = Intent.ACTION_MAIN
+            addCategory(Intent.CATEGORY_LAUNCHER)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra("laju_type", "announcement")
         }
         val pendingIntent = PendingIntent.getActivity(
@@ -926,8 +950,6 @@ class LajuPushService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-
         val builder = NotificationCompat.Builder(this, CHANNEL_MESSAGES)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle("📢 $title")
@@ -935,13 +957,15 @@ class LajuPushService : Service() {
             .setStyle(NotificationCompat.BigTextStyle().bigText(content))
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-            .setSound(soundUri)
-            .setVibrate(longArrayOf(0, 300, 200, 300))
+            .setSound(null)
+            .setVibrate(null)
+            .setDefaults(0)
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
 
         val notifId = (System.currentTimeMillis() % 100000).toInt() + 1000
         nm.notify(notifId, builder.build())
+        LajuRingtonePlayer.playIncomingMessageAlert(applicationContext, isGroup = false)
     }
 
     private fun declineCallInBackground(callId: String) {

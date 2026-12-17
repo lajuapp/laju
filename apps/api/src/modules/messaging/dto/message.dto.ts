@@ -1,4 +1,4 @@
-import { IsNotEmpty, IsString, IsEnum, IsOptional, IsNumber } from 'class-validator';
+import { IsNotEmpty, IsString, IsEnum, IsOptional, IsNumber, IsArray, ArrayMaxSize } from 'class-validator';
 import { MessageType } from '@secure-messenger/shared-types';
 
 export class SendMessageDto {
@@ -33,5 +33,16 @@ export class AddReactionDto {
   @IsString()
   @IsNotEmpty()
   emoji: string;
+}
+
+export class MarkReadBatchDto {
+  @IsString()
+  @IsNotEmpty()
+  conversationId: string;
+
+  @IsArray()
+  @ArrayMaxSize(100)
+  @IsString({ each: true })
+  messageIds: string[];
 }
 

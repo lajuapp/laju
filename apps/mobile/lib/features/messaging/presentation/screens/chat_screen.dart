@@ -63,6 +63,7 @@ class _ChatScreenState extends State<ChatScreen> {
   Timer? _pollTimer;
   StreamSubscription<MessageModel>? _rtMsgSub;
   StreamSubscription<Map<String, String>>? _rtDelSub;
+  StreamSubscription<Map<String, String>>? _rtReadSub;
   StreamSubscription<String>? _rtPurgedSub;
   bool _showScrollToBottom = false;
   bool _initialScrollDone = false;
@@ -143,6 +144,21 @@ class _ChatScreenState extends State<ChatScreen> {
       }
     });
 
+    _rtReadSub = ConversationService.instance.realtimeMessageReadStream.listen((event) {
+      if (!mounted) return;
+      final cId = event['conversationId'] ?? '';
+      final mId = event['messageId'] ?? '';
+      final realId = ConversationService.instance.resolveConversationId(_conversationId);
+      if (mId.isNotEmpty && (cId.isEmpty || cId == _conversationId || cId == realId)) {
+        final idx = _messages.indexWhere((m) => m.id == mId);
+        if (idx != -1 && _messages[idx].status != MessageDeliveryStatus.read) {
+          setState(() {
+            _messages[idx] = _messages[idx].copyWith(status: MessageDeliveryStatus.read);
+          });
+        }
+      }
+    });
+
     _rtPurgedSub = ConversationService.instance.realtimePurgedStream.listen((cId) {
       if (!mounted) return;
       final realId = ConversationService.instance.resolveConversationId(_conversationId);
@@ -180,8 +196,11 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   void _onWsConnectionChanged() {
-    if (mounted) {
-      _startPolling();
+    if (!mounted) return;
+    _startPolling();
+    if (ChatWebSocketService.instance.isConnected) {
+      // One-shot incremental catch-up via cursor upon WebSocket reconnect
+      _syncMessages(incremental: true);
     }
   }
 
@@ -215,17 +234,26 @@ class _ChatScreenState extends State<ChatScreen> {
 
   void _startPolling() {
     _pollTimer?.cancel();
-    // Fast 1000ms polling while chat is open, ensuring no noticeable delay
-    const interval = 1000;
-    _pollTimer = Timer.periodic(const Duration(milliseconds: interval), (_) async {
-      _syncMessages();
+    _pollTimer = null;
+    // WebSocket-first: disable HTTP polling while /ws/chat is connected.
+    // Run 15s cursor-based fallback polling ONLY when WebSocket is disconnected.
+    if (ChatWebSocketService.instance.isConnected) {
+      return;
+    }
+    _pollTimer = Timer.periodic(const Duration(seconds: 15), (_) async {
+      if (!ChatWebSocketService.instance.isConnected) {
+        await _syncMessages(incremental: true);
+      }
     });
   }
 
-  Future<void> _syncMessages({bool isInitialLoad = false}) async {
+  Future<void> _syncMessages({bool isInitialLoad = false, bool incremental = false}) async {
     if (!mounted) return;
     try {
-      final apiMsgs = await ConversationService.instance.fetchMessages(_conversationId);
+      final apiMsgs = await ConversationService.instance.fetchMessages(
+        _conversationId,
+        incremental: incremental && !isInitialLoad,
+      );
       if (mounted && apiMsgs.isNotEmpty) {
         _mergeAndSetMessages(apiMsgs, isInitialLoad: isInitialLoad || !_initialLoaded);
       }
@@ -311,10 +339,14 @@ class _ChatScreenState extends State<ChatScreen> {
     if (!PrivacyController.instance.readReceipts) {
       return;
     }
+    final unreadIds = <String>[];
     for (final m in msgs) {
       if (!m.isOutgoing && m.status != MessageDeliveryStatus.read) {
-        ConversationService.instance.markMessageRead(m.id);
+        unreadIds.add(m.id);
       }
+    }
+    if (unreadIds.isNotEmpty) {
+      ConversationService.instance.markMessagesReadBatch(_conversationId, unreadIds);
     }
   }
 
@@ -329,6 +361,7 @@ class _ChatScreenState extends State<ChatScreen> {
     _pollTimer?.cancel();
     _rtMsgSub?.cancel();
     _rtDelSub?.cancel();
+    _rtReadSub?.cancel();
     _rtPurgedSub?.cancel();
     ChatWebSocketService.instance.isConnectedNotifier.removeListener(_onWsConnectionChanged);
     _inChatSearchController.dispose();
@@ -429,7 +462,7 @@ class _ChatScreenState extends State<ChatScreen> {
           }
         }
       });
-      _syncMessages();
+      _syncMessages(incremental: true);
     }
   }
 
@@ -654,7 +687,7 @@ class _ChatScreenState extends State<ChatScreen> {
               _messages[idx] = sent.copyWith(attachmentPath: filePath);
             }
           });
-          _syncMessages();
+          _syncMessages(incremental: true);
         }
       } else if (result.type == AttachmentType.camera || result.type == AttachmentType.gallery) {
         if (filePath == null) return;
@@ -707,7 +740,7 @@ class _ChatScreenState extends State<ChatScreen> {
               _messages[idx] = sent.copyWith(attachmentPath: filePath);
             }
           });
-          _syncMessages();
+          _syncMessages(incremental: true);
         }
       } else if (result.type == AttachmentType.audio) {
         if (filePath == null || !mounted) return;
@@ -762,7 +795,7 @@ class _ChatScreenState extends State<ChatScreen> {
               _messages[idx] = sent.copyWith(attachmentPath: filePath);
             }
           });
-          _syncMessages();
+          _syncMessages(incremental: true);
         }
       } else if (result.type == AttachmentType.contact) {
         final contact = result.data is LajuContactData ? result.data as LajuContactData : null;
@@ -803,7 +836,7 @@ class _ChatScreenState extends State<ChatScreen> {
                 _messages[idx] = sent;
               }
             });
-            _syncMessages();
+            _syncMessages(incremental: true);
           }
         } else {
           _sendMessage(result.title);
@@ -847,7 +880,7 @@ class _ChatScreenState extends State<ChatScreen> {
                 _messages[idx] = sent;
               }
             });
-            _syncMessages();
+            _syncMessages(incremental: true);
           }
         }
       } else if (result.type == AttachmentType.sticker) {
@@ -905,7 +938,7 @@ class _ChatScreenState extends State<ChatScreen> {
           _messages[idx] = sent.copyWith(attachmentPath: sticker.effectivePathOrUrl);
         }
       });
-      _syncMessages();
+      _syncMessages(incremental: true);
     }
   }
 
@@ -1609,17 +1642,19 @@ class _ChatScreenState extends State<ChatScreen> {
                                 );
                               }
 
+                              final idToIndex = <String, int>{
+                                for (int i = 0; i < displayedMsgs.length; i++) displayedMsgs[i].id: i,
+                              };
+
                               return ListView.builder(
                                 key: const PageStorageKey('chat_messages_list'),
                                 controller: _scrollController,
-                                cacheExtent: 1500.0,
+                                cacheExtent: 700.0,
                                 padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
                                 itemCount: displayedMsgs.length,
                                 findChildIndexCallback: (Key key) {
                                   if (key is ValueKey<String>) {
-                                    final id = key.value;
-                                    final idx = displayedMsgs.indexWhere((m) => m.id == id);
-                                    return idx >= 0 ? idx : null;
+                                    return idToIndex[key.value];
                                   }
                                   return null;
                                 },
@@ -1634,7 +1669,6 @@ class _ChatScreenState extends State<ChatScreen> {
                                   final topMargin = isSameSenderAsPrev ? 1.0 : 4.0;
 
                                   final bubble = ChatBubble(
-                                    key: ValueKey(msg.id),
                                     message: msg,
                                     isGroup: widget.isGroup,
                                     topMargin: topMargin,
@@ -1672,7 +1706,7 @@ class _ChatScreenState extends State<ChatScreen> {
                                   );
 
                                   if (isFirstOrDiffDay) {
-                                    return KeyedSubtree(
+                                    return RepaintBoundary(
                                       key: ValueKey(msg.id),
                                       child: Column(
                                         mainAxisSize: MainAxisSize.min,
@@ -1683,7 +1717,10 @@ class _ChatScreenState extends State<ChatScreen> {
                                       ),
                                     );
                                   }
-                                  return bubble;
+                                  return RepaintBoundary(
+                                    key: ValueKey(msg.id),
+                                    child: bubble,
+                                  );
                                 },
                               );
                             },

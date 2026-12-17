@@ -20,8 +20,6 @@ class ApiEndpoints {
   static const String userReport = '/users/report';
   static const String userSupport = '/users/support';
   static String userTrustScore(String id) => '/users/$id/trust-score';
-  static const String userReportsAll = '/users/reports/all';
-  static String reviewUserReport(String id) => '/users/reports/$id/review';
 
   // Conversations
   static const String conversations = '/conversations';
@@ -40,6 +38,7 @@ class ApiEndpoints {
   // Messages
   static String messageById(String id) => '/messages/$id';
   static String messageRead(String id) => '/messages/$id/read';
+  static const String messagesReadBatch = '/messages/read-batch';
   static String messageDelivery(String id) => '/messages/$id/delivery';
 
   // Calls
@@ -60,6 +59,8 @@ class ApiEndpoints {
 
   // Attachments
   static const String attachmentAvatar = '/attachments/avatar';
+  static const String attachmentMedia = '/attachments/media';
+  static String attachmentMediaBlob(String blobId) => '/attachments/media/$blobId';
   static String attachmentUpload(String messageId) => '/attachments/$messageId';
   static String attachmentDownload(String blobId) => '/attachments/$blobId';
 

@@ -2,6 +2,11 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Request, Response } from 'express';
 import { Readable } from 'stream';
+import { pipeStreamSafely } from '../../common/utils/safe-stream';
+
+const UPLOAD_TIMEOUT_MS = 60_000;
+const STREAM_HEADERS_TIMEOUT_MS = 30_000;
+const META_TIMEOUT_MS = 10_000;
 
 @Injectable()
 export class SeaweedFsService {
@@ -21,13 +26,15 @@ export class SeaweedFsService {
     const targetUrl = `${this.filerUrl}/blobs/${cleanPath}`;
 
     try {
-      // Method 1: HTTP PUT with raw binary stream and Content-Type header (standard for weed filer)
+      // Method 1: HTTP PUT with raw binary payload and Content-Type header (standard for weed filer)
       const putRes = await fetch(targetUrl, {
         method: 'PUT',
         headers: {
           'Content-Type': contentType,
+          'Content-Length': String(buffer.length),
         },
-        body: new Uint8Array(buffer),
+        body: buffer as any,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
       });
 
       if (putRes.ok) {
@@ -36,12 +43,13 @@ export class SeaweedFsService {
 
       // Method 2: Multipart Form-Data POST (form field 'file')
       const formData = new FormData();
-      const blob = new Blob([new Uint8Array(buffer)], { type: contentType });
+      const blob = new Blob([buffer as any], { type: contentType });
       formData.append('file', blob, cleanPath);
 
       const postRes = await fetch(targetUrl, {
         method: 'POST',
         body: formData,
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
       });
 
       if (postRes.ok) {
@@ -58,13 +66,57 @@ export class SeaweedFsService {
   }
 
   /**
+   * Streams a Node Readable directly to SeaweedFS Filer via HTTP PUT without
+   * buffering the entire file into Node.js V8 heap memory.
+   */
+  async uploadStream(
+    blobPath: string,
+    stream: Readable,
+    contentType: string = 'application/octet-stream',
+    contentLength?: number
+  ): Promise<boolean> {
+    const cleanPath = blobPath.replace(/^\/+/, '');
+    const targetUrl = `${this.filerUrl}/blobs/${cleanPath}`;
+
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': contentType,
+      };
+      if (typeof contentLength === 'number' && contentLength >= 0) {
+        headers['Content-Length'] = String(contentLength);
+      }
+
+      const putRes = await fetch(targetUrl, {
+        method: 'PUT',
+        headers,
+        body: Readable.toWeb(stream) as any,
+        duplex: 'half',
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      } as any);
+
+      if (putRes.ok) {
+        return true;
+      }
+
+      const errText = await putRes.text().catch(() => '');
+      this.logger.error(`SeaweedFS stream upload failed (${putRes.status}): ${errText}`);
+      throw new Error(`SeaweedFS stream upload failed with status ${putRes.status}: ${errText}`);
+    } catch (err: any) {
+      this.logger.error(`Error streaming blob to SeaweedFS (${cleanPath}): ${err.message}`);
+      throw err;
+    }
+  }
+
+  /**
    * Retrieves raw bytes from SeaweedFS Filer.
    */
   async getBlob(blobPath: string): Promise<ArrayBuffer | null> {
     try {
       const cleanPath = blobPath.replace(/^\/+/, '');
       const targetUrl = `${this.filerUrl}/blobs/${cleanPath}`;
-      const res = await fetch(targetUrl);
+      const res = await fetch(targetUrl, {
+        signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+      });
       if (!res.ok) return null;
       return await res.arrayBuffer();
     } catch (err: any) {
@@ -95,6 +147,7 @@ export class SeaweedFsService {
 
       const upstream = await fetch(targetUrl, {
         headers: forwardHeaders,
+        signal: AbortSignal.timeout(STREAM_HEADERS_TIMEOUT_MS),
       });
 
       if (!upstream.ok) {
@@ -131,7 +184,7 @@ export class SeaweedFsService {
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
 
       if (upstream.body) {
-        Readable.fromWeb(upstream.body as any).pipe(res);
+        pipeStreamSafely(Readable.fromWeb(upstream.body as any), res, this.logger, cleanPath);
       } else {
         res.end();
       }
@@ -150,7 +203,10 @@ export class SeaweedFsService {
     try {
       const cleanPath = blobPath.replace(/^\/+/, '');
       const targetUrl = `${this.filerUrl}/blobs/${cleanPath}`;
-      const res = await fetch(targetUrl, { method: 'DELETE' });
+      const res = await fetch(targetUrl, {
+        method: 'DELETE',
+        signal: AbortSignal.timeout(META_TIMEOUT_MS),
+      });
       return res.ok;
     } catch (err: any) {
       this.logger.error(`Error deleting blob from SeaweedFS (${blobPath}): ${err.message}`);
@@ -165,7 +221,10 @@ export class SeaweedFsService {
     try {
       const cleanPath = blobPath.replace(/^\/+/, '');
       const targetUrl = `${this.filerUrl}/blobs/${cleanPath}`;
-      const res = await fetch(targetUrl, { method: 'HEAD' });
+      const res = await fetch(targetUrl, {
+        method: 'HEAD',
+        signal: AbortSignal.timeout(META_TIMEOUT_MS),
+      });
       return res.ok;
     } catch (_) {
       return false;

@@ -6,6 +6,7 @@ import * as crypto from 'crypto';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service';
 import { RedisService } from '../../infrastructure/redis/redis.service';
 import { SeaweedFsService } from '../../infrastructure/seaweedfs/seaweedfs.service';
+import { pipeStreamSafely } from '../../common/utils/safe-stream';
 import { CreateStatusDto, StatusTypeDto } from './dto/status.dto';
 
 const STATUS_MEDIA_DIR = process.env.STATUS_MEDIA_DIR || path.join(process.cwd(), 'uploads', 'status-media');
@@ -14,6 +15,7 @@ const STATUS_MEDIA_DIR = process.env.STATUS_MEDIA_DIR || path.join(process.cwd()
 export class StatusService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(StatusService.name);
   private cleanupInterval?: NodeJS.Timeout;
+  private isCleaningExpired = false;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -45,49 +47,58 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
   }
 
   async cleanupExpiredStatuses(): Promise<number> {
-    const now = new Date();
-    const expired = await this.prisma.userStatusStory.findMany({
-      where: {
-        expiresAt: { lte: now }
-      },
-      select: {
-        id: true,
-        type: true,
-        content: true
-      }
-    });
+    if (this.isCleaningExpired) return 0;
+    this.isCleaningExpired = true;
 
-    if (expired.length === 0) return 0;
+    try {
+      const now = new Date();
+      const expired = await this.prisma.userStatusStory.findMany({
+        where: {
+          expiresAt: { lte: now }
+        },
+        select: {
+          id: true,
+          type: true,
+          content: true
+        },
+        take: 200
+      });
 
-    let mediaCleaned = 0;
-    for (const story of expired) {
-      const blobId = this.extractBlobId(story.content);
-      if (blobId) {
-        if (this.seaweedFs) {
-          try {
-            await this.seaweedFs.deleteBlob(blobId);
-            mediaCleaned++;
-          } catch (_) {}
-        }
-        try {
-          const localPath = path.join(STATUS_MEDIA_DIR, blobId);
-          if (fs.existsSync(localPath)) {
-            await fs.promises.unlink(localPath);
-          }
-        } catch (_) {}
+      if (expired.length === 0) return 0;
+
+      let mediaCleaned = 0;
+      const BATCH_SIZE = 10;
+      for (let i = 0; i < expired.length; i += BATCH_SIZE) {
+        const batch = expired.slice(i, i + BATCH_SIZE);
+        await Promise.allSettled(
+          batch.map(async (story) => {
+            const blobId = this.extractBlobId(story.content);
+            if (!blobId) return;
+            if (this.seaweedFs) {
+              try {
+                await this.seaweedFs.deleteBlob(blobId);
+                mediaCleaned++;
+              } catch (_) {}
+            }
+            const localPath = path.join(STATUS_MEDIA_DIR, blobId);
+            await fs.promises.unlink(localPath).catch(() => {});
+          })
+        );
       }
+
+      const storyIds = expired.map((s) => s.id);
+      await this.prisma.statusStoryView.deleteMany({
+        where: { storyId: { in: storyIds } }
+      }).catch(() => {});
+      await this.prisma.userStatusStory.deleteMany({
+        where: { id: { in: storyIds } }
+      }).catch(() => {});
+
+      this.logger.log(`Pembersihan otomatis: menghapus ${expired.length} status kedaluwarsa & ${mediaCleaned} berkas media SeaweedFS.`);
+      return expired.length;
+    } finally {
+      this.isCleaningExpired = false;
     }
-
-    const storyIds = expired.map((s) => s.id);
-    await this.prisma.statusStoryView.deleteMany({
-      where: { storyId: { in: storyIds } }
-    }).catch(() => {});
-    await this.prisma.userStatusStory.deleteMany({
-      where: { id: { in: storyIds } }
-    }).catch(() => {});
-
-    this.logger.log(`Pembersihan otomatis: menghapus ${expired.length} status kedaluwarsa & ${mediaCleaned} berkas media SeaweedFS.`);
-    return expired.length;
   }
 
   async createStatus(userId: string, dto: CreateStatusDto) {
@@ -174,27 +185,26 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
       }
     });
 
-    // Enrich views with avatars
-    return Promise.all(
-      stories.map(async (story) => {
-        const enrichedViews = await Promise.all(
-          story.views.map(async (v) => {
-            const avatarUrl = await this.redis.get(`user:${v.viewerId}:avatar`);
-            return {
-              ...v,
-              viewer: {
-                ...v.viewer,
-                avatarUrl
-              }
-            };
-          })
-        );
-        return {
-          ...story,
-          views: enrichedViews
-        };
-      })
+    // Enrich views with avatars using a single batched Redis MGET
+    const viewerIds = Array.from(
+      new Set(stories.flatMap((s) => s.views.map((v) => v.viewerId)))
     );
+    const avatarMap = new Map<string, string | null>();
+    if (viewerIds.length > 0) {
+      const avatarVals = await this.redis.mget(viewerIds.map((id) => `user:${id}:avatar`)).catch(() => []);
+      viewerIds.forEach((id, idx) => avatarMap.set(id, avatarVals[idx] ?? null));
+    }
+
+    return stories.map((story) => ({
+      ...story,
+      views: story.views.map((v) => ({
+        ...v,
+        viewer: {
+          ...v.viewer,
+          avatarUrl: avatarMap.get(v.viewerId) ?? null
+        }
+      }))
+    }));
   }
 
   async getContactsStatuses(userId: string) {
@@ -217,18 +227,9 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
       distinct: ['userId']
     });
 
-    let contactUserIds = contactMembers.map((m) => m.userId);
+    const contactUserIds = contactMembers.map((m) => m.userId);
 
-    // If user has no active conversation partners yet, also discover other active users
-    if (contactUserIds.length === 0) {
-      const activeUsers = await this.prisma.user.findMany({
-        where: { id: { not: userId }, status: 'ACTIVE' },
-        select: { id: true },
-        take: 100
-      });
-      contactUserIds = activeUsers.map((u) => u.id);
-    }
-
+    // Zero-Knowledge Privacy: never expose statuses of random strangers when user has no contacts yet
     if (contactUserIds.length === 0) {
       return [];
     }
@@ -254,16 +255,24 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
       }
     });
 
-    // 3. Group stories by user
+    // 3. Group stories by user with single batched Redis MGET for avatars
+    const uniqueStoryUserIds = Array.from(new Set(stories.map((s) => s.userId)));
+    const avatarMap = new Map<string, string | null>();
+    if (uniqueStoryUserIds.length > 0) {
+      const avatarVals = await this.redis
+        .mget(uniqueStoryUserIds.map((id) => `user:${id}:avatar`))
+        .catch(() => []);
+      uniqueStoryUserIds.forEach((id, idx) => avatarMap.set(id, avatarVals[idx] ?? null));
+    }
+
     const userStoryMap = new Map<string, any>();
     for (const story of stories) {
       if (!userStoryMap.has(story.userId)) {
-        const avatarUrl = await this.redis.get(`user:${story.userId}:avatar`);
         userStoryMap.set(story.userId, {
           userId: story.userId,
           username: story.user.username,
           phoneNumber: story.user.phoneNumber,
-          avatarUrl,
+          avatarUrl: avatarMap.get(story.userId) ?? null,
           stories: []
         });
       }
@@ -323,22 +332,24 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
       }
     });
 
-    return Promise.all(
-      views.map(async (v) => {
-        const avatarUrl = await this.redis.get(`user:${v.viewerId}:avatar`);
-        return {
-          id: v.id,
-          storyId: v.storyId,
-          viewerId: v.viewerId,
-          reaction: v.reaction,
-          viewedAt: v.viewedAt,
-          viewer: {
-            ...v.viewer,
-            avatarUrl
-          }
-        };
-      })
-    );
+    const viewerIds = Array.from(new Set(views.map((v) => v.viewerId)));
+    const avatarMap = new Map<string, string | null>();
+    if (viewerIds.length > 0) {
+      const avatarVals = await this.redis.mget(viewerIds.map((id) => `user:${id}:avatar`)).catch(() => []);
+      viewerIds.forEach((id, idx) => avatarMap.set(id, avatarVals[idx] ?? null));
+    }
+
+    return views.map((v) => ({
+      id: v.id,
+      storyId: v.storyId,
+      viewerId: v.viewerId,
+      reaction: v.reaction,
+      viewedAt: v.viewedAt,
+      viewer: {
+        ...v.viewer,
+        avatarUrl: avatarMap.get(v.viewerId) ?? null
+      }
+    }));
   }
 
   async reactToStatus(userId: string, storyId: string, emoji: string) {
@@ -447,26 +458,41 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
     const now = new Date();
     const results: any[] = [];
 
-    for (const a of announcements) {
+    // Batch announcement meta & target lookups via a single Redis MGET + parallel sismember
+    const metaAndTargetKeys = announcements.flatMap((a) => [
+      `announcement:${a.id}:meta`,
+      `announcement:${a.id}:target`,
+    ]);
+    const [kvVals, viewedFlags] = await Promise.all([
+      this.redis && metaAndTargetKeys.length > 0
+        ? this.redis.mget(metaAndTargetKeys).catch(() => [])
+        : Promise.resolve([]),
+      this.redis
+        ? Promise.all(
+            announcements.map((a) =>
+              this.redis
+                .getClient()
+                .sismember(`announcement:${a.id}:views`, userId)
+                .then((v) => v === 1)
+                .catch(() => false)
+            )
+          )
+        : Promise.resolve(announcements.map(() => false)),
+    ]);
+
+    for (let i = 0; i < announcements.length; i++) {
+      const a = announcements[i];
       let meta: any = {};
       let target: any = { targetType: 'ALL' };
-      let isViewed = false;
+      const isViewed = viewedFlags[i] === true;
 
-      if (this.redis) {
-        try {
-          const metaStr = await this.redis.get(`announcement:${a.id}:meta`);
-          if (metaStr) meta = JSON.parse(metaStr);
-        } catch (_) {}
-
-        try {
-          const targetMeta = await this.redis.get(`announcement:${a.id}:target`);
-          if (targetMeta) target = JSON.parse(targetMeta);
-        } catch (_) {}
-
-        try {
-          const viewed = await this.redis.getClient().sismember(`announcement:${a.id}:views`, userId);
-          isViewed = viewed === 1;
-        } catch (_) {}
+      const metaStr = kvVals[i * 2];
+      if (metaStr) {
+        try { meta = JSON.parse(metaStr); } catch (_) {}
+      }
+      const targetMeta = kvVals[i * 2 + 1];
+      if (targetMeta) {
+        try { target = JSON.parse(targetMeta); } catch (_) {}
       }
 
       // Check target audience
@@ -512,6 +538,50 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
     return { success: true };
   }
 
+  async uploadMediaFromFile(
+    _userId: string,
+    tempFilePath: string,
+    filename: string,
+    mimeType: string,
+    fileSize?: number
+  ) {
+    const defaultExt = mimeType?.startsWith('image/') ? 'jpg' : 'mp4';
+    const rawExt = filename?.split('.').pop()?.toLowerCase() || defaultExt;
+    const cleanExt = rawExt.replace(/[^a-zA-Z0-9]/g, '') || defaultExt;
+    const blobId = `status-${crypto.randomBytes(12).toString('hex')}.${cleanExt}`;
+    const contentType = mimeType || (cleanExt === 'mp4' ? 'video/mp4' : 'image/jpeg');
+
+    const stat = await fs.promises.stat(tempFilePath);
+    const actualSize = typeof fileSize === 'number' && fileSize > 0 ? fileSize : stat.size;
+
+    let seaweedUploaded = false;
+    if (this.seaweedFs) {
+      try {
+        const readStream = fs.createReadStream(tempFilePath);
+        await this.seaweedFs.uploadStream(blobId, readStream, contentType, actualSize);
+        seaweedUploaded = true;
+      } catch (swErr: any) {
+        this.logger.error(`Failed to stream status media to SeaweedFS: ${swErr.message}`);
+      }
+    }
+
+    // Only write local fallback copy if SeaweedFS failed (avoid double disk writes)
+    if (!seaweedUploaded) {
+      if (!fs.existsSync(STATUS_MEDIA_DIR)) {
+        fs.mkdirSync(STATUS_MEDIA_DIR, { recursive: true });
+      }
+      const localFilePath = path.join(STATUS_MEDIA_DIR, blobId);
+      await fs.promises.copyFile(tempFilePath, localFilePath);
+    }
+
+    return {
+      url: `/status/media/${blobId}`,
+      blobId,
+      filename,
+      size: actualSize
+    };
+  }
+
   async uploadMedia(
     userId: string,
     body: { filename: string; mimeType: string; base64Data: string }
@@ -541,15 +611,17 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
-    // 2. Also keep local copy as cache/backup if directory is available
-    try {
-      if (!fs.existsSync(STATUS_MEDIA_DIR)) {
-        fs.mkdirSync(STATUS_MEDIA_DIR, { recursive: true });
+    // 2. Fallback to local disk ONLY if SeaweedFS failed (avoid double disk writes)
+    if (!seaweedUploaded) {
+      try {
+        if (!fs.existsSync(STATUS_MEDIA_DIR)) {
+          fs.mkdirSync(STATUS_MEDIA_DIR, { recursive: true });
+        }
+        const localFilePath = path.join(STATUS_MEDIA_DIR, blobId);
+        await fs.promises.writeFile(localFilePath, buffer);
+      } catch (fsErr: any) {
+        this.logger.warn(`Notice: Local status disk fallback failed: ${fsErr.message}`);
       }
-      const localFilePath = path.join(STATUS_MEDIA_DIR, blobId);
-      await fs.promises.writeFile(localFilePath, buffer);
-    } catch (fsErr: any) {
-      this.logger.warn(`Notice: Local status disk backup skipped: ${fsErr.message}`);
     }
 
     if (!seaweedUploaded && !fs.existsSync(path.join(STATUS_MEDIA_DIR, blobId))) {
@@ -634,13 +706,15 @@ export class StatusService implements OnModuleInit, OnModuleDestroy {
               'Access-Control-Allow-Origin': '*',
               'Cross-Origin-Resource-Policy': 'cross-origin',
             });
-            return stream.pipe(res);
+            pipeStreamSafely(stream, res, this.logger, safeBlobId);
+            return;
           }
 
           res.setHeader('Content-Type', mime);
           res.setHeader('Content-Length', fileSize);
           const stream = fs.createReadStream(localFilePath);
-          return stream.pipe(res);
+          pipeStreamSafely(stream, res, this.logger, safeBlobId);
+          return;
         } catch (err: any) {
           this.logger.error(`Error reading local status file: ${err.message}`);
         }

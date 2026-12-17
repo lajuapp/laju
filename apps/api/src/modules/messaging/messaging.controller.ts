@@ -8,7 +8,7 @@ import {
   UseGuards
 } from '@nestjs/common';
 import { MessagingService } from './messaging.service';
-import { SendMessageDto, EditMessageDto, AddReactionDto } from './dto/message.dto';
+import { SendMessageDto, EditMessageDto, AddReactionDto, MarkReadBatchDto } from './dto/message.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 
@@ -68,6 +68,15 @@ export class MessagingController {
     @Param('id') messageId: string
   ) {
     return this.messagingService.acknowledgeDelivery(deviceId, messageId);
+  }
+
+  @Post('messages/read-batch')
+  markReadBatch(
+    @CurrentUser('userId') userId: string,
+    @CurrentUser('deviceId') deviceId: string,
+    @Body() dto: MarkReadBatchDto
+  ) {
+    return this.messagingService.markReadBatch(userId, deviceId, dto.conversationId, dto.messageIds);
   }
 
   @Post('messages/:id/read')

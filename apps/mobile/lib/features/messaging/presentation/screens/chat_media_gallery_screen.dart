@@ -10,12 +10,14 @@ import '../widgets/voice_note_player.dart';
 
 class ChatLinkItem {
   final String url;
+  final String launchUrl;
   final MessageModel message;
   final String senderName;
   final DateTime timestamp;
 
   ChatLinkItem({
     required this.url,
+    required this.launchUrl,
     required this.message,
     required this.senderName,
     required this.timestamp,
@@ -80,8 +82,6 @@ class _ChatMediaGalleryScreenState extends State<ChatMediaGalleryScreen> with Si
     final audios = <MessageModel>[];
     final links = <ChatLinkItem>[];
 
-    final urlRegex = RegExp(r'(https?:\/\/[^\s]+)', caseSensitive: false);
-
     for (final m in deduplicated) {
       final isImg = _isImageMessage(m);
       final isAud = _isAudioMessage(m);
@@ -95,19 +95,21 @@ class _ChatMediaGalleryScreenState extends State<ChatMediaGalleryScreen> with Si
         docs.add(m);
       }
 
-      // Extract links from content
-      final matches = urlRegex.allMatches(m.content);
-      for (final match in matches) {
-        final url = match.group(0);
-        if (url != null && url.isNotEmpty) {
-          links.add(
-            ChatLinkItem(
-              url: url,
-              message: m,
-              senderName: m.isOutgoing ? 'Anda' : m.senderName,
-              timestamp: m.timestamp,
-            ),
-          );
+      // Extract links from content (skip JSON metadata payloads)
+      if (!m.content.trimLeft().startsWith('{')) {
+        final extracted = LinkHelper.extractLinks(m.content);
+        for (final seg in extracted) {
+          if (seg.type == LinkMatchType.url && seg.launchUrl != null) {
+            links.add(
+              ChatLinkItem(
+                url: seg.text,
+                launchUrl: seg.launchUrl!,
+                message: m,
+                senderName: m.isOutgoing ? 'Anda' : m.senderName,
+                timestamp: m.timestamp,
+              ),
+            );
+          }
         }
       }
     }
@@ -625,8 +627,7 @@ class _ChatMediaGalleryScreenState extends State<ChatMediaGalleryScreen> with Si
             },
           ),
           onTap: () {
-            Clipboard.setData(ClipboardData(text: item.url));
-            LajuToast.info(context, 'Tautan disalin ke clipboard');
+            LinkHelper.openUrl(context, item.launchUrl);
           },
         );
       },

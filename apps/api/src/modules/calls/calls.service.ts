@@ -5,20 +5,28 @@ import {
   BadRequestException,
   ConflictException,
   Optional,
-  Logger
+  Logger,
+  OnModuleInit,
+  OnModuleDestroy
 } from '@nestjs/common';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service';
 import { RedisService } from '../../infrastructure/redis/redis.service';
 import { GotifyService } from '../../infrastructure/gotify/gotify.service';
 import { CallSignalingGateway } from './calls.gateway';
 
+const CALL_BUFFER_TTL_MS = 2 * 60 * 1000; // 2 minutes idle TTL
+const MAX_ACTIVE_CALL_BUFFERS = 200;
+const MAX_MEDIA_CHUNK_CHARS = 512 * 1024; // 512 KB cap per chunk/frame
+
 @Injectable()
-export class CallsService {
+export class CallsService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(CallsService.name);
-  // In-memory real-time media exchange for zero-latency audio & video streaming
+  // Bounded in-memory real-time media exchange with automatic stale-call eviction
   private audioBuffers = new Map<string, Map<string, string[]>>(); // callId -> (userId -> chunks[])
   private videoFrames = new Map<string, Map<string, { frame: string; updatedAt: number }>>(); // callId -> (userId -> frame)
   private callParticipantsCache = new Map<string, Set<string>>(); // callId -> Set<userId>
+  private callLastActivityAt = new Map<string, number>(); // callId -> epoch ms
+  private cleanupInterval?: NodeJS.Timeout;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -26,6 +34,54 @@ export class CallsService {
     @Optional() private readonly gotifyService?: GotifyService,
     @Optional() private readonly callGateway?: CallSignalingGateway
   ) {}
+
+  onModuleInit() {
+    this.cleanupInterval = setInterval(() => {
+      this.sweepStaleCallBuffers();
+    }, 60_000);
+    if (typeof (this.cleanupInterval as any).unref === 'function') {
+      (this.cleanupInterval as any).unref();
+    }
+  }
+
+  onModuleDestroy() {
+    if (this.cleanupInterval) {
+      clearInterval(this.cleanupInterval);
+      this.cleanupInterval = undefined;
+    }
+    this.audioBuffers.clear();
+    this.videoFrames.clear();
+    this.callParticipantsCache.clear();
+    this.callLastActivityAt.clear();
+  }
+
+  private touchCallActivity(callId: string) {
+    this.callLastActivityAt.set(callId, Date.now());
+    if (this.callLastActivityAt.size > MAX_ACTIVE_CALL_BUFFERS) {
+      this.sweepStaleCallBuffers();
+      while (this.callLastActivityAt.size > MAX_ACTIVE_CALL_BUFFERS) {
+        const oldestCallId = this.callLastActivityAt.keys().next().value;
+        if (!oldestCallId) break;
+        this.evictCallBuffers(oldestCallId);
+      }
+    }
+  }
+
+  private evictCallBuffers(callId: string) {
+    this.audioBuffers.delete(callId);
+    this.videoFrames.delete(callId);
+    this.callParticipantsCache.delete(callId);
+    this.callLastActivityAt.delete(callId);
+  }
+
+  private sweepStaleCallBuffers() {
+    const cutoff = Date.now() - CALL_BUFFER_TTL_MS;
+    for (const [callId, lastAt] of this.callLastActivityAt.entries()) {
+      if (lastAt < cutoff) {
+        this.evictCallBuffers(callId);
+      }
+    }
+  }
 
   async createCall(callerUserId: string, callerDeviceId: string, calleeUserId: string, isVideo?: boolean) {
     if (!calleeUserId || typeof calleeUserId !== 'string' || calleeUserId.startsWith('conv-') || calleeUserId.startsWith('grp-') || calleeUserId === 'm-you') {
@@ -226,13 +282,11 @@ export class CallsService {
         isVideo: !!isVideo
       };
 
-      await this.redis.publish(
-        `user:${resolvedCalleeUserId}`,
-        JSON.stringify(incomingPayload)
-      );
-
-      // Notify callee via WebSocket gateway directly (instant, no polling needed)
-      this.callGateway?.notifyUser(resolvedCalleeUserId, incomingPayload);
+      const incomingStr = JSON.stringify(incomingPayload);
+      await Promise.all([
+        this.redis.publish(`user:${resolvedCalleeUserId}`, incomingStr).catch(() => {}),
+        this.redis.publish(`call:user:${resolvedCalleeUserId}`, incomingStr).catch(() => {}),
+      ]);
 
       // Trigger high-priority push notification across all registered tokens for callee
       if (this.gotifyService) {
@@ -398,13 +452,12 @@ export class CallsService {
         isVideo: !!isVideo
       };
 
+      const incomingStr = JSON.stringify(incomingPayload);
       for (const member of otherMembers) {
-        await this.redis.publish(
-          `user:${member.userId}`,
-          JSON.stringify(incomingPayload)
-        ).catch(() => {});
-
-        this.callGateway?.notifyUser(member.userId, incomingPayload);
+        await Promise.all([
+          this.redis.publish(`user:${member.userId}`, incomingStr).catch(() => {}),
+          this.redis.publish(`call:user:${member.userId}`, incomingStr).catch(() => {}),
+        ]);
 
         if (this.gotifyService) {
           const pushToken = member.user.devices[0]?.pushToken;
@@ -455,16 +508,28 @@ export class CallsService {
       safeCalleeDeviceId = `${safeCalleeDeviceId}-callee`;
     }
 
-    await this.prisma.$transaction([
-      this.prisma.call.update({
-        where: { id: callId },
+    // Atomic conditional state transition: never overwrite an already ENDED or REJECTED call back to CONNECTED
+    const accepted = await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.call.updateMany({
+        where: {
+          id: callId,
+          state: { in: ['INITIATED', 'RINGING', 'CONNECTED'] }
+        },
         data: { state: 'CONNECTED' }
-      }),
-      this.prisma.callParticipant.update({
+      });
+      if (updated.count === 0) {
+        return false;
+      }
+      await tx.callParticipant.update({
         where: { id: participant.id },
         data: { state: 'CONNECTED', joinedAt: new Date(), deviceId: safeCalleeDeviceId }
-      })
-    ]);
+      });
+      return true;
+    });
+
+    if (!accepted) {
+      throw new ConflictException('Panggilan sudah berakhir atau dibatalkan');
+    }
 
     const acceptedPayload = {
       type: 'CALL_ACCEPTED',
@@ -490,16 +555,25 @@ export class CallsService {
   }
 
   async rejectCall(userId: string, callId: string) {
-    await this.prisma.$transaction([
-      this.prisma.call.update({
-        where: { id: callId },
+    // Atomic conditional state transition: only reject while INITIATED or RINGING
+    const transitioned = await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.call.updateMany({
+        where: {
+          id: callId,
+          state: { in: ['INITIATED', 'RINGING'] }
+        },
         data: { state: 'REJECTED', endedAt: new Date() }
-      }),
-      this.prisma.callParticipant.updateMany({
-        where: { callId, userId },
+      });
+      await tx.callParticipant.updateMany({
+        where: { callId, userId, leftAt: null },
         data: { state: 'REJECTED', leftAt: new Date() }
-      })
-    ]);
+      });
+      return updated.count > 0;
+    });
+
+    if (!transitioned) {
+      return { success: true, alreadyHandled: true };
+    }
 
     const rejectedPayload = {
       type: 'CALL_REJECTED',
@@ -507,17 +581,20 @@ export class CallsService {
       userId
     };
 
-    await this.redis.publish(`call:${callId}`, JSON.stringify(rejectedPayload));
+    const rejectedStr = JSON.stringify(rejectedPayload);
+    await this.redis.publish(`call:${callId}`, rejectedStr).catch(() => {});
 
     try {
       const participants = await this.prisma.callParticipant.findMany({
         where: { callId },
         select: { userId: true }
       });
-      for (const p of participants) {
-        await this.redis.publish(`user:${p.userId}`, JSON.stringify(rejectedPayload));
-        this.callGateway?.notifyUser(p.userId, rejectedPayload);
-      }
+      await Promise.all(
+        participants.flatMap((p) => [
+          this.redis.publish(`call:user:${p.userId}`, rejectedStr).catch(() => {}),
+          this.redis.publish(`user:${p.userId}`, rejectedStr).catch(() => {}),
+        ])
+      );
     } catch (_) {}
 
     this.recordCallLogMessage(callId, 'REJECTED', 0).catch((err) => {
@@ -566,16 +643,27 @@ export class CallsService {
       }
     }
 
-    await this.prisma.$transaction([
-      this.prisma.call.update({
-        where: { id: callId },
+    // Atomic conditional state transition: prevents double CALL_ENDED / duplicate call logs
+    // when both caller and callee tap hang-up at the exact same millisecond.
+    const transitioned = await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.call.updateMany({
+        where: {
+          id: callId,
+          state: { notIn: ['ENDED', 'REJECTED'] }
+        },
         data: { state: 'ENDED', endedAt: new Date() }
-      }),
-      this.prisma.callParticipant.updateMany({
-        where: { callId, userId },
+      });
+      await tx.callParticipant.updateMany({
+        where: { callId, userId, leftAt: null },
         data: { leftAt: new Date() }
-      })
-    ]);
+      });
+      return updated.count > 0;
+    });
+
+    if (!transitioned) {
+      this.evictCallBuffers(callId);
+      return { success: true, alreadyEnded: true };
+    }
 
     const endedPayload = {
       type: 'CALL_ENDED',
@@ -583,22 +671,23 @@ export class CallsService {
       userId
     };
 
-    await this.redis.publish(`call:${callId}`, JSON.stringify(endedPayload));
+    const endedStr = JSON.stringify(endedPayload);
+    await this.redis.publish(`call:${callId}`, endedStr).catch(() => {});
 
     try {
       const participants = await this.prisma.callParticipant.findMany({
         where: { callId },
         select: { userId: true }
       });
-      for (const p of participants) {
-        await this.redis.publish(`user:${p.userId}`, JSON.stringify(endedPayload));
-        this.callGateway?.notifyUser(p.userId, endedPayload);
-      }
+      await Promise.all(
+        participants.flatMap((p) => [
+          this.redis.publish(`call:user:${p.userId}`, endedStr).catch(() => {}),
+          this.redis.publish(`user:${p.userId}`, endedStr).catch(() => {}),
+        ])
+      );
     } catch (_) {}
 
-    this.audioBuffers.delete(callId);
-    this.videoFrames.delete(callId);
-    this.callParticipantsCache.delete(callId);
+    this.evictCallBuffers(callId);
 
     const calleeParticipant = call.participants.find((p) => p.userId !== call.initiatorId);
     const isMissed = !calleeParticipant || calleeParticipant.state === 'RINGING' || !calleeParticipant.joinedAt;
@@ -850,10 +939,14 @@ export class CallsService {
   }
 
   async pushAudioChunk(userId: string, callId: string, chunkBase64: string) {
+    if (!chunkBase64 || chunkBase64.length > MAX_MEDIA_CHUNK_CHARS) {
+      throw new BadRequestException('Ukuran audio chunk melebihi batas maksimum');
+    }
     const isParticipant = await this.verifyParticipantCached(callId, userId);
     if (!isParticipant) {
       throw new ForbiddenException('Not a participant in this call');
     }
+    this.touchCallActivity(callId);
 
     // Fast in-memory buffer (<1ms, zero DB latency)
     let callQueues = this.audioBuffers.get(callId);
@@ -871,14 +964,18 @@ export class CallsService {
       userQueue.shift();
     }
 
-    // Non-blocking Redis sync if available
+    // Non-blocking Redis pipeline sync (1 roundtrip instead of 3 separate commands)
     try {
       const redisClient = this.redis.getClient();
       if (redisClient) {
         const key = `call:${callId}:audio:${userId}`;
-        redisClient.rpush(key, chunkBase64).catch(() => {});
-        redisClient.ltrim(key, -30, -1).catch(() => {});
-        redisClient.expire(key, 10).catch(() => {});
+        if (typeof redisClient.pipeline === 'function') {
+          redisClient.pipeline().rpush(key, chunkBase64).ltrim(key, -30, -1).expire(key, 10).exec().catch(() => {});
+        } else {
+          redisClient.rpush(key, chunkBase64).catch(() => {});
+          redisClient.ltrim(key, -30, -1).catch(() => {});
+          redisClient.expire(key, 10).catch(() => {});
+        }
       }
     } catch (_) {}
 
@@ -919,10 +1016,14 @@ export class CallsService {
   }
 
   async pushVideoFrame(userId: string, callId: string, frameBase64: string) {
+    if (!frameBase64 || frameBase64.length > MAX_MEDIA_CHUNK_CHARS) {
+      throw new BadRequestException('Ukuran video frame melebihi batas maksimum');
+    }
     const isParticipant = await this.verifyParticipantCached(callId, userId);
     if (!isParticipant) {
       throw new ForbiddenException('Not a participant in this call');
     }
+    this.touchCallActivity(callId);
 
     let callFrames = this.videoFrames.get(callId);
     if (!callFrames) {
@@ -1124,80 +1225,109 @@ export class CallsService {
       take: 50
     });
 
-    return Promise.all(
-      calls.map(async (call) => {
-        let isVideo = false;
-        let isGroup = false;
-        let groupName: string | undefined;
-        let conversationId: string | undefined;
+    if (calls.length === 0) {
+      return [];
+    }
 
+    // Batch fetch all call:<id>:meta keys in a single Redis MGET instead of N individual gets
+    const metaKeys = calls.map((c) => `call:${c.id}:meta`);
+    let metaVals: (string | null)[] = [];
+    try {
+      if (typeof this.redis.mget === 'function') {
+        metaVals = await this.redis.mget(metaKeys);
+      } else {
+        metaVals = await Promise.all(metaKeys.map((k) => this.redis.get(k).catch(() => null)));
+      }
+    } catch (_) {}
+
+    // Batch fetch any missing contact user profiles in a single Prisma findMany (avoid N+1)
+    const missingContactIds = new Set<string>();
+    for (const call of calls) {
+      const isInitiator = call.initiatorId === userId;
+      if (isInitiator) {
+        const other = call.participants.find((p) => p.userId !== userId);
+        if (!other?.user && other?.userId) missingContactIds.add(other.userId);
+      } else {
+        const init = call.participants.find((p) => p.userId === call.initiatorId);
+        if (!init?.user && call.initiatorId) missingContactIds.add(call.initiatorId);
+      }
+    }
+
+    const missingUsersMap = new Map<string, { id: string; username: string; phoneNumber?: string | null }>();
+    if (missingContactIds.size > 0) {
+      const fetched = await this.prisma.user.findMany({
+        where: { id: { in: Array.from(missingContactIds) } },
+        select: { id: true, username: true, phoneNumber: true }
+      });
+      for (const u of fetched) {
+        missingUsersMap.set(u.id, u);
+      }
+    }
+
+    return calls.map((call, idx) => {
+      let isVideo = false;
+      let isGroup = false;
+      let groupName: string | undefined;
+      let conversationId: string | undefined;
+
+      const meta = metaVals[idx];
+      if (meta) {
         try {
-          const meta = await this.redis.get(`call:${call.id}:meta`);
-          if (meta) {
-            const parsed = JSON.parse(meta);
-            isVideo = !!parsed.isVideo;
-            isGroup = !!parsed.isGroup;
-            groupName = parsed.groupName;
-            conversationId = parsed.conversationId;
-          }
+          const parsed = JSON.parse(meta);
+          isVideo = !!parsed.isVideo;
+          isGroup = !!parsed.isGroup;
+          groupName = parsed.groupName;
+          conversationId = parsed.conversationId;
         } catch (_) {}
+      }
 
-        const isInitiator = call.initiatorId === userId;
-        const otherParticipant = call.participants.find((p) => p.userId !== userId);
+      const isInitiator = call.initiatorId === userId;
+      const otherParticipant = call.participants.find((p) => p.userId !== userId);
 
-        let contactUser: { id: string; username: string; phoneNumber?: string | null } | null = null;
-        if (isInitiator) {
-          contactUser = otherParticipant?.user || null;
-          if (!contactUser && otherParticipant?.userId) {
-            contactUser = await this.prisma.user.findUnique({
-              where: { id: otherParticipant.userId },
-              select: { id: true, username: true, phoneNumber: true }
-            });
-          }
-        } else {
-          contactUser = call.participants.find((p) => p.userId === call.initiatorId)?.user || null;
-          if (!contactUser && call.initiatorId) {
-            contactUser = await this.prisma.user.findUnique({
-              where: { id: call.initiatorId },
-              select: { id: true, username: true, phoneNumber: true }
-            });
-          }
-        }
+      let contactUser: { id: string; username: string; phoneNumber?: string | null } | null = null;
+      if (isInitiator) {
+        contactUser =
+          otherParticipant?.user ||
+          (otherParticipant?.userId ? missingUsersMap.get(otherParticipant.userId) || null : null);
+      } else {
+        contactUser =
+          call.participants.find((p) => p.userId === call.initiatorId)?.user ||
+          (call.initiatorId ? missingUsersMap.get(call.initiatorId) || null : null);
+      }
 
-        const calleePart = call.participants.find((p) => p.userId !== call.initiatorId);
-        const wasConnected = calleePart?.state === 'CONNECTED' || (calleePart?.joinedAt != null && calleePart?.leftAt != null);
+      const calleePart = call.participants.find((p) => p.userId !== call.initiatorId);
+      const wasConnected = calleePart?.state === 'CONNECTED' || (calleePart?.joinedAt != null && calleePart?.leftAt != null);
 
-        let status = 'completed';
-        if (call.state === 'REJECTED') {
-          status = 'rejected';
-        } else if (call.state === 'INITIATED' || call.state === 'RINGING' || (!wasConnected && call.state === 'ENDED')) {
-          status = isInitiator ? 'cancelled' : 'missed';
-        }
+      let status = 'completed';
+      if (call.state === 'REJECTED') {
+        status = 'rejected';
+      } else if (call.state === 'INITIATED' || call.state === 'RINGING' || (!wasConnected && call.state === 'ENDED')) {
+        status = isInitiator ? 'cancelled' : 'missed';
+      }
 
-        let durationSeconds = 0;
-        if (wasConnected && call.startedAt && call.endedAt) {
-          durationSeconds = Math.max(0, Math.floor((call.endedAt.getTime() - call.startedAt.getTime()) / 1000));
-        }
+      let durationSeconds = 0;
+      if (wasConnected && call.startedAt && call.endedAt) {
+        durationSeconds = Math.max(0, Math.floor((call.endedAt.getTime() - call.startedAt.getTime()) / 1000));
+      }
 
-        return {
-          id: call.id,
-          initiatorId: call.initiatorId,
-          isOutgoing: isInitiator,
-          state: call.state,
-          status,
-          startedAt: call.startedAt,
-          endedAt: call.endedAt,
-          durationSeconds,
-          isVideo,
-          isGroup: !!isGroup,
-          groupName: groupName || undefined,
-          conversationId: conversationId || undefined,
-          contactId: isGroup ? conversationId : (contactUser?.id || (isInitiator ? otherParticipant?.userId : call.initiatorId)),
-          contactName: isGroup ? (groupName || 'Panggilan Grup') : (contactUser?.username || 'Kontak'),
-          contactPhone: contactUser?.phoneNumber || null
-        };
-      })
-    );
+      return {
+        id: call.id,
+        initiatorId: call.initiatorId,
+        isOutgoing: isInitiator,
+        state: call.state,
+        status,
+        startedAt: call.startedAt,
+        endedAt: call.endedAt,
+        durationSeconds,
+        isVideo,
+        isGroup: !!isGroup,
+        groupName: groupName || undefined,
+        conversationId: conversationId || undefined,
+        contactId: isGroup ? conversationId : (contactUser?.id || (isInitiator ? otherParticipant?.userId : call.initiatorId)),
+        contactName: isGroup ? (groupName || 'Panggilan Grup') : (contactUser?.username || 'Kontak'),
+        contactPhone: contactUser?.phoneNumber || null
+      };
+    });
   }
 
   async clearCallHistory(userId: string) {

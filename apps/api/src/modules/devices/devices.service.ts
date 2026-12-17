@@ -24,7 +24,9 @@ import { GotifyService } from '../../infrastructure/gotify/gotify.service';
 @Injectable()
 export class DevicesService {
   private readonly logger = new Logger(DevicesService.name);
-  // In-memory fallback challenge cache (Map: challenge -> { expiresAt, deviceUuid })
+  // Bounded in-memory fallback challenge cache (Map: challenge -> { expiresAt, deviceUuid })
+  private static readonly MAX_CHALLENGE_CACHE = 5_000;
+  private lastChallengeSweepAt = 0;
   private readonly memoryChallengeCache = new Map<
     string,
     { expiresAt: number; deviceUuid?: string }
@@ -59,19 +61,26 @@ export class DevicesService {
       this.logger.warn(`Redis challenge storage failed: ${err.message}. Using fallback in-memory cache.`);
     }
 
-    // In-memory fallback
+    // Bounded in-memory fallback with throttled expired cleanup (avoids O(N) scan on every request)
+    const now = Date.now();
+    if (now - this.lastChallengeSweepAt >= 30_000 || this.memoryChallengeCache.size >= DevicesService.MAX_CHALLENGE_CACHE) {
+      this.lastChallengeSweepAt = now;
+      for (const [key, val] of this.memoryChallengeCache.entries()) {
+        if (val.expiresAt < now) {
+          this.memoryChallengeCache.delete(key);
+        }
+      }
+      while (this.memoryChallengeCache.size >= DevicesService.MAX_CHALLENGE_CACHE) {
+        const oldestKey = this.memoryChallengeCache.keys().next().value;
+        if (!oldestKey) break;
+        this.memoryChallengeCache.delete(oldestKey);
+      }
+    }
+
     this.memoryChallengeCache.set(nonce, {
       expiresAt: expiresAt.getTime(),
       deviceUuid: dto?.deviceUuid
     });
-
-    // Cleanup expired memory items
-    const now = Date.now();
-    for (const [key, val] of this.memoryChallengeCache.entries()) {
-      if (val.expiresAt < now) {
-        this.memoryChallengeCache.delete(key);
-      }
-    }
 
     // Check if device is registered
     let isRegistered = false;
@@ -623,6 +632,10 @@ export class DevicesService {
       })
     ]);
 
+    if (typeof this.redisService?.del === 'function') {
+      await this.redisService.del(`auth:ok:${userId}:${deviceId}`).catch(() => {});
+    }
+
     return { success: true, message: 'Device revoked' };
   }
 
@@ -734,54 +747,75 @@ export class DevicesService {
         take: 5
       });
 
-      for (const mp of missedParticipants) {
-        const caller = await this.prisma.user.findUnique({
-          where: { id: mp.call.initiatorId },
-          select: { username: true }
-        });
-        let isVideo = false;
-        let conversationId = '';
-        try {
-          const metaStr = await this.redisService.get(`call:${mp.callId}:meta`);
-          if (metaStr) {
-            const meta = JSON.parse(metaStr);
-            isVideo = !!meta.isVideo;
-            conversationId = meta.conversationId || '';
-          }
-        } catch (_) {}
+      if (missedParticipants.length > 0) {
+        const initiatorIds = Array.from(new Set(missedParticipants.map((mp) => mp.call.initiatorId)));
+        const metaKeys = missedParticipants.map((mp) => `call:${mp.callId}:meta`);
 
-        events.push({
-          type: 'CALL_MISSED',
-          callId: mp.callId,
-          conversationId,
-          initiatorId: mp.call.initiatorId,
-          initiatorName: caller?.username || 'Kontak',
-          isVideo,
-          timestamp: mp.call.startedAt.getTime()
-        });
+        const [callers, metaValues] = await Promise.all([
+          this.prisma.user.findMany({
+            where: { id: { in: initiatorIds } },
+            select: { id: true, username: true }
+          }),
+          typeof (this.redisService as any)?.mget === 'function'
+            ? this.redisService.mget(metaKeys).catch(() => metaKeys.map(() => null))
+            : Promise.all(metaKeys.map((k) => this.redisService.get(k).catch(() => null)))
+        ]);
+
+        const callerNameMap = new Map(callers.map((c) => [c.id, c.username]));
+
+        for (let i = 0; i < missedParticipants.length; i++) {
+          const mp = missedParticipants[i];
+          let isVideo = false;
+          let conversationId = '';
+          const metaStr = metaValues[i];
+          if (metaStr) {
+            try {
+              const meta = JSON.parse(metaStr);
+              isVideo = !!meta.isVideo;
+              conversationId = meta.conversationId || '';
+            } catch (_) {}
+          }
+
+          events.push({
+            type: 'CALL_MISSED',
+            callId: mp.callId,
+            conversationId,
+            initiatorId: mp.call.initiatorId,
+            initiatorName: callerNameMap.get(mp.call.initiatorId) || 'Kontak',
+            isVideo,
+            timestamp: mp.call.startedAt.getTime()
+          });
+        }
       }
 
       // 4. Check for unread incoming messages (state = 'SENT') since sinceDate
-      const unreadMessages = await this.prisma.message.findMany({
-        where: {
-          senderUserId: { not: userId },
-          state: 'SENT',
-          nonce: { not: 'call-log' },
-          createdAt: { gte: sinceDate },
-          conversation: {
-            members: {
-              some: { userId, leftAt: null }
-            }
-          }
-        },
-        include: {
-          senderUser: {
-            select: { id: true, username: true }
-          }
-        },
-        orderBy: { createdAt: 'asc' },
-        take: 10
+      // Fetch active conversation IDs first to leverage composite index (conversationId, state, createdAt)
+      // instead of a nested relational join across conversation_members.
+      const userMemberships = await this.prisma.conversationMember.findMany({
+        where: { userId, leftAt: null },
+        select: { conversationId: true }
       });
+      const userConvIds = userMemberships.map((m) => m.conversationId);
+
+      const unreadMessages =
+        userConvIds.length === 0
+          ? []
+          : await this.prisma.message.findMany({
+              where: {
+                conversationId: { in: userConvIds },
+                senderUserId: { not: userId },
+                state: 'SENT',
+                nonce: { not: 'call-log' },
+                createdAt: { gte: sinceDate }
+              },
+              include: {
+                senderUser: {
+                  select: { id: true, username: true }
+                }
+              },
+              orderBy: { createdAt: 'asc' },
+              take: 10
+            });
 
       for (const msg of unreadMessages) {
         const senderName = msg.senderUser?.username || 'Pesan Baru';

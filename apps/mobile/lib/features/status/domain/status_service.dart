@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import '../../../../core/core.dart';
@@ -35,59 +34,55 @@ class StatusService {
 
         final file = File(imagePath);
         if (await file.exists()) {
-          final bytes = await file.readAsBytes();
-          final b64 = base64Encode(bytes);
           final rawExt = file.path.split('.').last.toLowerCase();
           final mimeType = (rawExt == 'png') ? 'image/png' : 'image/jpeg';
+          final fileName = file.path.split(Platform.pathSeparator).last;
 
-          // Try uploading to server endpoint first for optimal streaming & storage
-          try {
-            final uploadRes = await ApiClient.instance.post(
-              ApiEndpoints.statusUpload,
-              body: {
-                'filename': file.path.split('/').last,
-                'mimeType': mimeType,
-                'base64Data': b64,
-              },
-            );
-            if (uploadRes.isSuccess && uploadRes.rawJson is Map && uploadRes.rawJson['url'] != null) {
-              processedContent = uploadRes.rawJson['url'].toString();
-            } else {
-              processedContent = 'data:$mimeType;base64,$b64';
-            }
-          } catch (_) {
-            processedContent = 'data:$mimeType;base64,$b64';
+          final uploadRes = await ApiClient.instance.postMultipartFile(
+            ApiEndpoints.statusUpload,
+            file: file,
+            fieldName: 'file',
+            filename: fileName,
+            mimeType: mimeType,
+            fields: {
+              'filename': fileName,
+              'mimeType': mimeType,
+            },
+          );
+          if (uploadRes.isSuccess && uploadRes.rawJson is Map && uploadRes.rawJson['url'] != null) {
+            processedContent = uploadRes.rawJson['url'].toString();
+          } else {
+            debugPrint('[StatusService] Multipart image status upload failed: ${uploadRes.errorMessage}');
+            return null;
           }
         }
       } else if (type == 'VIDEO' && !content.startsWith('http') && !content.startsWith('data:video')) {
         final file = File(content);
         if (await file.exists()) {
-          final bytes = await file.readAsBytes();
-          final b64 = base64Encode(bytes);
-          // Try uploading to server endpoint first for optimal streaming
-          try {
-            final uploadRes = await ApiClient.instance.post(
-              ApiEndpoints.statusUpload,
-              body: {
-                'filename': file.path.split('/').last,
-                'mimeType': 'video/mp4',
-                'base64Data': b64,
-              },
-              timeout: const Duration(seconds: 120),
-            );
-            if (uploadRes.isSuccess && uploadRes.rawJson is Map && uploadRes.rawJson['url'] != null) {
-              processedContent = uploadRes.rawJson['url'].toString();
-              // Cache local video file under the remote URL key so opening own status plays immediately
-              await LajuMediaCacheManager.instance.putFile(processedContent, file);
-              final resolved = resolveMediaUrl(processedContent);
-              if (resolved != processedContent) {
-                await LajuMediaCacheManager.instance.putFile(resolved, file);
-              }
-            } else {
-              processedContent = 'data:video/mp4;base64,$b64';
+          final fileName = file.path.split(Platform.pathSeparator).last;
+          final uploadRes = await ApiClient.instance.postMultipartFile(
+            ApiEndpoints.statusUpload,
+            file: file,
+            fieldName: 'file',
+            filename: fileName,
+            mimeType: 'video/mp4',
+            fields: {
+              'filename': fileName,
+              'mimeType': 'video/mp4',
+            },
+            timeout: const Duration(seconds: 120),
+          );
+          if (uploadRes.isSuccess && uploadRes.rawJson is Map && uploadRes.rawJson['url'] != null) {
+            processedContent = uploadRes.rawJson['url'].toString();
+            // Cache local video file under the remote URL key so opening own status plays immediately
+            await LajuMediaCacheManager.instance.putFile(processedContent, file);
+            final resolved = resolveMediaUrl(processedContent);
+            if (resolved != processedContent) {
+              await LajuMediaCacheManager.instance.putFile(resolved, file);
             }
-          } catch (_) {
-            processedContent = 'data:video/mp4;base64,$b64';
+          } else {
+            debugPrint('[StatusService] Multipart video status upload failed: ${uploadRes.errorMessage}');
+            return null;
           }
         }
       }

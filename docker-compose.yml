@@ -1,5 +1,11 @@
 name: laju
 
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   api:
     build:
@@ -7,11 +13,13 @@ services:
       dockerfile: apps/api/Dockerfile
     restart: unless-stopped
     stop_grace_period: 25s
-    command: sh -c "node_modules/.bin/prisma db push --accept-data-loss --skip-generate || npx prisma db push --accept-data-loss --skip-generate || true; exec node dist/main.js"
+    logging: *default-logging
+    command: sh -c "node_modules/.bin/prisma db push --skip-generate || npx prisma db push --skip-generate || true; exec node dist/main.js"
     env_file:
       - .env
     environment:
       PORT: "3000"
+      NODE_OPTIONS: ${API_NODE_OPTIONS:---max-old-space-size=512}
       SEAWEEDFS_FILER_URL: ${SEAWEEDFS_FILER_URL:-http://seaweedfs-filer:8888}
     volumes:
       - admin_media_data:/app/uploads
@@ -20,6 +28,9 @@ services:
       - "3000"
     deploy:
       replicas: 1
+      resources:
+        limits:
+          memory: 768M
       update_config:
         order: start-first
         failure_action: rollback
@@ -42,9 +53,16 @@ services:
       context: .
       dockerfile: apps/api/Dockerfile
     restart: unless-stopped
+    logging: *default-logging
     command: ["node", "dist/worker/main.js"]
     env_file:
       - .env
+    environment:
+      NODE_OPTIONS: ${WORKER_NODE_OPTIONS:---max-old-space-size=256}
+    deploy:
+      resources:
+        limits:
+          memory: 384M
     healthcheck:
       test: ["CMD-SHELL", "ps aux | grep 'worker/main.js' | grep -v grep || exit 1"]
       interval: 15s
@@ -68,6 +86,7 @@ services:
         VITE_API_URL: ${VITE_API_URL:-https://api.laju.chat}
     restart: unless-stopped
     stop_grace_period: 15s
+    logging: *default-logging
     env_file:
       - .env
     expose:
@@ -98,15 +117,20 @@ services:
         NEXT_PUBLIC_APP_URL: ${NEXT_PUBLIC_APP_URL:-https://laju.chat}
     restart: unless-stopped
     stop_grace_period: 15s
+    logging: *default-logging
     environment:
       HOSTNAME: "0.0.0.0"
       PORT: "3002"
+      NODE_OPTIONS: ${PORTAL_NODE_OPTIONS:---max-old-space-size=384}
     env_file:
       - .env
     expose:
       - "3002"
     deploy:
       replicas: 1
+      resources:
+        limits:
+          memory: 512M
       update_config:
         order: start-first
         failure_action: rollback
@@ -126,6 +150,7 @@ services:
     container_name: laju-postgres
     image: postgres:16-alpine
     restart: unless-stopped
+    logging: *default-logging
     environment:
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
@@ -143,12 +168,13 @@ services:
     container_name: laju-redis
     image: redis:8-alpine
     restart: unless-stopped
+    logging: *default-logging
     command: >
       sh -c "
         if [ -n \"$$REDIS_PASSWORD\" ]; then
-          exec redis-server --requirepass \"$$REDIS_PASSWORD\" --appendonly yes
+          exec redis-server --requirepass \"$$REDIS_PASSWORD\" --appendonly yes --maxmemory ${REDIS_MAXMEMORY:-256mb} --maxmemory-policy volatile-lru
         else
-          exec redis-server --appendonly yes
+          exec redis-server --appendonly yes --maxmemory ${REDIS_MAXMEMORY:-256mb} --maxmemory-policy volatile-lru
         fi
       "
     environment:
@@ -173,6 +199,7 @@ services:
     container_name: laju-gotify
     image: gotify/server:latest
     restart: unless-stopped
+    logging: *default-logging
     environment:
       GOTIFY_DEFAULTUSER_NAME: ${GOTIFY_DEFAULTUSER_NAME:-lajuadmin}
       GOTIFY_DEFAULTUSER_PASS: ${GOTIFY_DEFAULTUSER_PASS:-laju_gotify_secure_pass_123}
@@ -184,6 +211,7 @@ services:
     container_name: laju-seaweedfs-master
     image: chrislusf/seaweedfs:latest
     restart: unless-stopped
+    logging: *default-logging
     entrypoint: ["sh", "-c", "mkdir -p /data/mdata && chmod -R 777 /data && exec weed master -port=9333 -ip=seaweedfs-master -mdir=/data/mdata"]
     environment:
       PORT: ""
@@ -195,6 +223,7 @@ services:
     container_name: laju-seaweedfs-volume
     image: chrislusf/seaweedfs:latest
     restart: unless-stopped
+    logging: *default-logging
     entrypoint: ["sh", "-c", "mkdir -p /data/vdata && chmod -R 777 /data && exec weed volume -port=8080 -ip=seaweedfs-volume -mserver=seaweedfs-master:9333 -dir=/data/vdata"]
     environment:
       PORT: ""
@@ -207,6 +236,7 @@ services:
     container_name: laju-seaweedfs-filer
     image: chrislusf/seaweedfs:latest
     restart: unless-stopped
+    logging: *default-logging
     entrypoint: ["sh", "-c", "mkdir -p /data/fdata && chmod -R 777 /data && exec weed filer -port=8888 -ip=seaweedfs-filer -master=seaweedfs-master:9333 -defaultStoreDir=/data/fdata"]
     environment:
       PORT: ""

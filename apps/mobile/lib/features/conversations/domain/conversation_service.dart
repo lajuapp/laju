@@ -46,12 +46,112 @@ class ConversationService {
   }
   static final ConversationService instance = ConversationService._();
 
+  static const int _maxSeenMessageIds = 2000;
   final Set<String> _seenMessageIds = {};
+  final Set<String> _notifiedMessageIds = {};
+  final Set<String> _markedReadMessageIds = {};
+  final Map<String, int> _lastSequenceByConv = {};
+  Future<List<ConversationModel>>? _inFlightFetchConversations;
+
+  void _recordSeenMessageId(String messageId) {
+    if (messageId.isEmpty) return;
+    if (_seenMessageIds.contains(messageId)) return;
+    if (_seenMessageIds.length >= _maxSeenMessageIds) {
+      _seenMessageIds.remove(_seenMessageIds.first);
+    }
+    _seenMessageIds.add(messageId);
+  }
+
+  bool _claimMessageNotification(String messageId) {
+    if (messageId.isEmpty) return true;
+    if (_notifiedMessageIds.contains(messageId)) return false;
+    if (_notifiedMessageIds.length >= 500) {
+      _notifiedMessageIds.remove(_notifiedMessageIds.first);
+    }
+    _notifiedMessageIds.add(messageId);
+    return true;
+  }
+
+  void _notifyIncomingForegroundMessage({
+    required String messageId,
+    required String conversationId,
+    required String title,
+    required String preview,
+    required bool isGroup,
+    String? avatarUrl,
+  }) {
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (lifecycle != null && lifecycle != AppLifecycleState.resumed) {
+      return;
+    }
+    if (isConversationOpen(conversationId)) return;
+    if (!_claimMessageNotification(messageId)) return;
+
+    AppNotificationService.instance.showIncomingMessage(
+      conversationId: conversationId,
+      senderName: title,
+      message: preview,
+      isGroup: isGroup,
+      avatarUrl: avatarUrl,
+      onOpenChat: () {
+        AppNavigation.navigatorKey.currentState?.push(
+          MaterialPageRoute(
+            builder: (_) => ChatScreen(
+              conversationId: conversationId,
+              title: title,
+              isGroup: isGroup,
+              avatarUrl: avatarUrl,
+            ),
+          ),
+        );
+      },
+      onQuickReply: (replyText) {
+        sendMessage(
+          conversationId: conversationId,
+          text: replyText,
+        );
+      },
+    );
+  }
+
+  int? getLastSequence(String conversationId) {
+    final realId = resolveConversationId(conversationId);
+    final a = _lastSequenceByConv[conversationId];
+    final b = _lastSequenceByConv[realId];
+    if (a == null) return b;
+    if (b == null) return a;
+    return a > b ? a : b;
+  }
+
+  void _recordSequence(String conversationId, dynamic rawSeq) {
+    if (rawSeq is num) {
+      final seq = rawSeq.toInt();
+      if (seq > 0) {
+        final cur = _lastSequenceByConv[conversationId] ?? 0;
+        if (seq > cur) {
+          _lastSequenceByConv[conversationId] = seq;
+        }
+        final realId = resolveConversationId(conversationId);
+        if (realId != conversationId) {
+          final realCur = _lastSequenceByConv[realId] ?? 0;
+          if (seq > realCur) {
+            _lastSequenceByConv[realId] = seq;
+          }
+        }
+      }
+    }
+  }
 
   /// Realtime stream of newly arrived messages
   final StreamController<MessageModel> _realtimeMessageStreamController =
       StreamController<MessageModel>.broadcast();
   Stream<MessageModel> get realtimeMessageStream => _realtimeMessageStreamController.stream;
+
+  /// Realtime stream of read receipts ({conversationId, messageId})
+  final StreamController<Map<String, String>> _realtimeMessageReadController =
+      StreamController<Map<String, String>>.broadcast();
+  Stream<Map<String, String>> get realtimeMessageReadStream =>
+      _realtimeMessageReadController.stream;
 
   /// Realtime stream of recalled/deleted message IDs
   final StreamController<Map<String, String>> _realtimeMessageDeletedController =
@@ -88,6 +188,10 @@ class ConversationService {
 
     ws.onMessageDeleted = (convId, msgId) {
       _handleRealtimeMessageDeleted(convId, msgId);
+    };
+
+    ws.onMessageRead = (convId, msgId) {
+      _handleRealtimeMessageRead(convId, msgId);
     };
 
     ws.onTyping = (convId, userId, username, isTyping) {
@@ -127,7 +231,7 @@ class ConversationService {
   }
 
   void _handleRealtimeNewMessage(String conversationId, MessageModel msg) {
-    _seenMessageIds.add(msg.id);
+    _recordSeenMessageId(msg.id);
 
     final current = _inMemoryMessages[conversationId] ?? [];
     final existingIdx = current.indexWhere((m) =>
@@ -172,6 +276,25 @@ class ConversationService {
         inMemoryConversations = list;
         conversationsNotifier.value = List.unmodifiable(list);
         LocalDatabase.instance.upsertConversations([updated]).catchError((_) {});
+
+        // Realtime foreground notification (deduplicated with fetchConversations via _notifiedMessageIds)
+        if (_isInitialSyncComplete &&
+            isNewMessage &&
+            !msg.isOutgoing &&
+            !isCurOpen &&
+            !conv.isMuted &&
+            !msg.isDeleted &&
+            !msg.isCallLog &&
+            !msg.isWallpaperChange) {
+          _notifyIncomingForegroundMessage(
+            messageId: msg.id,
+            conversationId: conv.id,
+            title: conv.title,
+            preview: msg.displaySnippet,
+            isGroup: conv.isGroup,
+            avatarUrl: conv.avatarUrl,
+          );
+        }
       } else {
         fetchConversations();
       }
@@ -225,6 +348,33 @@ class ConversationService {
       }
     }
     _realtimeMessageDeletedController.add({'conversationId': conversationId, 'messageId': messageId});
+  }
+
+  void _handleRealtimeMessageRead(String conversationId, String messageId) {
+    void updateList(String cid) {
+      final current = _inMemoryMessages[cid];
+      if (current != null) {
+        final idx = current.indexWhere((m) => m.id == messageId);
+        if (idx != -1 && current[idx].status != MessageDeliveryStatus.read) {
+          final updated = current[idx].copyWith(status: MessageDeliveryStatus.read);
+          current[idx] = updated;
+          _inMemoryMessages[cid] = current;
+          LocalDatabase.instance.upsertMessages(cid, [updated]).catchError((_) {});
+        }
+      }
+    }
+
+    if (conversationId.isNotEmpty) {
+      updateList(conversationId);
+    } else {
+      for (final cid in _inMemoryMessages.keys.toList()) {
+        updateList(cid);
+      }
+    }
+    _realtimeMessageReadController.add({
+      'conversationId': conversationId,
+      'messageId': messageId,
+    });
   }
 
   void _handleRealtimeMessageReaction(
@@ -433,21 +583,40 @@ class ConversationService {
   final ValueNotifier<List<ConversationModel>> conversationsNotifier = ValueNotifier<List<ConversationModel>>([]);
   List<ConversationModel> get conversations =>
       conversationsNotifier.value.isNotEmpty ? conversationsNotifier.value : (inMemoryConversations ?? []);
+  static const int _maxCachedConversations = 12;
+  static const int _maxMessagesPerConvInMemory = 100;
   final Map<String, List<MessageModel>> _inMemoryMessages = {};
 
   List<MessageModel>? getMemoryMessages(String conversationId) {
-    final list = _inMemoryMessages[conversationId];
-    if (list != null && list.isNotEmpty) {
-      return List<MessageModel>.unmodifiable(list);
+    final list = _inMemoryMessages.remove(conversationId);
+    if (list != null) {
+      // Touch entry to preserve LRU recency
+      _inMemoryMessages[conversationId] = list;
+      if (list.isNotEmpty) {
+        return List<MessageModel>.unmodifiable(list);
+      }
     }
     return null;
   }
 
   void updateMemoryMessages(String conversationId, List<MessageModel> messages) {
+    _inMemoryMessages.remove(conversationId);
     if (messages.isNotEmpty) {
-      _inMemoryMessages[conversationId] = List<MessageModel>.from(messages);
+      final trimmed = messages.length > _maxMessagesPerConvInMemory
+          ? messages.sublist(messages.length - _maxMessagesPerConvInMemory)
+          : List<MessageModel>.from(messages);
+      _inMemoryMessages[conversationId] = trimmed;
     } else {
       _inMemoryMessages[conversationId] = [];
+    }
+
+    // Evict least-recently-used conversation buffers (never evict active chat)
+    while (_inMemoryMessages.length > _maxCachedConversations) {
+      final evictKey = _inMemoryMessages.keys.firstWhere(
+        (k) => k != currentActiveConversationId && k != conversationId,
+        orElse: () => _inMemoryMessages.keys.first,
+      );
+      _inMemoryMessages.remove(evictKey);
     }
   }
 
@@ -624,8 +793,23 @@ class ConversationService {
     return cached;
   }
 
-  /// Fetch conversations for the current authenticated user
-  Future<List<ConversationModel>> fetchConversations() async {
+  /// Fetch conversations for the current authenticated user (coalesces concurrent calls)
+  Future<List<ConversationModel>> fetchConversations() {
+    final existing = _inFlightFetchConversations;
+    if (existing != null) {
+      return existing;
+    }
+    final future = _fetchConversationsInternal();
+    _inFlightFetchConversations = future;
+    future.whenComplete(() {
+      if (identical(_inFlightFetchConversations, future)) {
+        _inFlightFetchConversations = null;
+      }
+    });
+    return future;
+  }
+
+  Future<List<ConversationModel>> _fetchConversationsInternal() async {
     try {
       final response = await ApiClient.instance.get(ApiEndpoints.conversations);
 
@@ -697,7 +881,7 @@ class ConversationService {
 
             if (latestMsgId != null) {
               final isSeen = _seenMessageIds.contains(latestMsgId);
-              _seenMessageIds.add(latestMsgId);
+              _recordSeenMessageId(latestMsgId);
 
               // Update in-memory message cache & SQLite without falsely incrementing unreadCount on historical messages
               final parsedMsg = parseMessageFromJson(latest, convId);
@@ -798,30 +982,13 @@ class ConversationService {
                     preview = 'Berkas Dokumen';
                   }
 
-                  AppNotificationService.instance.showIncomingMessage(
+                  _notifyIncomingForegroundMessage(
+                    messageId: parsedMsg.id,
                     conversationId: convId,
-                    senderName: notifTitle,
-                    message: preview,
+                    title: notifTitle,
+                    preview: preview,
                     isGroup: isGroup,
                     avatarUrl: avatarUrl,
-                    onOpenChat: () {
-                      AppNavigation.navigatorKey.currentState?.push(
-                        MaterialPageRoute(
-                          builder: (_) => ChatScreen(
-                            conversationId: convId,
-                            title: notifTitle,
-                            isGroup: isGroup,
-                            avatarUrl: avatarUrl,
-                          ),
-                        ),
-                      );
-                    },
-                    onQuickReply: (replyText) {
-                      sendMessage(
-                        conversationId: convId,
-                        text: replyText,
-                      );
-                    },
                   );
                 }
               }
@@ -985,29 +1152,14 @@ class ConversationService {
 
         _sortConversations(conversations);
 
-        // Detect newly arrived messages and trigger native system notification
-        if (inMemoryConversations != null && inMemoryConversations!.isNotEmpty) {
-          for (final conv in conversations) {
-            final old = inMemoryConversations!.firstWhere(
-              (c) => c.id == conv.id,
-              orElse: () => ConversationModel(id: '', title: '', lastMessage: '', lastMessageTime: DateTime.fromMillisecondsSinceEpoch(0)),
-            );
-            if (old.id.isNotEmpty && conv.lastMessageTime.isAfter(old.lastMessageTime) && conv.lastMessage != old.lastMessage) {
-              if (!conv.isMuted && !conv.isOutgoingLatest && !isConversationOpen(conv.id)) {
-                PushNotificationService.showMessageNotification(
-                  conversationId: conv.id,
-                  title: conv.title,
-                  message: conv.lastMessage,
-                );
-              }
-            }
-          }
-        }
+        // Note: Background system notifications are owned exclusively by LajuPushService,
+        // and foreground notifications are dispatched via _notifyIncomingForegroundMessage above
+        // (avoiding duplicate phone-default + LAJU ringtones).
 
         // Prune groups in SQLite that are no longer in server list (e.g. left or kicked)
+        // Reuse dbConvs loaded above instead of querying SQLite a second time.
         final serverConvIds = conversations.map((c) => c.id).toSet();
-        final cached = await LocalDatabase.instance.getConversations();
-        for (final c in cached) {
+        for (final c in dbConvs) {
           if (c.isGroup && !serverConvIds.contains(c.id)) {
             await LocalDatabase.instance.deleteConversation(c.id);
             _inMemoryMessages.remove(c.id);
@@ -1339,8 +1491,16 @@ class ConversationService {
     return result;
   }
 
-  /// Fetch message history for a conversation
-  Future<List<MessageModel>> fetchMessages(String conversationId, {int limit = 50, int? cursor}) async {
+  /// Fetch message history for a conversation.
+  /// When [incremental] is true, automatically passes the last known sequence `cursor`
+  /// so the server only sends delta messages (0 rows when nothing changed) and merges
+  /// them into local caches without overwriting existing history.
+  Future<List<MessageModel>> fetchMessages(
+    String conversationId, {
+    int limit = 50,
+    int? cursor,
+    bool incremental = false,
+  }) async {
     String effectiveConvId = _tempToRealConvMap[conversationId] ?? conversationId;
     if (effectiveConvId.startsWith('conv-')) {
       final targetUserId = effectiveConvId.substring(5).trim();
@@ -1350,10 +1510,12 @@ class ConversationService {
       }
     }
 
+    final int? effectiveCursor = cursor ?? (incremental ? getLastSequence(effectiveConvId) : null);
+
     try {
       final queryParams = <String, String>{
         'limit': limit.toString(),
-        if (cursor != null) 'cursor': cursor.toString(),
+        if (effectiveCursor != null) 'cursor': effectiveCursor.toString(),
       };
 
       final response = await ApiClient.instance.get(
@@ -1451,7 +1613,45 @@ class ConversationService {
           final deletedForMe = await LocalDatabase.instance.getDeletedForMeIds();
           final filtered = finalMessages.where((m) => !deletedForMe.contains(m.id)).toList();
 
-          // Persist to local cache and memory cache
+          if (effectiveCursor != null) {
+            // Delta cursor sync: merge new messages into memory/SQLite without wiping existing history
+            if (filtered.isNotEmpty) {
+              void mergeIntoMemory(String cid) {
+                final existing = List<MessageModel>.from(_inMemoryMessages[cid] ?? const []);
+                final byId = <String, int>{};
+                for (int i = 0; i < existing.length; i++) {
+                  byId[existing[i].id] = i;
+                }
+                for (final m in filtered) {
+                  final idx = byId[m.id];
+                  if (idx != null) {
+                    existing[idx] = m;
+                  } else {
+                    existing.add(m);
+                  }
+                }
+                existing.sort((a, b) => a.timestamp.compareTo(b.timestamp));
+                _inMemoryMessages[cid] = existing;
+              }
+
+              mergeIntoMemory(conversationId);
+              if (effectiveConvId != conversationId) {
+                mergeIntoMemory(effectiveConvId);
+              }
+              LocalDatabase.instance.upsertMessages(conversationId, filtered);
+              if (effectiveConvId != conversationId) {
+                LocalDatabase.instance.upsertMessages(effectiveConvId, filtered);
+              }
+              for (final m in filtered) {
+                if (m.isRecalled) {
+                  LocalDatabase.instance.markMessageDeleted(m.id);
+                }
+              }
+            }
+            return filtered;
+          }
+
+          // Full initial sync: persist to local cache and memory cache
           updateMemoryMessages(conversationId, filtered);
           if (effectiveConvId != conversationId) {
             updateMemoryMessages(effectiveConvId, filtered);
@@ -1483,6 +1683,7 @@ class ConversationService {
 
   /// Helper to convert backend JSON into MessageModel
   MessageModel parseMessageFromJson(Map<String, dynamic> m, String conversationId) {
+    _recordSequence(conversationId, m['sequence']);
     final currentUserId = ApiClient.instance.userId;
     final isOutgoing = m['senderUserId'] == currentUserId;
     final reactionsRaw = m['reactions'] as List?;
@@ -1527,8 +1728,15 @@ class ConversationService {
 
           if (parsed['type'] == 'image') {
             contentType = MessageContentType.attachment;
-            mediaData = parsed['media'] as String?;
+            mediaData = (parsed['media'] ?? parsed['mediaUrl']) as String?;
             attName = (parsed['fileName'] ?? 'Foto.jpg') as String;
+            attSize = (parsed['fileSize'] ?? '') as String;
+            contentText = (parsed['caption'] ?? '') as String;
+          } else if (parsed['type'] == 'video') {
+            contentType = MessageContentType.attachment;
+            mediaData = (parsed['media'] ?? parsed['mediaUrl'] ?? parsed['videoUrl']) as String?;
+            attName = (parsed['fileName'] ?? 'Video.mp4') as String;
+            attSize = (parsed['fileSize'] ?? '') as String;
             contentText = (parsed['caption'] ?? '') as String;
           } else if (parsed['type'] == 'audio') {
             final fn = (parsed['fileName'] ?? 'Voice Note') as String;
@@ -1801,8 +2009,6 @@ class ConversationService {
         }
         final file = File(effectivePath);
         if (await file.exists()) {
-          final bytes = await file.readAsBytes();
-          final b64 = base64Encode(bytes);
           final mime = isImg
               ? (detectedMime.startsWith('image/') ? detectedMime : 'image/jpeg')
               : (isVid
@@ -1811,44 +2017,103 @@ class ConversationService {
                       ? (detectedMime.startsWith('audio/') ? detectedMime : 'audio/m4a')
                       : (detectedMime.isNotEmpty ? detectedMime : 'application/octet-stream')));
 
+          final fallbackName = isImg
+              ? 'Foto.jpg'
+              : (isVid ? 'Video.mp4' : (type == 'AUDIO' ? 'voice_note.m4a' : 'Dokumen'));
+          final uploadName = (attachmentName != null && attachmentName.trim().isNotEmpty)
+              ? attachmentName.trim()
+              : fallbackName;
+
+          final fileLen = await file.length();
+          final computedSize = (attachmentSize != null && attachmentSize.trim().isNotEmpty)
+              ? attachmentSize.trim()
+              : (fileLen < 1024 * 1024
+                  ? '${(fileLen / 1024).toStringAsFixed(1)} KB'
+                  : '${(fileLen / (1024 * 1024)).toStringAsFixed(1)} MB');
+
+          // Primary path: stream multipart directly to SeaweedFS via /attachments/media
+          // so PostgreSQL, Redis Pub/Sub, and V8 heap only carry lightweight metadata.
+          String? mediaRef;
+          String? blobId;
+          final uploadRes = await ApiClient.instance.postMultipartFile(
+            ApiEndpoints.attachmentMedia,
+            file: file,
+            fieldName: 'file',
+            filename: uploadName,
+            mimeType: mime,
+            fields: {
+              'filename': uploadName,
+              'mimeType': mime,
+            },
+          );
+
+          if (uploadRes.isSuccess && uploadRes.rawJson is Map) {
+            final resMap = uploadRes.rawJson as Map;
+            mediaRef = resMap['url']?.toString();
+            blobId = resMap['blobId']?.toString();
+          } else if (uploadRes.statusCode == 404 && fileLen <= 512 * 1024) {
+            // Legacy fallback ONLY if server doesn't support /attachments/media yet and file <= 512 KB
+            final bytes = await file.readAsBytes();
+            mediaRef = 'data:$mime;base64,${base64Encode(bytes)}';
+          } else {
+            debugPrint('[ConversationService] Multipart media upload failed (${uploadRes.statusCode}): ${uploadRes.errorMessage}');
+            return null;
+          }
+
+          if (mediaRef == null || mediaRef.isEmpty) {
+            return null;
+          }
+
           if (isImg) {
             payloadCiphertext = jsonEncode({
               'type': 'image',
-              'media': 'data:$mime;base64,$b64',
+              'media': mediaRef,
+              if (blobId != null) 'blobId': blobId,
+              'mimeType': mime,
               'fileName': attachmentName ?? 'Foto.jpg',
-              'fileSize': attachmentSize ?? '',
+              'fileSize': computedSize,
               'caption': text.trim(),
               if (replyToMap != null) 'replyTo': replyToMap,
             });
           } else if (isVid) {
             payloadCiphertext = jsonEncode({
               'type': 'video',
-              'media': 'data:$mime;base64,$b64',
+              'media': mediaRef,
+              if (blobId != null) 'blobId': blobId,
+              'mimeType': mime,
               'fileName': attachmentName ?? 'Video.mp4',
-              'fileSize': attachmentSize ?? '',
+              'fileSize': computedSize,
               'caption': text.trim(),
               if (replyToMap != null) 'replyTo': replyToMap,
             });
           } else if (type == 'AUDIO') {
             payloadCiphertext = jsonEncode({
               'type': 'audio',
-              'media': 'data:$mime;base64,$b64',
+              'media': mediaRef,
+              if (blobId != null) 'blobId': blobId,
+              'mimeType': mime,
               'duration': attachmentSize ?? '0:00',
               'fileName': attachmentName ?? 'Voice Note',
+              'fileSize': computedSize,
               'caption': text.trim(),
               if (replyToMap != null) 'replyTo': replyToMap,
             });
           } else {
             payloadCiphertext = jsonEncode({
               'type': 'document',
-              'media': 'data:$mime;base64,$b64',
+              'media': mediaRef,
+              if (blobId != null) 'blobId': blobId,
+              'mimeType': mime,
               'fileName': attachmentName ?? 'Dokumen',
-              'fileSize': attachmentSize ?? '',
+              'fileSize': computedSize,
               'caption': text.trim(),
               if (replyToMap != null) 'replyTo': replyToMap,
             });
           }
-        } else if (effectivePath.startsWith('http://') || effectivePath.startsWith('https://') || effectivePath.startsWith('admin/media')) {
+        } else if (effectivePath.startsWith('http://') ||
+            effectivePath.startsWith('https://') ||
+            effectivePath.startsWith('/attachments/') ||
+            effectivePath.startsWith('admin/media')) {
           if (isVid) {
             payloadCiphertext = jsonEncode({
               'type': 'video',
@@ -2021,14 +2286,84 @@ class ConversationService {
     return failedMsg;
   }
 
-  /// Mark message as read on backend (Read Receipts / Blue Ticks)
+  static bool _isTempMessageId(String id) {
+    return id.startsWith('msg-') ||
+        id.startsWith('img-') ||
+        id.startsWith('doc-') ||
+        id.startsWith('aud-') ||
+        id.startsWith('voice-') ||
+        id.startsWith('loc-') ||
+        id.startsWith('stk-');
+  }
+
+  /// Mark a single message as read on backend (Read Receipts / Blue Ticks)
   Future<void> markMessageRead(String messageId) async {
     if (!PrivacyController.instance.readReceipts) {
       return; // Privacy: Read receipts disabled by user
     }
+    if (messageId.isEmpty || _isTempMessageId(messageId) || _markedReadMessageIds.contains(messageId)) {
+      return;
+    }
+    if (_markedReadMessageIds.length >= _maxSeenMessageIds) {
+      _markedReadMessageIds.remove(_markedReadMessageIds.first);
+    }
+    _markedReadMessageIds.add(messageId);
     try {
       await ApiClient.instance.post(ApiEndpoints.messageRead(messageId));
-    } catch (_) {}
+    } catch (_) {
+      _markedReadMessageIds.remove(messageId);
+    }
+  }
+
+  /// Mark multiple incoming messages as read in a single batched HTTP request
+  /// (eliminates N+1 POST /messages/:id/read floods when opening a chat with many unread messages).
+  Future<void> markMessagesReadBatch(String conversationId, List<String> messageIds) async {
+    if (!PrivacyController.instance.readReceipts) {
+      return;
+    }
+    final resolvedConvId = resolveConversationId(conversationId);
+    if (resolvedConvId.isEmpty || resolvedConvId.startsWith('conv-')) {
+      return;
+    }
+
+    final pending = <String>[];
+    for (final id in messageIds) {
+      if (id.isEmpty || _isTempMessageId(id) || _markedReadMessageIds.contains(id)) {
+        continue;
+      }
+      if (_markedReadMessageIds.length >= _maxSeenMessageIds) {
+        _markedReadMessageIds.remove(_markedReadMessageIds.first);
+      }
+      _markedReadMessageIds.add(id);
+      pending.add(id);
+      if (pending.length >= 100) break;
+    }
+    if (pending.isEmpty) return;
+
+    try {
+      final res = await ApiClient.instance.post(
+        ApiEndpoints.messagesReadBatch,
+        body: {
+          'conversationId': resolvedConvId,
+          'messageIds': pending,
+        },
+      );
+      if (res.statusCode == 404) {
+        // Legacy server fallback: mark only the latest 5 messages to avoid rate-limit storm
+        final tail = pending.length > 5 ? pending.sublist(pending.length - 5) : pending;
+        for (final id in tail) {
+          await ApiClient.instance.post(ApiEndpoints.messageRead(id));
+        }
+      } else if (!res.isSuccess) {
+        for (final id in pending) {
+          _markedReadMessageIds.remove(id);
+        }
+      }
+    } catch (_) {
+      for (final id in pending) {
+        _markedReadMessageIds.remove(id);
+      }
+    }
   }
 
   /// Update disappearing messages timer for a specific conversation

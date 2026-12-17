@@ -42,7 +42,8 @@ class ModernAvatar extends StatefulWidget {
     [Color(0xFFF97316), Color(0xFFC2410C)], // Sunset Orange
   ];
 
-  // Static in-memory cache to prevent re-decoding base64 or creating duplicate ImageProviders on every rebuild
+  static const int _maxAvatarCacheEntries = 300;
+  // Static LRU in-memory cache to prevent re-decoding base64 or creating duplicate ImageProviders on every rebuild
   static final Map<String, ImageProvider> _imageProviderCache = {};
 
   static List<Color> _resolveGradient(String text, [List<Color>? customGradient]) {
@@ -56,12 +57,40 @@ class ModernAvatar extends StatefulWidget {
     return _avatarGradients[hash % _avatarGradients.length];
   }
 
+  static bool _isKnownServerMediaPath(String path) {
+    return path.startsWith('http://') ||
+        path.startsWith('https://') ||
+        path.startsWith('/attachments/') ||
+        path.startsWith('attachments/') ||
+        path.startsWith('/status/') ||
+        path.startsWith('status/') ||
+        path.startsWith('/admin/') ||
+        path.startsWith('admin/') ||
+        path.startsWith('/uploads/') ||
+        path.startsWith('uploads/') ||
+        path.startsWith('/api/');
+  }
+
+  static bool _isLikelyLocalFilePath(String rawTrimmed, String normalizedPath) {
+    if (rawTrimmed.startsWith('file://')) return true;
+    return normalizedPath.startsWith('/data/') ||
+        normalizedPath.startsWith('/storage/') ||
+        normalizedPath.startsWith('/sdcard/') ||
+        normalizedPath.startsWith('/var/') ||
+        normalizedPath.startsWith('/private/') ||
+        normalizedPath.startsWith('/Users/') ||
+        normalizedPath.startsWith('/tmp/');
+  }
+
   static ImageProvider? _resolveProvider(String? rawPath) {
     if (rawPath == null || rawPath.trim().isEmpty) return null;
     final trimmed = rawPath.trim();
 
-    if (_imageProviderCache.containsKey(trimmed)) {
-      return _imageProviderCache[trimmed];
+    final cachedProvider = _imageProviderCache.remove(trimmed);
+    if (cachedProvider != null) {
+      // Refresh LRU recency on hit
+      _imageProviderCache[trimmed] = cachedProvider;
+      return cachedProvider;
     }
 
     String normalizedPath = trimmed;
@@ -82,15 +111,15 @@ class ModernAvatar extends StatefulWidget {
     }
 
     final isBase64 = normalizedPath.startsWith('data:image') || normalizedPath.startsWith('data:application');
+    // Classify without synchronous File.existsSync() on the UI thread; FileImage errorBuilder handles missing files safely.
     final isLocalFile = !isBase64 &&
-        !normalizedPath.startsWith('http://') &&
-        !normalizedPath.startsWith('https://') &&
-        File(normalizedPath).existsSync();
-    final isNetwork = !isBase64 && !isLocalFile && (
-        normalizedPath.startsWith('http://') ||
-        normalizedPath.startsWith('https://') ||
-        normalizedPath.startsWith('/') ||
-        normalizedPath.contains('/'));
+        !_isKnownServerMediaPath(normalizedPath) &&
+        _isLikelyLocalFilePath(trimmed, normalizedPath);
+    final isNetwork = !isBase64 &&
+        !isLocalFile &&
+        (_isKnownServerMediaPath(normalizedPath) ||
+            normalizedPath.startsWith('/') ||
+            normalizedPath.contains('/'));
 
     ImageProvider? provider;
     if (isNetwork) {
@@ -113,9 +142,10 @@ class ModernAvatar extends StatefulWidget {
     }
 
     if (provider != null) {
-      // Limit cache size to prevent unbounded memory growth while keeping active avatars warm
-      if (_imageProviderCache.length > 300) {
-        _imageProviderCache.clear();
+      // True LRU eviction: evict only the oldest entry instead of wiping all 300 cached avatars at once
+      if (_imageProviderCache.length >= _maxAvatarCacheEntries) {
+        final oldestKey = _imageProviderCache.keys.first;
+        _imageProviderCache.remove(oldestKey);
       }
       _imageProviderCache[trimmed] = provider;
     }

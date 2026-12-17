@@ -23,6 +23,7 @@ export 'widgets/laju_qr_code_view.dart';
 export 'widgets/laju_qr_scanner_view.dart';
 export 'widgets/laju_animated_sticker.dart';
 export 'widgets/laju_cached_image.dart';
+export 'widgets/laju_link_text.dart';
 export 'widgets/app_notification_service.dart';
 export 'widgets/report_user_sheet.dart';
 export 'localization/app_localization.dart';
@@ -44,6 +45,7 @@ export 'services/call_permission_service.dart';
 
 export 'config/env_config.dart';
 export 'utils/date_helper.dart';
+export 'utils/link_helper.dart';
 export 'utils/safety_number_helper.dart';
 export 'network/api_client.dart';
 export 'network/api_endpoints.dart';

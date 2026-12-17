@@ -15,6 +15,8 @@ export interface PushNotificationPayload {
   priority?: number;
 }
 
+const GOTIFY_TIMEOUT_MS = 5_000;
+
 @Injectable()
 export class GotifyService {
   private readonly logger = new Logger(GotifyService.name);
@@ -35,7 +37,8 @@ export class GotifyService {
 
     try {
       const appsRes = await fetch(`${this.gotifyUrl}/application`, {
-        headers: { Authorization: authHeader }
+        headers: { Authorization: authHeader },
+        signal: AbortSignal.timeout(GOTIFY_TIMEOUT_MS),
       });
       if (appsRes.ok) {
         const apps = await appsRes.json();
@@ -57,7 +60,8 @@ export class GotifyService {
         body: JSON.stringify({
           name: 'LajuMessenger',
           description: 'Laju Secure Messenger Push Service'
-        })
+        }),
+        signal: AbortSignal.timeout(GOTIFY_TIMEOUT_MS),
       });
 
       if (createRes.ok) {
@@ -104,7 +108,8 @@ export class GotifyService {
         let res = await fetch(`${this.gotifyUrl}/message?token=${activeGotifyToken}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(GOTIFY_TIMEOUT_MS),
         });
 
         if (res.ok) {
@@ -142,7 +147,8 @@ export class GotifyService {
               'Content-Type': 'application/json',
               Authorization: `key=${this.fcmServerKey}`
             },
-            body: JSON.stringify(fcmPayload)
+            body: JSON.stringify(fcmPayload),
+            signal: AbortSignal.timeout(GOTIFY_TIMEOUT_MS),
           });
 
           if (fcmRes.ok) {
@@ -178,7 +184,8 @@ export class GotifyService {
       const res = await fetch(`${this.gotifyUrl}/message?token=${token}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(GOTIFY_TIMEOUT_MS),
       });
 
       if (!res.ok) {

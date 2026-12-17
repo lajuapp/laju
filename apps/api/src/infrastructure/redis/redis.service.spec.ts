@@ -5,7 +5,9 @@ const mockClient = {
   connect: jest.fn().mockResolvedValue(undefined),
   quit: jest.fn().mockResolvedValue('OK'),
   setMaxListeners: jest.fn(),
+  on: jest.fn(),
   get: jest.fn(),
+  mget: jest.fn(),
   set: jest.fn(),
   del: jest.fn(),
   publish: jest.fn(),
@@ -115,5 +117,47 @@ describe('RedisService', () => {
     // Unsubscribe B (last subscriber)
     unsubB();
     expect(mockSubscriber.unsubscribe).toHaveBeenCalledWith('announcements:global');
+  });
+
+  it('keeps Redis subscription alive across SSE subscribe() and WS subscribeChannel() until both release', async () => {
+    const sseCb = jest.fn();
+
+    await service.subscribeChannel('user:u1');
+    const unsubSse = await service.subscribe('user:u1', sseCb);
+
+    // Subscribed to Redis exactly once despite both WS and SSE subscribing
+    expect(mockSubscriber.subscribe).toHaveBeenCalledTimes(1);
+
+    // SSE disconnects while WS is still connected -> must NOT unsubscribe from Redis
+    unsubSse();
+    expect(mockSubscriber.unsubscribe).not.toHaveBeenCalled();
+
+    // WS disconnects (now 0 total consumers) -> unsubscribes from Redis
+    await service.unsubscribeChannel('user:u1');
+    expect(mockSubscriber.unsubscribe).toHaveBeenCalledWith('user:u1');
+  });
+
+  it('reconciles rapid unsubscribe + re-subscribe race without dropping the Redis subscription', async () => {
+    let resolveUnsub!: () => void;
+    mockSubscriber.unsubscribe.mockImplementationOnce(
+      () => new Promise<void>((res) => { resolveUnsub = res; }),
+    );
+
+    const cb1 = jest.fn();
+    const cb2 = jest.fn();
+
+    await service.subscribe('user:race', cb1);
+    expect(mockSubscriber.subscribe).toHaveBeenCalledTimes(1);
+
+    // Start unsubscribing cb1 (in-flight in Redis), then immediately re-subscribe cb2 before unsub resolves
+    const unsubPromise = service.unsubscribe('user:race', cb1);
+    const resubPromise = service.subscribe('user:race', cb2);
+
+    resolveUnsub();
+    await Promise.all([unsubPromise, resubPromise]);
+
+    // Must have re-subscribed after the in-flight unsubscribe finished so cb2 still receives messages
+    expect(mockSubscriber.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(mockSubscriber.subscribe).toHaveBeenCalledTimes(2);
   });
 });

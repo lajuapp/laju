@@ -5,69 +5,65 @@ import Redis from 'ioredis';
 const logger = new Logger('OutboxWorker');
 const prisma = new PrismaClient();
 const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
-const redis = new Redis(redisUrl, { lazyConnect: true, maxRetriesPerRequest: 3 });
-const gotifyUrl = process.env.GOTIFY_URL || 'http://localhost:80';
-const gotifyToken = process.env.GOTIFY_CLIENT_TOKEN || '';
+const redis = new Redis(redisUrl, {
+  lazyConnect: true,
+  maxRetriesPerRequest: 3,
+  retryStrategy: (times) => Math.min(times * 250, 5000),
+});
+
+let lastRedisErrLog = 0;
+redis.on('error', (err: any) => {
+  const now = Date.now();
+  if (now - lastRedisErrLog > 5000) {
+    lastRedisErrLog = now;
+    logger.warn(`Worker Redis error: ${err?.message || err}`);
+  }
+});
+
+process.on('unhandledRejection', (reason: any) => {
+  logger.error(`Worker unhandledRejection: ${reason?.stack || reason}`);
+});
+
+process.on('uncaughtException', (err: any) => {
+  logger.error(`Worker uncaughtException: ${err?.stack || err}`);
+});
+
+const CLEANUP_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes
+const OUTBOX_RETENTION_MS = 24 * 60 * 60 * 1000; // Keep processed outbox rows 24h max
 
 let isRunning = true;
+let lastCleanupAt = 0;
 
-async function sendGotifyWakeup(conversationId: string) {
-  if (!gotifyToken) return;
+async function processOutboxBatch(): Promise<number> {
   try {
-    const payload = {
-      title: 'Wakeup',
-      message: JSON.stringify({
-        type: 'message_available',
-        conversation: conversationId
-      }),
-      priority: 5
-    };
-    await fetch(`${gotifyUrl}/message?token=${gotifyToken}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
-  } catch (err: any) {
-    logger.warn(`Failed to send Gotify wakeup: ${err.message}`);
-  }
-}
-
-async function processOutboxBatch() {
-  try {
-    // Fetch pending events with limit
     const pendingEvents = await prisma.outboxEvent.findMany({
       where: { status: 'PENDING' },
       orderBy: { createdAt: 'asc' },
-      take: 20
+      take: 50,
     });
 
     if (pendingEvents.length === 0) {
       return 0;
     }
 
+    const processedIds: string[] = [];
+
     for (const event of pendingEvents) {
       try {
-        // 1. Publish to Redis realtime channel
-        const channel = `conversation:${event.aggregateId}`;
-        await redis.publish(channel, JSON.stringify({
-          eventType: event.eventType,
-          payload: JSON.parse(event.payload),
-          timestamp: Date.now()
-        }));
-
-        // 2. Trigger Gotify generic wakeup
-        await sendGotifyWakeup(event.aggregateId);
-
-        // 3. Mark processed
-        await prisma.outboxEvent.update({
-          where: { id: event.id },
-          data: {
-            status: 'PROCESSED',
-            processedAt: new Date()
-          }
-        });
-
-        logger.debug(`Processed outbox event ${event.id} for ${event.aggregateType}:${event.aggregateId}`);
+        // MESSAGE_SENT is already dispatched in real-time to user:<id> & Gotify by MessagingService;
+        // avoid redundant Redis broadcasts on unsubscribed channels and duplicate Gotify wakeups.
+        if (event.eventType !== 'MESSAGE_SENT') {
+          const channel = `conversation:${event.aggregateId}`;
+          await redis.publish(
+            channel,
+            JSON.stringify({
+              eventType: event.eventType,
+              payload: JSON.parse(event.payload),
+              timestamp: Date.now(),
+            })
+          );
+        }
+        processedIds.push(event.id);
       } catch (err: any) {
         logger.error(`Error processing event ${event.id}: ${err.message}`);
         await prisma.outboxEvent.update({
@@ -75,10 +71,21 @@ async function processOutboxBatch() {
           data: {
             retryCount: { increment: 1 },
             lastError: err.message,
-            status: event.retryCount >= 5 ? 'FAILED' : 'PENDING'
-          }
+            status: event.retryCount >= 5 ? 'FAILED' : 'PENDING',
+          },
         });
       }
+    }
+
+    if (processedIds.length > 0) {
+      await prisma.outboxEvent.updateMany({
+        where: { id: { in: processedIds } },
+        data: {
+          status: 'PROCESSED',
+          processedAt: new Date(),
+        },
+      });
+      logger.debug(`Batch-processed ${processedIds.length} outbox event(s)`);
     }
 
     return pendingEvents.length;
@@ -89,8 +96,61 @@ async function processOutboxBatch() {
   }
 }
 
+async function runPeriodicCleanup() {
+  const now = Date.now();
+  if (now - lastCleanupAt < CLEANUP_INTERVAL_MS) return;
+  lastCleanupAt = now;
+
+  try {
+    const nowDate = new Date(now);
+    const outboxCutoff = new Date(now - OUTBOX_RETENTION_MS);
+
+    const [prunedOutbox, expiredMsgs, expiredSessions, expiredOtps] = await Promise.all([
+      prisma.outboxEvent
+        .deleteMany({
+          where: {
+            status: 'PROCESSED',
+            processedAt: { lt: outboxCutoff },
+          },
+        })
+        .catch(() => ({ count: 0 })),
+      prisma.message
+        .deleteMany({
+          where: {
+            expiresAt: { lte: nowDate },
+          },
+        })
+        .catch(() => ({ count: 0 })),
+      prisma.session
+        .deleteMany({
+          where: {
+            expiresAt: { lte: nowDate },
+          },
+        })
+        .catch(() => ({ count: 0 })),
+      prisma.otpCode
+        .deleteMany({
+          where: {
+            expiresAt: { lte: nowDate },
+          },
+        })
+        .catch(() => ({ count: 0 })),
+    ]);
+
+    const total =
+      prunedOutbox.count + expiredMsgs.count + expiredSessions.count + expiredOtps.count;
+    if (total > 0) {
+      logger.log(
+        `Periodic cleanup: outbox=${prunedOutbox.count}, expiredMessages=${expiredMsgs.count}, expiredSessions=${expiredSessions.count}, expiredOtps=${expiredOtps.count}`
+      );
+    }
+  } catch (err: any) {
+    logger.warn(`Periodic cleanup warning: ${err.message}`);
+  }
+}
+
 async function startWorker() {
-  logger.log('Starting Transactional Outbox Worker...');
+  logger.log('Starting Optimized Transactional Outbox & Maintenance Worker...');
 
   try {
     await prisma.$connect();
@@ -100,11 +160,19 @@ async function startWorker() {
     logger.error(`Worker initial connection failed: ${err.message}`);
   }
 
+  let idleDelayMs = 1000;
+
   while (isRunning) {
     const processedCount = await processOutboxBatch();
-    // If no records processed, sleep for a short interval (500ms)
-    const delay = processedCount > 0 ? 50 : 500;
-    await new Promise((resolve) => setTimeout(resolve, delay));
+    await runPeriodicCleanup();
+
+    if (processedCount > 0) {
+      idleDelayMs = 100;
+    } else {
+      // Adaptive idle backoff (1s -> 2s -> 5s) to eliminate unnecessary DB polling load
+      idleDelayMs = Math.min(idleDelayMs < 1000 ? 1000 : idleDelayMs * 2, 5000);
+    }
+    await new Promise((resolve) => setTimeout(resolve, idleDelayMs));
   }
 
   logger.log('Worker loop stopped. Cleaning up connections...');

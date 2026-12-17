@@ -330,18 +330,30 @@ class AccountController extends ChangeNotifier {
       if (ApiClient.instance.authToken != null) {
         String? avatarPayload;
         if (_avatarUrl.isNotEmpty) {
-          if (_avatarUrl.startsWith('data:') || _avatarUrl.startsWith('http://') || _avatarUrl.startsWith('https://')) {
+          if (_avatarUrl.startsWith('http://') ||
+              _avatarUrl.startsWith('https://') ||
+              _avatarUrl.startsWith('/attachments/')) {
+            avatarPayload = _avatarUrl;
+          } else if (_avatarUrl.startsWith('data:')) {
             avatarPayload = _avatarUrl;
           } else {
             try {
               final file = File(_avatarUrl);
               if (await file.exists()) {
-                final bytes = await file.readAsBytes();
-                final base64String = base64Encode(bytes);
-                avatarPayload = 'data:image/jpeg;base64,$base64String';
+                final uploadRes = await ApiClient.instance.postMultipartFile(
+                  ApiEndpoints.attachmentAvatar,
+                  file: file,
+                  fieldName: 'file',
+                  filename: 'avatar_${DateTime.now().millisecondsSinceEpoch}.jpg',
+                  mimeType: 'image/jpeg',
+                );
+                if (uploadRes.isSuccess && uploadRes.rawJson is Map && uploadRes.rawJson['url'] != null) {
+                  avatarPayload = uploadRes.rawJson['url'].toString();
+                  _avatarUrl = avatarPayload;
+                }
               }
             } catch (e) {
-              debugPrint('[AccountController] error reading avatar file: $e');
+              debugPrint('[AccountController] error uploading avatar file: $e');
             }
           }
         }

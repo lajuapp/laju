@@ -6,14 +6,30 @@ import {
   Param,
   Body,
   UseGuards,
+  UseInterceptors,
+  UploadedFile,
   Req,
   Res
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
 import { Request, Response } from 'express';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import * as crypto from 'crypto';
+import { diskStorage } from 'multer';
 import { StatusService } from './status.service';
 import { CreateStatusDto, ReactStatusDto } from './dto/status.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
+
+const statusTmpStorage = diskStorage({
+  destination: (_req, _file, cb) => cb(null, os.tmpdir()),
+  filename: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '').replace(/[^a-zA-Z0-9.]/g, '');
+    cb(null, `laju-st-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${ext}`);
+  },
+});
 
 @Controller('status')
 export class StatusController {
@@ -21,11 +37,35 @@ export class StatusController {
 
   @Post('upload')
   @UseGuards(JwtAuthGuard)
-  uploadStatusMedia(
+  @UseInterceptors(
+    FileInterceptor('file', {
+      storage: statusTmpStorage,
+      limits: { fileSize: 150 * 1024 * 1024 },
+    })
+  )
+  async uploadStatusMedia(
     @CurrentUser('userId') userId: string,
-    @Body() body: { filename: string; mimeType: string; base64Data: string }
+    @UploadedFile() file?: Express.Multer.File,
+    @Body() body?: { filename?: string; mimeType?: string; base64Data?: string }
   ) {
-    return this.statusService.uploadMedia(userId, body);
+    if (file?.path) {
+      try {
+        return await this.statusService.uploadMediaFromFile(
+          userId,
+          file.path,
+          body?.filename || file.originalname || 'status.mp4',
+          body?.mimeType || file.mimetype || 'video/mp4',
+          file.size
+        );
+      } finally {
+        fs.promises.unlink(file.path).catch(() => {});
+      }
+    }
+    return this.statusService.uploadMedia(userId, {
+      filename: body?.filename || 'status.jpg',
+      mimeType: body?.mimeType || 'image/jpeg',
+      base64Data: body?.base64Data || '',
+    });
   }
 
   @Get('media/:blobId')

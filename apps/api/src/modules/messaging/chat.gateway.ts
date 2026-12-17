@@ -6,7 +6,7 @@ import {
   OnGatewayInit
 } from '@nestjs/websockets';
 import { Server, WebSocket } from 'ws';
-import { Logger } from '@nestjs/common';
+import { Logger, OnModuleDestroy } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { RedisService } from '../../infrastructure/redis/redis.service';
@@ -17,19 +17,35 @@ interface ChatClient {
   ws: WebSocket;
   userId: string;
   deviceId: string;
+  isAlive: boolean;
 }
+
+const MAX_WS_PAYLOAD_BYTES = 256 * 1024; // 256 KB cap per WS frame (media uses HTTP multipart)
+const MAX_SOCKETS_PER_USER = 8;
 
 @WebSocketGateway({
   path: '/ws/chat',
+  maxPayload: MAX_WS_PAYLOAD_BYTES,
   cors: { origin: '*' }
 })
-export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, OnGatewayInit {
+export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, OnGatewayInit, OnModuleDestroy {
   @WebSocketServer()
   server!: Server;
 
   private readonly logger = new Logger(ChatGateway.name);
   private clients = new Map<string, ChatClient>(); // socketId -> ChatClient
   private userSockets = new Map<string, Set<string>>(); // userId -> Set<socketId>
+  private lastPresenceRefresh = new Map<string, number>(); // userId -> epoch ms
+  private heartbeatInterval?: NodeJS.Timeout;
+
+  private touchUserOnline(userId: string, force: boolean = false) {
+    const now = Date.now();
+    const last = this.lastPresenceRefresh.get(userId) || 0;
+    if (force || now - last >= 30_000) {
+      this.lastPresenceRefresh.set(userId, now);
+      this.redisService.set(`user:${userId}:online`, '1', 'EX', 120).catch(() => {});
+    }
+  }
 
   constructor(
     private readonly jwtService: JwtService,
@@ -62,11 +78,45 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     } catch (err: any) {
       this.logger.warn(`Redis subscriber init error in ChatGateway: ${err.message}`);
     }
+
+    // Periodically evict dead/zombie sockets so they don't leak RAM or Redis subscriptions
+    this.heartbeatInterval = setInterval(() => {
+      for (const [, client] of this.clients.entries()) {
+        if (!client.isAlive) {
+          try { client.ws.terminate(); } catch (_) {}
+          this.handleDisconnect(client.ws);
+          continue;
+        }
+        client.isAlive = false;
+        try {
+          if (client.ws.readyState === WebSocket.OPEN) {
+            client.ws.ping();
+          }
+        } catch (_) {}
+      }
+    }, 30000);
+    if (typeof (this.heartbeatInterval as any).unref === 'function') {
+      (this.heartbeatInterval as any).unref();
+    }
+  }
+
+  onModuleDestroy() {
+    if (this.heartbeatInterval) {
+      clearInterval(this.heartbeatInterval);
+      this.heartbeatInterval = undefined;
+    }
   }
 
   async handleConnection(ws: WebSocket, req: any) {
     const socketId = this._generateId();
     (ws as any).__socketId = socketId;
+
+    // CRITICAL: Prevent malformed WS frames or TCP resets from crashing Node.js
+    ws.on('error', (err: any) => {
+      this.logger.warn(`Chat WS socket error (${socketId}): ${err?.message || err}`);
+      try { ws.terminate(); } catch (_) {}
+      this.handleDisconnect(ws);
+    });
 
     try {
       const url = new URL(req.url || '', 'ws://localhost');
@@ -81,21 +131,43 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
       const userId: string = payload.sub;
       const deviceId: string = payload.deviceId || '';
 
-      const client: ChatClient = { ws, userId, deviceId };
+      const client: ChatClient = { ws, userId, deviceId, isAlive: true };
       this.clients.set(socketId, client);
 
+      ws.on('pong', () => {
+        client.isAlive = true;
+        this.touchUserOnline(userId);
+      });
+
+      const isFirstUserSocket = !this.userSockets.has(userId) || this.userSockets.get(userId)!.size === 0;
       if (!this.userSockets.has(userId)) {
         this.userSockets.set(userId, new Set());
       }
-      this.userSockets.get(userId)!.add(socketId);
+      const userSocketSet = this.userSockets.get(userId)!;
+      // Evict oldest socket if user exceeds concurrent socket limit
+      while (userSocketSet.size >= MAX_SOCKETS_PER_USER) {
+        const oldestSid = userSocketSet.values().next().value;
+        if (!oldestSid) break;
+        const oldestClient = this.clients.get(oldestSid);
+        userSocketSet.delete(oldestSid);
+        this.clients.delete(oldestSid);
+        try { oldestClient?.ws.close(4008, 'Too many connections'); } catch (_) {}
+      }
+      userSocketSet.add(socketId);
 
-      // Subscribe to Redis channel for this user
-      try {
-        await this.redisService.subscribeChannel(`user:${userId}`);
-      } catch (_) {}
+      // Mark user online immediately on WS connect (keeps presence accurate under WS-first mode)
+      this.touchUserOnline(userId, true);
+
+      // Subscribe to Redis channel once per user
+      if (isFirstUserSocket) {
+        try {
+          await this.redisService.subscribeChannel(`user:${userId}`);
+        } catch (_) {}
+      }
 
       // Setup raw message listener
       ws.on('message', async (raw: string | Buffer) => {
+        client.isAlive = true;
         try {
           const data = JSON.parse(raw.toString());
           await this._handleClientMessage(client, data);
@@ -121,7 +193,9 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
         userSids.delete(socketId);
         if (userSids.size === 0) {
           this.userSockets.delete(client.userId);
+          this.lastPresenceRefresh.delete(client.userId);
           this.redisService.unsubscribeChannel(`user:${client.userId}`).catch(() => {});
+          this.redisService.del(`user:${client.userId}:online`).catch(() => {});
         }
       }
       this.clients.delete(socketId);
@@ -135,6 +209,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
 
     switch (event) {
       case 'ping':
+        this.touchUserOnline(client.userId);
         if (client.ws.readyState === WebSocket.OPEN) {
           client.ws.send(JSON.stringify({ type: 'PONG', timestamp: Date.now() }));
         }

@@ -282,30 +282,32 @@ class GroupController extends ChangeNotifier {
     }
 
     try {
-      String base64String = '';
       if (trimmed.startsWith('data:')) {
-        base64String = trimmed;
-      } else {
-        final file = File(trimmed);
-        if (await file.exists()) {
-          final bytes = await file.readAsBytes();
-          base64String = base64Encode(bytes);
-        }
-      }
-
-      if (base64String.isNotEmpty) {
         final uploadResp = await ApiClient.instance.post(
           ApiEndpoints.attachmentAvatar,
           body: {
-            'base64Data': base64String,
+            'base64Data': trimmed,
             'filename': 'group_avatar_${DateTime.now().millisecondsSinceEpoch}.jpg',
             'mimeType': 'image/jpeg',
           },
         );
         if (uploadResp.isSuccess && uploadResp.rawJson is Map) {
           final url = uploadResp.rawJson['url'] as String?;
-          if (url != null && url.isNotEmpty) {
-            return url;
+          if (url != null && url.isNotEmpty) return url;
+        }
+      } else {
+        final file = File(trimmed);
+        if (await file.exists()) {
+          final uploadResp = await ApiClient.instance.postMultipartFile(
+            ApiEndpoints.attachmentAvatar,
+            file: file,
+            fieldName: 'file',
+            filename: 'group_avatar_${DateTime.now().millisecondsSinceEpoch}.jpg',
+            mimeType: 'image/jpeg',
+          );
+          if (uploadResp.isSuccess && uploadResp.rawJson is Map) {
+            final url = uploadResp.rawJson['url'] as String?;
+            if (url != null && url.isNotEmpty) return url;
           }
         }
       }

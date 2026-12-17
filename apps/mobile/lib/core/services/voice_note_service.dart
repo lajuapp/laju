@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import '../network/media_url_resolver.dart';
+import 'laju_media_cache_manager.dart';
 
 class VoiceRecordResult {
   final String filePath;
@@ -155,23 +157,42 @@ class VoiceNoteService {
     }
   }
 
+  Future<String> _resolvePlayableLocalPath(String filePath) async {
+    final trimmed = filePath.trim();
+    if (trimmed.startsWith('data:audio')) {
+      try {
+        final b64 = trimmed.split(',').last;
+        final bytes = base64Decode(b64);
+        final tempFile = File('${Directory.systemTemp.path}/vn_${trimmed.hashCode}.m4a');
+        if (!tempFile.existsSync()) {
+          tempFile.writeAsBytesSync(bytes);
+        }
+        return tempFile.path;
+      } catch (e) {
+        debugPrint('Error decoding base64 voice note: $e');
+        return trimmed;
+      }
+    }
+
+    if (trimmed.startsWith('http://') ||
+        trimmed.startsWith('https://') ||
+        trimmed.startsWith('/attachments/') ||
+        trimmed.startsWith('/status/media/')) {
+      final resolvedUrl = resolveMediaUrl(trimmed);
+      final cached = await LajuMediaCacheManager.instance.getFile(resolvedUrl);
+      if (cached != null && cached.existsSync()) {
+        return cached.path;
+      }
+      return resolvedUrl;
+    }
+
+    return trimmed;
+  }
+
   Future<void> play(String filePath) async {
     try {
       _activeFilePath = filePath;
-      String actualPath = filePath;
-      if (filePath.startsWith('data:audio')) {
-        try {
-          final b64 = filePath.split(',').last;
-          final bytes = base64Decode(b64);
-          final tempFile = File('${Directory.systemTemp.path}/vn_${filePath.hashCode}.m4a');
-          if (!tempFile.existsSync()) {
-            tempFile.writeAsBytesSync(bytes);
-          }
-          actualPath = tempFile.path;
-        } catch (e) {
-          debugPrint('Error decoding base64 voice note: $e');
-        }
-      }
+      final actualPath = await _resolvePlayableLocalPath(filePath);
 
       final res = await _channel.invokeMapMethod<String, dynamic>('playAudio', {
         'filePath': actualPath,
@@ -255,18 +276,7 @@ class VoiceNoteService {
       return _durationCache[filePath]!;
     }
     try {
-      String actualPath = filePath;
-      if (filePath.startsWith('data:audio')) {
-        try {
-          final b64 = filePath.split(',').last;
-          final bytes = base64Decode(b64);
-          final tempFile = File('${Directory.systemTemp.path}/vn_${filePath.hashCode}.m4a');
-          if (!tempFile.existsSync()) {
-            tempFile.writeAsBytesSync(bytes);
-          }
-          actualPath = tempFile.path;
-        } catch (_) {}
-      }
+      final actualPath = await _resolvePlayableLocalPath(filePath);
       final res = await _channel.invokeMethod<int>('getAudioDuration', {'filePath': actualPath});
       final dur = res ?? 0;
       if (dur > 0) {

@@ -93,10 +93,7 @@ class MainActivity : FlutterFragmentActivity() {
     private val LOCATION_CHANNEL = "com.laju/location"
     private val DEVICE_CHANNEL = "com.laju/device"
     private val CHANNEL_ID_CALLS = "laju_calls"
-    private val CHANNEL_ID_MESSAGES = "laju_messages"
-
-    private var currentAudioTrack: AudioTrack? = null
-    private var currentSystemRingtone: Ringtone? = null
+    private val CHANNEL_ID_MESSAGES = "laju_messages_v2"
 
     private var callAudioRecord: AudioRecord? = null
     private var callAudioTrack: AudioTrack? = null
@@ -118,8 +115,6 @@ class MainActivity : FlutterFragmentActivity() {
     private var callToneThread: Thread? = null
     private var ringbackToneTrack: AudioTrack? = null
     @Volatile private var isPlayingCallTone = false
-    private val ringtoneLock = Any()
-    @Volatile private var isRingtonePlaying = false
 
     private val CAMERA_REQUEST_CODE = 1001
     private val GALLERY_REQUEST_CODE = 1002
@@ -162,6 +157,8 @@ class MainActivity : FlutterFragmentActivity() {
         instance = this
         if (intent?.getStringExtra("laju_type") == "call") {
             enableShowWhenLocked()
+        } else {
+            disableShowWhenLocked()
         }
         super.onCreate(savedInstanceState)
         createNotificationChannels()
@@ -217,6 +214,8 @@ class MainActivity : FlutterFragmentActivity() {
         setIntent(intent)
         if (intent.getStringExtra("laju_type") == "call") {
             enableShowWhenLocked()
+        } else {
+            disableShowWhenLocked()
         }
         handleIntent(intent)
     }
@@ -319,9 +318,21 @@ class MainActivity : FlutterFragmentActivity() {
             launchPayload = mapOf("type" to "chat", "id" to id, "fromSystemIntent" to true)
             if (notificationMethodChannel != null) {
                 runOnUiThread {
-                    notificationMethodChannel?.invokeMethod("onOpenChat", mapOf(
-                        "conversationId" to id
-                    ))
+                    notificationMethodChannel?.invokeMethod(
+                        "onOpenChat",
+                        mapOf("conversationId" to id),
+                        object : MethodChannel.Result {
+                            override fun success(result: Any?) {
+                                // Clear launchPayload once Flutter confirms HomeScreen handled navigation
+                                // so onResume -> _checkDeepLinkPayload() never double-pushes the chat screen.
+                                if (result == true && launchPayload?.get("id") == id) {
+                                    launchPayload = null
+                                }
+                            }
+                            override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {}
+                            override fun notImplemented() {}
+                        }
+                    )
                 }
             }
         } else if (type != null && id != null) {
@@ -444,21 +455,20 @@ class MainActivity : FlutterFragmentActivity() {
             }
             nm.createNotificationChannel(callChannel)
 
-            val msgUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-            val msgAttrs = AudioAttributes.Builder()
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                .setUsage(AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_INSTANT)
-                .build()
+            // Clean up legacy channel that had default phone ringtone hardcoded
+            try {
+                nm.deleteNotificationChannel("laju_messages")
+            } catch (_: Exception) {}
 
+            // Silent high-priority messages channel: heads-up banner stays visible while LAJU plays its own configured ringtone
             val msgChannel = NotificationChannel(
                 CHANNEL_ID_MESSAGES,
                 "Pesan Masuk LAJU",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
                 description = "Notifikasi pesan baru terenkripsi"
-                setSound(msgUri, msgAttrs)
-                enableVibration(true)
-                vibrationPattern = longArrayOf(0, 250, 150, 250)
+                setSound(null, null)
+                enableVibration(false)
                 lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
             }
             nm.createNotificationChannel(msgChannel)
@@ -1331,12 +1341,14 @@ class MainActivity : FlutterFragmentActivity() {
             when (call.method) {
                 "playRingtone" -> {
                     val name = call.argument<String>("name") ?: "Default"
-                    playSynthesizedRingtone(name)
+                    val respectRingerMode = call.argument<Boolean>("respectRingerMode") ?: false
+                    playSynthesizedRingtone(name, respectRingerMode)
                     result.success(true)
                 }
                 "triggerVibrate" -> {
                     val mode = call.argument<String>("mode") ?: "Default"
-                    triggerVibrate(mode)
+                    val respectRingerMode = call.argument<Boolean>("respectRingerMode") ?: false
+                    triggerVibrate(mode, respectRingerMode)
                     result.success(true)
                 }
                 "stopRingtone" -> {
@@ -1547,8 +1559,10 @@ class MainActivity : FlutterFragmentActivity() {
                     val convId = call.argument<String>("conversationId") ?: ""
                     val title = call.argument<String>("title") ?: "Pesan Baru"
                     val message = call.argument<String>("message") ?: ""
-                    if (!isAppInForeground || (activeConversationId != null && activeConversationId != convId)) {
-                        showSystemMessageNotification(convId, title, message)
+                    val isGroup = call.argument<Boolean>("isGroup") ?: false
+                    // Only post system notification when app is NOT in foreground (foreground uses in-app banner + LAJU sound)
+                    if (!isAppInForeground) {
+                        showSystemMessageNotification(convId, title, message, isGroup)
                     }
                     result.success(true)
                 }
@@ -1870,258 +1884,15 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     fun stopCurrentRingtone() {
-        isRingtonePlaying = false
-        synchronized(ringtoneLock) {
-            try {
-                currentSystemRingtone?.stop()
-            } catch (_: Exception) {}
-            currentSystemRingtone = null
-            try {
-                currentAudioTrack?.apply {
-                    if (playState == AudioTrack.PLAYSTATE_PLAYING) {
-                        stop()
-                    }
-                    release()
-                }
-            } catch (_: Exception) {}
-            currentAudioTrack = null
-        }
+        LajuRingtonePlayer.stopCurrentRingtone()
     }
 
-    private fun triggerVibrate(mode: String) {
-        try {
-            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val vm = getSystemService(VIBRATOR_MANAGER_SERVICE) as VibratorManager
-                vm.defaultVibrator
-            } else {
-                @Suppress("DEPRECATION")
-                getSystemService(VIBRATOR_SERVICE) as Vibrator
-            }
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                when (mode) {
-                    "Pendek" -> vibrator.vibrate(VibrationEffect.createOneShot(80, VibrationEffect.DEFAULT_AMPLITUDE))
-                    "Panjang" -> vibrator.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 350, 150, 350), -1))
-                    "Default" -> vibrator.vibrate(VibrationEffect.createOneShot(220, VibrationEffect.DEFAULT_AMPLITUDE))
-                    "Mati" -> vibrator.cancel()
-                    else -> vibrator.vibrate(VibrationEffect.createOneShot(200, VibrationEffect.DEFAULT_AMPLITUDE))
-                }
-            } else {
-                @Suppress("DEPRECATION")
-                when (mode) {
-                    "Pendek" -> vibrator.vibrate(80)
-                    "Panjang" -> vibrator.vibrate(longArrayOf(0, 350, 150, 350), -1)
-                    "Default" -> vibrator.vibrate(220)
-                    "Mati" -> vibrator.cancel()
-                    else -> vibrator.vibrate(200)
-                }
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
+    private fun triggerVibrate(mode: String, respectRingerMode: Boolean = false) {
+        LajuRingtonePlayer.triggerVibrate(applicationContext, mode, respectRingerMode)
     }
 
-    private fun playSynthesizedRingtone(name: String) {
-        stopCurrentRingtone()
-        isRingtonePlaying = true
-        Thread {
-            try {
-                if (name.contains("Hening", ignoreCase = true) || name.contains("Mute", ignoreCase = true)) {
-                    return@Thread
-                }
-                if (name.contains("Panggilan", ignoreCase = true) || name.contains("Call", ignoreCase = true)) {
-                    val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-                        ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-                    val ringtone = RingtoneManager.getRingtone(applicationContext, ringtoneUri)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        ringtone?.isLooping = true
-                    }
-                    synchronized(ringtoneLock) {
-                        if (!isRingtonePlaying) {
-                            try { ringtone?.stop() } catch (_: Exception) {}
-                            return@Thread
-                        }
-                        currentSystemRingtone = ringtone
-                        ringtone?.play()
-                    }
-
-                    // Strict safety auto-timeout: kill ringing after 40s automatically if not answered or dismissed
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        stopCurrentRingtone()
-                    }, 40000L)
-
-                    return@Thread
-                }
-
-                val sampleRate = 44100
-                val pcmData: ShortArray = when {
-                    name.contains("Quantum", ignoreCase = true) -> generateArpeggio(sampleRate, doubleArrayOf(523.25, 659.25, 783.99, 1046.50), 0.12)
-                    name.contains("Neon", ignoreCase = true) -> generateDualTone(sampleRate, 880.0, 1760.0, 0.32)
-                    name.contains("Horizon", ignoreCase = true) -> generateChord(sampleRate, doubleArrayOf(440.0, 554.37, 659.25), 0.65)
-                    name.contains("Emerald", ignoreCase = true) -> generateChime(sampleRate, doubleArrayOf(1318.5, 1567.98, 2093.0), 0.50)
-                    name.contains("Cyber", ignoreCase = true) -> generateBeep(sampleRate, 987.77, 0.20)
-                    name.contains("Aurora", ignoreCase = true) -> generateWarmPad(sampleRate, doubleArrayOf(329.63, 493.88, 659.25), 0.75)
-                    name.contains("Celestial", ignoreCase = true) -> generateArpeggio(sampleRate, doubleArrayOf(587.33, 880.0, 1174.66, 1760.0), 0.14)
-                    else -> {
-                        val notificationUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-                        val ringtone = RingtoneManager.getRingtone(applicationContext, notificationUri)
-                        synchronized(ringtoneLock) {
-                            if (!isRingtonePlaying) {
-                                try { ringtone?.stop() } catch (_: Exception) {}
-                                return@Thread
-                            }
-                            currentSystemRingtone = ringtone
-                            ringtone?.play()
-                        }
-                        return@Thread
-                    }
-                }
-
-                val bufferSize = pcmData.size * 2
-                val track = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    AudioTrack.Builder()
-                        .setAudioAttributes(
-                            AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                                .build()
-                        )
-                        .setAudioFormat(
-                            AudioFormat.Builder()
-                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                                .setSampleRate(sampleRate)
-                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                                .build()
-                        )
-                        .setBufferSizeInBytes(bufferSize)
-                        .setTransferMode(AudioTrack.MODE_STATIC)
-                        .build()
-                } else {
-                    @Suppress("DEPRECATION")
-                    AudioTrack(
-                        android.media.AudioManager.STREAM_NOTIFICATION,
-                        sampleRate,
-                        AudioFormat.CHANNEL_OUT_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT,
-                        bufferSize,
-                        AudioTrack.MODE_STATIC
-                    )
-                }
-
-                synchronized(ringtoneLock) {
-                    if (!isRingtonePlaying) {
-                        try { track.release() } catch (_: Exception) {}
-                        return@Thread
-                    }
-                    currentAudioTrack = track
-                }
-                track.write(pcmData, 0, pcmData.size)
-                track.play()
-                Thread.sleep((pcmData.size.toDouble() / sampleRate * 1000).toLong() + 100)
-                synchronized(ringtoneLock) {
-                    try { track.release() } catch (_: Exception) {}
-                    if (currentAudioTrack === track) {
-                        currentAudioTrack = null
-                    }
-                }
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }.start()
-    }
-
-    private fun generateDualTone(sampleRate: Int, f1: Double, f2: Double, durationSec: Double): ShortArray {
-        val numSamples = (durationSec * sampleRate).toInt()
-        val buffer = ShortArray(numSamples)
-        for (i in 0 until numSamples) {
-            val t = i.toDouble() / sampleRate
-            val env = Math.exp(-4.0 * t / durationSec)
-            val s = (Math.sin(2.0 * Math.PI * f1 * t) * 0.6 + Math.sin(2.0 * Math.PI * f2 * t) * 0.4) * env
-            buffer[i] = (s * Short.MAX_VALUE * 0.75).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
-        }
-        return buffer
-    }
-
-    private fun generateArpeggio(sampleRate: Int, freqs: DoubleArray, noteDurationSec: Double): ShortArray {
-        val totalSamples = (freqs.size * noteDurationSec * sampleRate).toInt()
-        val buffer = ShortArray(totalSamples)
-        val noteSamples = (noteDurationSec * sampleRate).toInt()
-
-        for (n in freqs.indices) {
-            val f = freqs[n]
-            for (i in 0 until noteSamples) {
-                val idx = n * noteSamples + i
-                if (idx >= totalSamples) break
-                val t = i.toDouble() / sampleRate
-                val env = Math.exp(-3.0 * t / noteDurationSec)
-                val s = (Math.sin(2.0 * Math.PI * f * t) + 0.25 * Math.sin(4.0 * Math.PI * f * t)) * env
-                buffer[idx] = (s * Short.MAX_VALUE * 0.7).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
-            }
-        }
-        return buffer
-    }
-
-    private fun generateChord(sampleRate: Int, freqs: DoubleArray, durationSec: Double): ShortArray {
-        val numSamples = (durationSec * sampleRate).toInt()
-        val buffer = ShortArray(numSamples)
-        for (i in 0 until numSamples) {
-            val t = i.toDouble() / sampleRate
-            val env = Math.exp(-2.5 * t / durationSec)
-            var s = 0.0
-            for (f in freqs) {
-                s += Math.sin(2.0 * Math.PI * f * t)
-            }
-            s = (s / freqs.size) * env
-            buffer[i] = (s * Short.MAX_VALUE * 0.75).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
-        }
-        return buffer
-    }
-
-    private fun generateChime(sampleRate: Int, freqs: DoubleArray, durationSec: Double): ShortArray {
-        val numSamples = (durationSec * sampleRate).toInt()
-        val buffer = ShortArray(numSamples)
-        for (i in 0 until numSamples) {
-            val t = i.toDouble() / sampleRate
-            val env = Math.exp(-4.5 * t / durationSec)
-            var s = 0.0
-            for ((idx, f) in freqs.withIndex()) {
-                val weight = 1.0 / (idx + 1)
-                s += Math.sin(2.0 * Math.PI * f * t) * weight
-            }
-            s = s * env * 0.8
-            buffer[i] = (s * Short.MAX_VALUE).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
-        }
-        return buffer
-    }
-
-    private fun generateBeep(sampleRate: Int, freq: Double, durationSec: Double): ShortArray {
-        val numSamples = (durationSec * sampleRate).toInt()
-        val buffer = ShortArray(numSamples)
-        for (i in 0 until numSamples) {
-            val t = i.toDouble() / sampleRate
-            val env = Math.exp(-5.0 * t / durationSec)
-            val s = Math.sin(2.0 * Math.PI * freq * t) * env
-            buffer[i] = (s * Short.MAX_VALUE * 0.8).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
-        }
-        return buffer
-    }
-
-    private fun generateWarmPad(sampleRate: Int, freqs: DoubleArray, durationSec: Double): ShortArray {
-        val numSamples = (durationSec * sampleRate).toInt()
-        val buffer = ShortArray(numSamples)
-        for (i in 0 until numSamples) {
-            val t = i.toDouble() / sampleRate
-            val attack = (t / 0.08).coerceAtMost(1.0)
-            val decay = Math.exp(-2.0 * t / durationSec)
-            val env = attack * decay
-            var s = 0.0
-            for (f in freqs) {
-                s += Math.sin(2.0 * Math.PI * f * t)
-            }
-            s = (s / freqs.size) * env
-            buffer[i] = (s * Short.MAX_VALUE * 0.75).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
-        }
-        return buffer
+    private fun playSynthesizedRingtone(name: String, respectRingerMode: Boolean = false) {
+        LajuRingtonePlayer.playRingtone(applicationContext, name, respectRingerMode)
     }
 
     private fun compressAndDownsampleImage(sourcePath: String, maxDimension: Int = 1280, quality: Int = 82): String {
@@ -3300,12 +3071,13 @@ class MainActivity : FlutterFragmentActivity() {
         nm.notify(9999, builder.build())
     }
 
-    private fun showSystemMessageNotification(conversationId: String, title: String, message: String) {
+    private fun showSystemMessageNotification(conversationId: String, title: String, message: String, isGroup: Boolean = false) {
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
 
         val intent = Intent(this, MainActivity::class.java).apply {
-            action = Intent.ACTION_VIEW
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            action = Intent.ACTION_MAIN
+            addCategory(Intent.CATEGORY_LAUNCHER)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra("laju_type", "chat")
             putExtra("laju_id", conversationId)
         }
@@ -3316,20 +3088,20 @@ class MainActivity : FlutterFragmentActivity() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val msgUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-
         val builder = NotificationCompat.Builder(this, CHANNEL_ID_MESSAGES)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(title)
             .setContentText(message)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-            .setSound(msgUri)
-            .setVibrate(longArrayOf(0, 250, 150, 250))
+            .setSound(null)
+            .setVibrate(null)
+            .setDefaults(0)
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
 
         nm.notify(conversationId.hashCode(), builder.build())
+        LajuRingtonePlayer.playIncomingMessageAlert(applicationContext, isGroup = isGroup)
     }
 
     private fun stopRealtimeCallAudio() {

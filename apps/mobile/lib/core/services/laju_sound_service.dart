@@ -6,14 +6,19 @@ class LajuSoundService {
   static const MethodChannel _channel = MethodChannel('com.laju/sound');
 
   /// Plays the synthesized or system ringtone by name
-  static Future<void> playRingtone(String name) async {
+  static Future<void> playRingtone(String name, {bool respectRingerMode = false}) async {
     if (name.toLowerCase().contains('hening') || name.toLowerCase().contains('mute')) {
-      HapticFeedback.selectionClick();
+      if (!respectRingerMode) {
+        HapticFeedback.selectionClick();
+      }
       return;
     }
 
     try {
-      await _channel.invokeMethod('playRingtone', {'name': name});
+      await _channel.invokeMethod('playRingtone', {
+        'name': name,
+        'respectRingerMode': respectRingerMode,
+      });
     } catch (e) {
       debugPrint('[LajuSoundService] playRingtone platform channel fallback: $e');
       try {
@@ -23,11 +28,14 @@ class LajuSoundService {
   }
 
   /// Triggers hardware vibrator with specified profile ('Mati', 'Default', 'Pendek', 'Panjang')
-  static Future<void> triggerVibrate(String mode) async {
+  static Future<void> triggerVibrate(String mode, {bool respectRingerMode = false}) async {
     if (mode == 'Mati') return;
 
     try {
-      await _channel.invokeMethod('triggerVibrate', {'mode': mode});
+      await _channel.invokeMethod('triggerVibrate', {
+        'mode': mode,
+        'respectRingerMode': respectRingerMode,
+      });
     } catch (e) {
       debugPrint('[LajuSoundService] triggerVibrate platform channel fallback: $e');
       switch (mode) {
@@ -68,8 +76,8 @@ class LajuSoundService {
       final ringtone = prefs.getString(ringtoneKey) ?? (isGroup ? 'LAJU Neon Pulse' : 'LAJU Quantum Wave');
       final vibrate = prefs.getString(vibrateKey) ?? 'Default';
 
-      await triggerVibrate(vibrate);
-      await playRingtone(ringtone);
+      await triggerVibrate(vibrate, respectRingerMode: true);
+      await playRingtone(ringtone, respectRingerMode: true);
     } catch (e) {
       debugPrint('[LajuSoundService] playIncomingNotification error: $e');
       try {

@@ -426,6 +426,9 @@ export class AuthenticationService {
         data: { status: 'INACTIVE' }
       })
     ]);
+    if (typeof this.redisService?.del === 'function') {
+      await this.redisService.del(`auth:ok:${userId}:${deviceId || 'nodev'}`).catch(() => {});
+    }
     return { success: true };
   }
 
@@ -542,28 +545,48 @@ export class AuthenticationService {
         });
       }
 
-      // 5. Save One-Time Pre-Keys
+      // 5. Save One-Time Pre-Keys in batch (avoids N+1 serial upserts inside transaction)
       if (dto.oneTimePreKeys && dto.oneTimePreKeys.length > 0) {
-        for (const otk of dto.oneTimePreKeys) {
-          await tx.preKey.upsert({
+        if (typeof tx.preKey.deleteMany === 'function' && typeof tx.preKey.createMany === 'function') {
+          const keyIds = dto.oneTimePreKeys.map((otk) => otk.keyId);
+          await tx.preKey.deleteMany({
             where: {
-              deviceId_keyId_isOneTime: {
-                deviceId: device.id,
-                keyId: otk.keyId,
-                isOneTime: true
-              }
-            },
-            update: {
-              publicKey: otk.publicKey,
-              consumedAt: null
-            },
-            create: {
+              deviceId: device.id,
+              isOneTime: true,
+              keyId: { in: keyIds }
+            }
+          });
+          await tx.preKey.createMany({
+            data: dto.oneTimePreKeys.map((otk) => ({
               deviceId: device.id,
               keyId: otk.keyId,
               publicKey: otk.publicKey,
               isOneTime: true
-            }
+            })),
+            skipDuplicates: true
           });
+        } else {
+          for (const otk of dto.oneTimePreKeys) {
+            await tx.preKey.upsert({
+              where: {
+                deviceId_keyId_isOneTime: {
+                  deviceId: device.id,
+                  keyId: otk.keyId,
+                  isOneTime: true
+                }
+              },
+              update: {
+                publicKey: otk.publicKey,
+                consumedAt: null
+              },
+              create: {
+                deviceId: device.id,
+                keyId: otk.keyId,
+                publicKey: otk.publicKey,
+                isOneTime: true
+              }
+            });
+          }
         }
       }
 

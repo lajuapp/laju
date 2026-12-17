@@ -11,25 +11,39 @@ import 'features/settings/domain/account_controller.dart';
 import 'features/settings/domain/data_storage_controller.dart';
 import 'features/settings/domain/privacy_controller.dart';
 
+Future<void> _safeInit(
+  String name,
+  Future<void> Function() task, {
+  Duration timeout = const Duration(seconds: 4),
+}) async {
+  try {
+    await task().timeout(timeout);
+  } catch (e) {
+    debugPrint('[main] $name init skipped/error: $e');
+  }
+}
+
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await EnvConfig.instance.init();
-  await LocalDatabase.instance.init();
-  await ThemeModeController.instance.init();
-  await LocaleController.instance.init();
-  await LajuMediaCacheManager.instance.init();
-  await ChatAppearanceController.instance.init();
-  await DataStorageController.instance.init();
-  await AppLockController.instance.init();
-  await AccountController.instance.init();
-  await PrivacyController.instance.init();
-  await AppVersionController.instance.init();
+  await _safeInit('EnvConfig', () => EnvConfig.instance.init());
+  await _safeInit('LocalDatabase', () => LocalDatabase.instance.init());
+  await _safeInit('ThemeModeController', () => ThemeModeController.instance.init());
+  await _safeInit('LocaleController', () => LocaleController.instance.init());
+  await _safeInit('ChatAppearanceController', () => ChatAppearanceController.instance.init());
+  await _safeInit('DataStorageController', () => DataStorageController.instance.init());
+  await _safeInit('AppLockController', () => AppLockController.instance.init());
+  await _safeInit('AccountController', () => AccountController.instance.init());
+  await _safeInit('PrivacyController', () => PrivacyController.instance.init());
   ChatWebSocketService.instance; // Ensure WS callbacks are registered on ApiClient
-  await AuthController.instance.initSession();
+  await _safeInit('AuthController', () => AuthController.instance.initSession());
   if (AuthController.instance.isAuthenticated) {
     ChatWebSocketService.instance.connect();
   }
-  await PushNotificationService.instance.init();
+  // Defer non-critical / IO-heavy init so runApp() always draws the first frame immediately
+  // (prevents cold-start blank black screen when launched from a notification tap)
+  LajuMediaCacheManager.instance.init().catchError((_) {});
+  AppVersionController.instance.init().catchError((_) {});
+  PushNotificationService.instance.init().catchError((_) {});
   ForegroundSyncService.instance.init();
   CallSessionController.instance;
   runApp(const LajuApp());
@@ -37,6 +51,16 @@ void main() async {
 
 class LajuApp extends StatelessWidget {
   const LajuApp({super.key});
+
+  Widget _buildRootHome() {
+    if (AuthController.instance.isSuspended) {
+      return SuspendedAccountScreen(reason: AuthController.instance.suspendedReason);
+    }
+    if (AuthController.instance.isAuthenticated) {
+      return const HomeScreen();
+    }
+    return const SplashScreen();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -75,11 +99,9 @@ class LajuApp extends StatelessWidget {
               child: AppLockGate(child: child ?? const SizedBox.shrink()),
             ),
           ),
-          home: AuthController.instance.isSuspended
-              ? SuspendedAccountScreen(reason: AuthController.instance.suspendedReason)
-              : AuthController.instance.isAuthenticated
-                  ? const HomeScreen()
-                  : const SplashScreen(),
+          home: _buildRootHome(),
+          // Guard against Android Intent deep-link / ACTION_VIEW routes that could otherwise leave an empty black Navigator
+          onUnknownRoute: (_) => MaterialPageRoute(builder: (_) => _buildRootHome()),
         );
       },
     );

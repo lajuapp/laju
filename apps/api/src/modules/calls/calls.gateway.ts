@@ -6,11 +6,10 @@ import {
   OnGatewayDisconnect,
   OnGatewayInit,
   MessageBody,
-  ConnectedSocket,
-  WsException
+  ConnectedSocket
 } from '@nestjs/websockets';
 import { Server, WebSocket } from 'ws';
-import { Logger } from '@nestjs/common';
+import { Logger, OnModuleDestroy } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { RedisService } from '../../infrastructure/redis/redis.service';
@@ -20,13 +19,18 @@ interface CallClient {
   userId: string;
   deviceId: string;
   callId?: string;
+  isAlive: boolean;
 }
+
+const MAX_CALL_WS_PAYLOAD_BYTES = 256 * 1024; // 256 KB cap per signaling frame
+const MAX_CALL_SOCKETS_PER_USER = 8;
 
 @WebSocketGateway({
   path: '/ws/calls',
+  maxPayload: MAX_CALL_WS_PAYLOAD_BYTES,
   cors: { origin: '*' }
 })
-export class CallSignalingGateway implements OnGatewayConnection, OnGatewayDisconnect, OnGatewayInit {
+export class CallSignalingGateway implements OnGatewayConnection, OnGatewayDisconnect, OnGatewayInit, OnModuleDestroy {
   @WebSocketServer()
   server!: Server;
 
@@ -34,6 +38,7 @@ export class CallSignalingGateway implements OnGatewayConnection, OnGatewayDisco
   private clients = new Map<string, CallClient>(); // socketId -> CallClient
   private userSockets = new Map<string, Set<string>>(); // userId -> Set<socketId>
   private callRooms = new Map<string, Set<string>>(); // callId -> Set<socketId>
+  private heartbeatInterval?: NodeJS.Timeout;
 
   constructor(
     private readonly jwtService: JwtService,
@@ -42,34 +47,58 @@ export class CallSignalingGateway implements OnGatewayConnection, OnGatewayDisco
   ) {}
 
   afterInit() {
-    this.logger.log('CallSignalingGateway initialized at /ws/calls');
+    this.logger.log('CallSignalingGateway initialized at /ws/calls (dedicated call:user:* Redis channel)');
     try {
       const redisSubscriber = this.redisService.getSubscriber();
+      // Dedicated call signaling channel: completely isolated from chat `user:*` traffic
+      // so CallSignalingGateway never parses chat messages or media payloads.
       redisSubscriber.on('message', (channel: string, message: string) => {
-        if (channel.startsWith('user:')) {
-          const userId = channel.substring(5);
-          try {
-            const parsed = JSON.parse(message);
-            const type = (parsed.type || parsed.event || '').toString();
-            if (
-              type.startsWith('CALL_') ||
-              type.startsWith('WEBRTC_') ||
-              type.startsWith('ICE_') ||
-              type.startsWith('PEER_')
-            ) {
-              this._sendToUser(userId, message);
-            }
-          } catch (_) {}
+        if (channel.startsWith('call:user:')) {
+          const userId = channel.substring('call:user:'.length);
+          this._sendToUser(userId, message);
         }
       });
     } catch (err: any) {
       this.logger.warn(`Redis subscriber init error in CallSignalingGateway: ${err.message}`);
+    }
+
+    this.heartbeatInterval = setInterval(() => {
+      for (const [sid, client] of this.clients.entries()) {
+        if (!client.isAlive) {
+          try { client.ws.terminate(); } catch (_) {}
+          this.handleDisconnect(client.ws);
+          continue;
+        }
+        client.isAlive = false;
+        try {
+          if (client.ws.readyState === WebSocket.OPEN) {
+            client.ws.ping();
+          }
+        } catch (_) {}
+      }
+    }, 30000);
+    if (typeof (this.heartbeatInterval as any).unref === 'function') {
+      (this.heartbeatInterval as any).unref();
+    }
+  }
+
+  onModuleDestroy() {
+    if (this.heartbeatInterval) {
+      clearInterval(this.heartbeatInterval);
+      this.heartbeatInterval = undefined;
     }
   }
 
   async handleConnection(ws: WebSocket, req: any) {
     const socketId = this._generateId();
     (ws as any).__socketId = socketId;
+
+    // CRITICAL: Prevent malformed WS frames or TCP resets from crashing Node.js
+    ws.on('error', (err: any) => {
+      this.logger.warn(`Call WS socket error (${socketId}): ${err?.message || err}`);
+      try { ws.terminate(); } catch (_) {}
+      this.handleDisconnect(ws);
+    });
 
     try {
       // Extract JWT from query string: /ws/calls?token=xxx
@@ -85,18 +114,37 @@ export class CallSignalingGateway implements OnGatewayConnection, OnGatewayDisco
       const userId: string = payload.sub;
       const deviceId: string = payload.deviceId || '';
 
-      const client: CallClient = { ws, userId, deviceId };
+      const client: CallClient = { ws, userId, deviceId, isAlive: true };
       this.clients.set(socketId, client);
 
+      ws.on('pong', () => {
+        client.isAlive = true;
+      });
+
+      const isFirstUserSocket = !this.userSockets.has(userId) || this.userSockets.get(userId)!.size === 0;
       if (!this.userSockets.has(userId)) {
         this.userSockets.set(userId, new Set());
       }
-      this.userSockets.get(userId)!.add(socketId);
+      const userSocketSet = this.userSockets.get(userId)!;
+      while (userSocketSet.size >= MAX_CALL_SOCKETS_PER_USER) {
+        const oldestSid = userSocketSet.values().next().value;
+        if (!oldestSid) break;
+        const oldestClient = this.clients.get(oldestSid);
+        userSocketSet.delete(oldestSid);
+        this.clients.delete(oldestSid);
+        try { oldestClient?.ws.close(4008, 'Too many connections'); } catch (_) {}
+      }
+      userSocketSet.add(socketId);
+
+      if (isFirstUserSocket) {
+        this.redisService.subscribeChannel(`call:user:${userId}`).catch(() => {});
+      }
 
       this.logger.log(`Client connected: userId=${userId} socketId=${socketId}`);
 
       // Attach raw message listener for maximum client compatibility
       ws.on('message', (raw: string | Buffer) => {
+        client.isAlive = true;
         try {
           const parsed = JSON.parse(raw.toString());
           const event = (parsed.event || parsed.type || '').toString().toLowerCase();
@@ -145,7 +193,10 @@ export class CallSignalingGateway implements OnGatewayConnection, OnGatewayDisco
       const userSids = this.userSockets.get(client.userId);
       if (userSids) {
         userSids.delete(socketId);
-        if (userSids.size === 0) this.userSockets.delete(client.userId);
+        if (userSids.size === 0) {
+          this.userSockets.delete(client.userId);
+          this.redisService.unsubscribeChannel(`call:user:${client.userId}`).catch(() => {});
+        }
       }
 
       this.clients.delete(socketId);
@@ -308,10 +359,6 @@ export class CallSignalingGateway implements OnGatewayConnection, OnGatewayDisco
         try { c.ws.send(message); } catch (_) {}
       }
     }
-  }
-
-  private _getUserSocketIds(userId: string): string[] {
-    return Array.from(this.userSockets.get(userId) || []);
   }
 
   private _generateId(): string {

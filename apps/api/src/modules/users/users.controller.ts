@@ -8,25 +8,28 @@ import {
   Body,
   Query,
   Ip,
+  Req,
   UseGuards
 } from '@nestjs/common';
 import { UsersService } from './users.service';
 import { UpdateUserProfileDto, SearchUsersQueryDto } from './dto/users.dto';
 import { CreateUserReportDto, ReviewUserReportDto } from './dto/reports.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { AdminAuthGuard } from '../../common/guards/admin-auth.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 
 @Controller('users')
-@UseGuards(JwtAuthGuard)
 export class UsersController {
   constructor(private readonly usersService: UsersService) {}
 
   @Get('me')
+  @UseGuards(JwtAuthGuard)
   getProfile(@CurrentUser('userId') userId: string) {
     return this.usersService.getProfile(userId);
   }
 
   @Patch('me')
+  @UseGuards(JwtAuthGuard)
   updateProfile(
     @CurrentUser('userId') userId: string,
     @Body() dto: UpdateUserProfileDto
@@ -35,6 +38,7 @@ export class UsersController {
   }
 
   @Delete('me')
+  @UseGuards(JwtAuthGuard)
   deleteAccount(
     @CurrentUser('userId') userId: string,
     @Body('reason') reason?: string,
@@ -44,6 +48,7 @@ export class UsersController {
   }
 
   @Post('report')
+  @UseGuards(JwtAuthGuard)
   createReport(
     @CurrentUser('userId') userId: string,
     @Body() dto: CreateUserReportDto
@@ -52,6 +57,7 @@ export class UsersController {
   }
 
   @Get('reports/all')
+  @UseGuards(AdminAuthGuard)
   listReports(
     @Query('status') status?: string,
     @Query('limit') limit?: string,
@@ -61,20 +67,24 @@ export class UsersController {
   }
 
   @Patch('reports/:id/review')
+  @UseGuards(AdminAuthGuard)
   reviewReport(
-    @CurrentUser('userId') reviewerId: string,
+    @Req() req: any,
     @Param('id') reportId: string,
     @Body() dto: ReviewUserReportDto
   ) {
+    const reviewerId = req?.admin?.adminId || 'ADMIN';
     return this.usersService.reviewReport(reportId, reviewerId, dto);
   }
 
   @Get(':id/trust-score')
+  @UseGuards(JwtAuthGuard)
   getTrustScore(@Param('id') id: string) {
     return this.usersService.getUserTrustScore(id);
   }
 
   @Get()
+  @UseGuards(JwtAuthGuard)
   searchUsers(
     @CurrentUser('userId') userId: string,
     @Query() query: SearchUsersQueryDto
@@ -83,11 +93,13 @@ export class UsersController {
   }
 
   @Get('support/my-tickets')
+  @UseGuards(JwtAuthGuard)
   getMyTickets(@CurrentUser('userId') userId: string) {
     return this.usersService.getUserTickets(userId);
   }
 
   @Post('support')
+  @UseGuards(JwtAuthGuard)
   createSupportTicket(
     @CurrentUser('userId') userId: string,
     @Body() body: { subject: string; message: string; category?: string; appVersion?: string }
@@ -96,6 +108,7 @@ export class UsersController {
   }
 
   @Get(':id')
+  @UseGuards(JwtAuthGuard)
   getUserById(@Param('id') id: string) {
     return this.usersService.getUserById(id);
   }
