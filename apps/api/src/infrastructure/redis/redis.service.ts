@@ -15,9 +15,14 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
   private readonly subscribedInRedis = new Set<string>();
   private readonly channelOps = new Map<string, Promise<void>>();
 
+  private initialized = false;
+
   constructor(private readonly configService: ConfigService) {}
 
-  onModuleInit() {
+  private ensureInitialized() {
+    if (this.initialized) return;
+    this.initialized = true;
+
     const redisUrl = this.configService.get<string>('REDIS_URL') || 'redis://localhost:6379';
     const retryStrategy = (times: number) => Math.min(times * 200, 5000);
 
@@ -71,7 +76,10 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
         }
       }
     });
+  }
 
+  onModuleInit() {
+    this.ensureInitialized();
     this.client.connect().catch((err) => {
       this.logger.warn(`Redis client initial connect error: ${err.message}`);
     });
@@ -90,10 +98,12 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
   }
 
   getClient(): Redis {
+    this.ensureInitialized();
     return this.client;
   }
 
   getSubscriber(): Redis {
+    this.ensureInitialized();
     return this.subscriber;
   }
 
