@@ -385,7 +385,6 @@
   "contactLinkCopied": "Tautan kontak disalin ke papan klip",
   "qrSavedToGallery": "Kode QR berhasil disimpan ke galeri",
   "saveGalleryFailed": "Gagal menyimpan gambar ke galeri",
-
   "appearanceTitle": "Tampilan",
   "theme": "Tema",
   "themeSub": "Terang, gelap, atau default sistem",
@@ -840,5 +839,13 @@
   "updateBtnPlayStore": "Buka Google Play",
   "updateBtnAppStore": "Buka App Store",
   "updateBtnStoreGeneric": "Buka Toko Aplikasi",
-  "updateOpenStoreBrowser": "Buka tautan toko via peramban web"
+  "updateOpenStoreBrowser": "Buka tautan toko via peramban web",
+  "twoFactorAuth": "Autentikasi Dua Faktor",
+  "searchContacts": "Cari kontak...",
+  "videoUpgradePromptText": "Lawan bicara menyalakan video. Nyalakan kamera Anda?",
+  "videoUpgradeAcceptBtn": "Nyalakan",
+  "videoUpgradeLaterBtn": "Nanti",
+  "remoteCameraOff": "Kamera lawan bicara nonaktif",
+  "cameraPermissionRequired": "Izin kamera diperlukan untuk beralih ke panggilan video",
+  "cameraStartFailed": "Gagal membuka kamera. Silakan coba lagi."
 }

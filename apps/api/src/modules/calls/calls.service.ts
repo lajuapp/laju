@@ -878,8 +878,12 @@ export class CallsService implements OnModuleInit, OnModuleDestroy {
 
     await this.redis.publish(`call:${callId}`, JSON.stringify(payload));
 
-    // Broadcast signal via WebSocket gateway for real-time delivery
-    this.callGateway?.notifyCallRoom(callId, payload, undefined);
+    // Broadcast signal via WebSocket gateway to other participants (excluding sender)
+    const targetUserId =
+      typeof signalData?.targetUserId === 'string' && signalData.targetUserId.trim().length > 0
+        ? signalData.targetUserId.trim()
+        : (await this.getOtherParticipantId(callId, userId)) || undefined;
+    this.callGateway?.dispatchSignalFromUser(callId, userId, payload, targetUserId);
 
     return { success: true };
   }

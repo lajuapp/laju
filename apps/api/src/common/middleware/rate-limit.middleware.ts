@@ -52,6 +52,7 @@ export function createRateLimitMiddleware() {
       path.startsWith('/auth/verify-otp') ||
       path.startsWith('/auth/login') ||
       path.startsWith('/auth/register') ||
+      path.startsWith('/identity/restore') ||
       path.startsWith('/devices/challenge') ||
       path.startsWith('/devices/verify')
     ) {

@@ -157,6 +157,8 @@ export class CallSignalingGateway implements OnGatewayConnection, OnGatewayDisco
             this.handleWebRTCAnswer(ws, data);
           } else if (event === 'ice_candidate') {
             this.handleIceCandidate(ws, data);
+          } else if (event === 'restart_ice') {
+            this.handleRestartIce(ws, data);
           } else if (event === 'call_event') {
             this.handleCallEvent(ws, data);
           } else if (event === 'ping') {
@@ -284,18 +286,41 @@ export class CallSignalingGateway implements OnGatewayConnection, OnGatewayDisco
     this._dispatchSignal(data.callId, payload, socketId, data.targetUserId);
   }
 
+  @SubscribeMessage('restart_ice')
+  handleRestartIce(@ConnectedSocket() ws: WebSocket, @MessageBody() data: { callId: string; targetUserId?: string }) {
+    const socketId = (ws as any).__socketId;
+    const client = this.clients.get(socketId);
+    if (!client || !data?.callId) return;
+
+    this.logger.log(`ICE Restart requested by ${client.userId} for call ${data.callId}`);
+
+    const payload = JSON.stringify({
+      type: 'RESTART_ICE',
+      callId: data.callId,
+      fromUserId: client.userId,
+      fromDeviceId: client.deviceId
+    });
+
+    this._dispatchSignal(data.callId, payload, socketId, data.targetUserId);
+  }
+
   @SubscribeMessage('call_event')
-  handleCallEvent(@ConnectedSocket() ws: WebSocket, @MessageBody() data: { callId: string; event: string; payload?: any }) {
+  handleCallEvent(
+    @ConnectedSocket() ws: WebSocket,
+    @MessageBody() data: { callId: string; event: string; payload?: any; targetUserId?: string }
+  ) {
     const socketId = (ws as any).__socketId;
     const client = this.clients.get(socketId);
     if (!client || !data?.callId || !data?.event) return;
 
-    this._broadcastToCallRoom(data.callId, JSON.stringify({
+    const message = JSON.stringify({
       type: data.event,
       callId: data.callId,
       fromUserId: client.userId,
       payload: data.payload
-    }), socketId);
+    });
+
+    this._dispatchSignal(data.callId, message, socketId, data.targetUserId);
   }
 
   // ── Public API for broadcasting from service layer ──
@@ -305,6 +330,37 @@ export class CallSignalingGateway implements OnGatewayConnection, OnGatewayDisco
 
   notifyCallRoom(callId: string, message: object, excludeSocketId?: string) {
     this._broadcastToCallRoom(callId, JSON.stringify(message), excludeSocketId);
+  }
+
+  dispatchSignalFromUser(callId: string, fromUserId: string, message: object, targetUserId?: string) {
+    const serialized = JSON.stringify(message);
+    const targetSocketIds = new Set<string>();
+
+    const room = this.callRooms.get(callId);
+    if (room) {
+      for (const sid of room) {
+        const c = this.clients.get(sid);
+        if (c && c.userId !== fromUserId) {
+          targetSocketIds.add(sid);
+        }
+      }
+    }
+
+    if (targetUserId && targetUserId !== fromUserId) {
+      const userSids = this.userSockets.get(targetUserId);
+      if (userSids) {
+        for (const sid of userSids) {
+          targetSocketIds.add(sid);
+        }
+      }
+    }
+
+    for (const sid of targetSocketIds) {
+      const c = this.clients.get(sid);
+      if (c && c.ws.readyState === WebSocket.OPEN) {
+        try { c.ws.send(serialized); } catch (_) {}
+      }
+    }
   }
 
   private _sendToUser(userId: string, message: string) {

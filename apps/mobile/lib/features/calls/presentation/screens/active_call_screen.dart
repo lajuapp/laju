@@ -59,11 +59,12 @@ class _ActiveCallScreenState extends State<ActiveCallScreen> with SingleTickerPr
         isVideo: widget.isVideo,
       );
     } else {
-      _isVideoEnabled = session.isVideoOn;
+      _isVideoEnabled = session.isVideoMode;
     }
   }
 
   void _switchCamera() async {
+    if (!CallSessionController.instance.isVideoOn) return;
     setState(() {
       _isFrontCamera = !_isFrontCamera;
     });
@@ -88,9 +89,10 @@ class _ActiveCallScreenState extends State<ActiveCallScreen> with SingleTickerPr
   void _onSessionUpdated() {
     if (!mounted) return;
     final session = CallSessionController.instance;
-    if (_isVideoEnabled != session.isVideoOn) {
+    final nextVideoMode = session.isVideoMode;
+    if (_isVideoEnabled != nextVideoMode) {
       setState(() {
-        _isVideoEnabled = session.isVideoOn;
+        _isVideoEnabled = nextVideoMode;
       });
     }
     if (session.status == CallStatus.rejected || session.status == CallStatus.ended || session.status == CallStatus.busy) {
@@ -442,6 +444,66 @@ class _ActiveCallScreenState extends State<ActiveCallScreen> with SingleTickerPr
             ),
           ),
         ),
+
+        // 5b. Non-intrusive banner when remote peer upgrades audio call to video
+        if (session.pendingVideoUpgradePrompt && !session.isVideoOn)
+          Positioned(
+            bottom: 120,
+            left: 16,
+            right: 16,
+            child: LajuGlassCard(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              borderRadius: 18,
+              blurSigma: 20,
+              tintColor: Colors.black.withValues(alpha: 0.72),
+              borderColor: AppColors.primary.withValues(alpha: 0.45),
+              child: Row(
+                children: [
+                  const Icon(Icons.videocam_rounded, color: AppColors.primary, size: 22),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      context.tr('videoUpgradePromptText'),
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: session.dismissVideoUpgradePrompt,
+                    style: TextButton.styleFrom(
+                      foregroundColor: Colors.white70,
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      minimumSize: Size.zero,
+                    ),
+                    child: Text(
+                      context.tr('videoUpgradeLaterBtn'),
+                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  ElevatedButton(
+                    onPressed: () {
+                      session.toggleVideo();
+                    },
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: AppColors.primary,
+                      foregroundColor: Colors.black,
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                      minimumSize: Size.zero,
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                    ),
+                    child: Text(
+                      context.tr('videoUpgradeAcceptBtn'),
+                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
 
         // 6. Floating Glassmorphic Bottom Controls Dock
         Positioned(
@@ -929,7 +991,9 @@ class _ActiveCallScreenState extends State<ActiveCallScreen> with SingleTickerPr
                       const SizedBox(width: 4),
                       Text(
                         session.status == CallStatus.connected
-                            ? 'Menyambungkan video HD...'
+                            ? (session.isRemoteVideoOn
+                                ? 'Menyambungkan video HD...'
+                                : context.tr('remoteCameraOff'))
                             : session.statusLabel,
                         style: TextStyle(
                           fontSize: isPip ? 9 : 12,

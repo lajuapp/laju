@@ -35,6 +35,26 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
     WebRTCCallService.instance.onRendererReady = (local, remote) {
       notifyListeners();
     };
+    WebRTCCallService.instance.onCallConnected = () {
+      notifyListeners();
+    };
+    WebRTCCallService.instance.onRemoteVideoStateChanged = (enabled, upgradeRequest) {
+      _isRemoteVideoOn = enabled;
+      if (enabled) {
+        _isVideo = true;
+        if (!_isSpeaker) {
+          _isSpeaker = true;
+          _audioChannel.invokeMethod('setSpeaker', {'speaker': true}).catchError((_) {});
+          WebRTCCallService.instance.setSpeakerphone(true);
+        }
+        if (!_isVideoOn && upgradeRequest) {
+          _pendingVideoUpgradePrompt = true;
+        }
+      } else {
+        _pendingVideoUpgradePrompt = false;
+      }
+      notifyListeners();
+    };
     WebRTCCallService.instance.onCallEnded = () {
       if (_isActive) {
         endCall();
@@ -92,6 +112,9 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
   int _durationSeconds = 0;
   bool _isMuted = false;
   bool _isVideoOn = false;
+  bool _isRemoteVideoOn = false;
+  bool _pendingVideoUpgradePrompt = false;
+  bool _isTogglingVideo = false;
   bool _isSpeaker = false;
   bool _isMinimized = false;
   bool _isActive = false;
@@ -99,6 +122,10 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
   RTCVideoRenderer? get webRtcRemoteRenderer => WebRTCCallService.instance.remoteRenderer;
   bool get isWebRtcRemoteVideoReady => WebRTCCallService.instance.isRemoteVideoReady;
   bool get isWebRtcLocalVideoReady => WebRTCCallService.instance.isLocalVideoReady;
+  bool get isRemoteVideoOn => _isRemoteVideoOn;
+  bool get isVideoMode => _isVideo || _isVideoOn || _isRemoteVideoOn;
+  bool get pendingVideoUpgradePrompt => _pendingVideoUpgradePrompt;
+  bool get isTogglingVideo => _isTogglingVideo;
   CallStatus _status = CallStatus.idle;
 
   Timer? _timer;
@@ -260,6 +287,9 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
     _hasLoggedCurrentCall = false;
     _isMuted = false;
     _isVideoOn = effectiveIsVideo;
+    _isRemoteVideoOn = effectiveIsVideo;
+    _pendingVideoUpgradePrompt = false;
+    _isTogglingVideo = false;
     _isSpeaker = effectiveIsVideo;
     _isMinimized = false;
     _isActive = true;
@@ -320,6 +350,9 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
     _durationSeconds = 0;
     _isMuted = false;
     _isVideoOn = effectiveIsVideo;
+    _isRemoteVideoOn = effectiveIsVideo;
+    _pendingVideoUpgradePrompt = false;
+    _isTogglingVideo = false;
     _isSpeaker = true;
     _isMinimized = false;
     _isActive = true;
@@ -420,12 +453,12 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
             }
           }
 
-          // Only poll REST signals while WebRTC P2P is NOT yet established (or once on initial connect)
-          // to avoid hammering GET /calls/:id/signals every second during an active 30-min call.
+          // Poll REST signals while initial WebRTC handshake is pending OR whenever WS signaling is disconnected
+          // so mid-call video upgrades / renegotiation offers still deliver reliably.
           final rtcState = WebRTCCallService.instance.connectionStateNotifier.value;
           final isWebRtcConnected = rtcState == RTCPeerConnectionState.RTCPeerConnectionStateConnected;
-          final shouldFetchSignals = !isWebRtcConnected &&
-              (!_initialSignalsFetched || !WebRTCCallService.instance.isConnected);
+          final shouldFetchSignals =
+              (!isWebRtcConnected && !_initialSignalsFetched) || !WebRTCCallService.instance.isConnected;
 
           if (shouldFetchSignals) {
             try {
@@ -438,7 +471,11 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
                     final sig = item['signal'];
                     if (sig is Map) {
                       final type = ((sig['type'] as String?) ?? '').toUpperCase();
-                      if (type == 'WEBRTC_OFFER' || type == 'WEBRTC_ANSWER' || type == 'ICE_CANDIDATE') {
+                      if (type == 'WEBRTC_OFFER' ||
+                          type == 'WEBRTC_ANSWER' ||
+                          type == 'ICE_CANDIDATE' ||
+                          type == 'VIDEO_STATE_CHANGED' ||
+                          type == 'RESTART_ICE') {
                         WebRTCCallService.instance.handleRemoteSignal(Map<String, dynamic>.from(sig));
                       } else if (type == 'AUDIO_P2P') {
                         final peerIp = (sig['ip'] as String?) ?? (item['clientIp'] as String?) ?? '';
@@ -578,7 +615,7 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
         MaterialPageRoute(
           builder: (_) => ActiveCallScreen(
             contactName: _title,
-            isVideo: _isVideo,
+            isVideo: isVideoMode,
             calleeUserId: _contactUserId,
             contactPhone: _contactPhone,
             avatarUrl: _avatarUrl,
@@ -596,10 +633,70 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
   }
 
-  void toggleVideo() {
-    _isVideoOn = !_isVideoOn;
-    WebRTCCallService.instance.setCameraEnabled(_isVideoOn);
+  void dismissVideoUpgradePrompt() {
+    if (_pendingVideoUpgradePrompt) {
+      _pendingVideoUpgradePrompt = false;
+      notifyListeners();
+    }
+  }
+
+  /// Toggles local camera ON/OFF. When turning ON during an audio-only call,
+  /// requests camera permission, dynamically acquires the video track, attaches it
+  /// to RTCPeerConnection, triggers bidirectional SDP renegotiation, and switches
+  /// audio output to speakerphone.
+  Future<bool> toggleVideo() async {
+    if (_isTogglingVideo) return _isVideoOn;
+    _isTogglingVideo = true;
     notifyListeners();
+
+    try {
+      final targetOn = !_isVideoOn;
+      if (targetOn) {
+        final ctx = AppNavigation.navigatorKey.currentContext;
+        final permResult = await CallPermissionService.instance.checkAndRequestPermissions(
+          isVideo: true,
+          context: ctx,
+        );
+        if (permResult != CallPermissionResult.allGranted) {
+          if (ctx != null && ctx.mounted) {
+            LajuToast.warning(ctx, ctx.tr('cameraPermissionRequired'));
+          }
+          return false;
+        }
+
+        final ok = await WebRTCCallService.instance.setCameraEnabledAsync(
+          true,
+          notifyPeer: true,
+          isUpgradeRequest: !_isRemoteVideoOn,
+        );
+        if (!ok) {
+          if (ctx != null && ctx.mounted) {
+            LajuToast.error(ctx, ctx.tr('cameraStartFailed'));
+          }
+          return false;
+        }
+
+        _isVideoOn = true;
+        _isVideo = true;
+        _pendingVideoUpgradePrompt = false;
+        if (!_isSpeaker) {
+          _isSpeaker = true;
+          _audioChannel.invokeMethod('setSpeaker', {'speaker': true}).catchError((_) {});
+          WebRTCCallService.instance.setSpeakerphone(true);
+        }
+        notifyListeners();
+        return true;
+      } else {
+        _isVideoOn = false;
+        _pendingVideoUpgradePrompt = false;
+        await WebRTCCallService.instance.setCameraEnabledAsync(false, notifyPeer: true);
+        notifyListeners();
+        return true;
+      }
+    } finally {
+      _isTogglingVideo = false;
+      notifyListeners();
+    }
   }
 
   Future<void> switchCamera() async {
@@ -643,6 +740,10 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
     WebRTCCallService.instance.dispose().catchError((_) {});
     _isActive = false;
     _isMinimized = false;
+    _isVideoOn = false;
+    _isRemoteVideoOn = false;
+    _pendingVideoUpgradePrompt = false;
+    _isTogglingVideo = false;
     _status = CallStatus.ended;
     _durationSeconds = 0;
     _callId = null;
@@ -1085,6 +1186,9 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
     _isOutgoing = false;
     _isVideo = effectiveIsVideo;
     _isVideoOn = effectiveIsVideo;
+    _isRemoteVideoOn = effectiveIsVideo;
+    _pendingVideoUpgradePrompt = false;
+    _isTogglingVideo = false;
     _isSpeaker = true;
     _durationSeconds = 0;
     _hasLoggedCurrentCall = false;
@@ -1093,10 +1197,13 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
     _initCallAudio();
     _startCallStatusPoller();
 
-    WebRTCCallService.instance.initializePeerConnection(
-      isVideo: effectiveIsVideo,
-      isAudio: true,
-    ).catchError((_) {});
+    // Initialize PeerConnection BEFORE connecting signaling so early offers are never missed
+    try {
+      await WebRTCCallService.instance.initializePeerConnection(
+        isVideo: effectiveIsVideo,
+        isAudio: true,
+      );
+    } catch (_) {}
 
     WebRTCCallService.instance.connectSignaling(
       callId: incomingCallId,
@@ -1176,6 +1283,9 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
     _isOutgoing = false;
     _isVideo = effectiveIsVideo;
     _isVideoOn = effectiveIsVideo;
+    _isRemoteVideoOn = effectiveIsVideo;
+    _pendingVideoUpgradePrompt = false;
+    _isTogglingVideo = false;
     _isSpeaker = effectiveIsVideo;
     _durationSeconds = 0;
     _hasLoggedCurrentCall = false;
@@ -1183,14 +1293,19 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
     _startTimer();
     _initCallAudio();
     _startCallStatusPoller();
+
+    // Initialize PeerConnection BEFORE connecting signaling so early offers are never missed
+    try {
+      await WebRTCCallService.instance.initializePeerConnection(
+        isVideo: effectiveIsVideo,
+        isAudio: true,
+      );
+    } catch (_) {}
+
     WebRTCCallService.instance.connectSignaling(
       callId: incomingCallId,
       isInitiator: false,
       remoteUserId: callerId,
-    ).catchError((_) {});
-    WebRTCCallService.instance.initializePeerConnection(
-      isVideo: effectiveIsVideo,
-      isAudio: true,
     ).catchError((_) {});
     notifyListeners();
 

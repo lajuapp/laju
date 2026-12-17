@@ -27,9 +27,15 @@ class WebRTCCallService {
   RTCVideoRenderer? _localRenderer;
   RTCVideoRenderer? _remoteRenderer;
   bool _isInitializing = false;
+  bool _isNegotiating = false;
+  bool _renegotiationPending = false;
+  bool _hasVideoNegotiated = false;
+  bool _remoteVideoEnabled = false;
+  int _eventSeq = 0;
   String? _lastProcessedOfferSdp;
   String? _lastProcessedAnswerSdp;
   RTCSessionDescription? _localDescription;
+  RTCSessionDescription? _pendingRemoteOffer;
 
   // ICE Candidate Queue (avoids dropping candidates arriving before remote description)
   final List<RTCIceCandidate> _pendingIceCandidates = [];
@@ -42,9 +48,11 @@ class WebRTCCallService {
   Function()? onCallEnded;
   Function(String errorMsg)? onError;
   Function(Map<String, dynamic> event)? onSignalingEvent;
+  Function(bool enabled, bool upgradeRequest)? onRemoteVideoStateChanged;
 
   bool get isConnected => _wsConnected;
   bool get hasPeerConnection => _peerConnection != null;
+  bool get isRemoteVideoEnabled => _remoteVideoEnabled;
   MediaStream? get localStream => _localStream;
   MediaStream? get remoteStream => _remoteStream;
 
@@ -52,13 +60,14 @@ class WebRTCCallService {
       _localRenderer != null &&
       _localRenderer!.srcObject != null &&
       _localStream != null &&
-      _localStream!.getVideoTracks().isNotEmpty;
+      _localStream!.getVideoTracks().any((t) => t.enabled);
 
   bool get isRemoteVideoReady =>
       _remoteRenderer != null &&
       _remoteRenderer!.srcObject != null &&
       _remoteStream != null &&
-      _remoteStream!.getVideoTracks().isNotEmpty;
+      _remoteStream!.getVideoTracks().isNotEmpty &&
+      _remoteVideoEnabled;
 
   final ValueNotifier<RTCPeerConnectionState> connectionStateNotifier =
       ValueNotifier<RTCPeerConnectionState>(RTCPeerConnectionState.RTCPeerConnectionStateNew);
@@ -178,7 +187,7 @@ class WebRTCCallService {
 
         case 'RESTART_ICE':
           debugPrint('[WebRTC] Remote requested ICE restart');
-          ensureOfferCreatedAndSent(forceResend: true, iceRestart: true);
+          renegotiate(iceRestart: true);
           break;
 
         default:
@@ -255,17 +264,109 @@ class WebRTCCallService {
     }
   }
 
+  /// Send a custom mid-call control event (e.g. VIDEO_STATE_CHANGED) via WS + REST fallback
+  void sendCallEvent(String eventName, Map<String, dynamic> eventPayload) {
+    final cid = _currentCallId;
+    if (cid == null) return;
+    _eventSeq++;
+    final seq = _eventSeq;
+    final ts = DateTime.now().millisecondsSinceEpoch;
+    final enrichedPayload = <String, dynamic>{
+      ...eventPayload,
+      'seq': seq,
+      'ts': ts,
+    };
+
+    // 1. Real-time WebSocket delivery
+    _wsSend({
+      'event': 'call_event',
+      'data': {
+        'callId': cid,
+        'event': eventName,
+        'targetUserId': _remoteUserId,
+        'payload': enrichedPayload,
+      },
+    });
+
+    // 2. REST API fallback so event survives transient WS disconnects
+    if (!cid.startsWith('call-') && !cid.startsWith('group-')) {
+      unawaited(() async {
+        try {
+          await ApiClient.instance.post(
+            ApiEndpoints.callSignal(cid),
+            body: {
+              'signal': {
+                'type': eventName.toUpperCase(),
+                'event': eventName,
+                'callId': cid,
+                'targetUserId': _remoteUserId,
+                'payload': enrichedPayload,
+              },
+            },
+          );
+        } catch (_) {}
+      }());
+    }
+  }
+
   /// Process incoming signal from either WebSocket or REST polling
   void handleRemoteSignal(Map<String, dynamic> data) {
     var payload = data;
     var type = ((data['type'] as String?) ?? (data['event'] as String?) ?? '').toUpperCase();
+    final outerFromUserId = data['fromUserId']?.toString();
     if (type == 'CALL_SIGNAL' && data['signal'] is Map) {
       payload = Map<String, dynamic>.from(data['signal'] as Map);
       type = ((payload['type'] as String?) ?? (payload['event'] as String?) ?? '').toUpperCase();
     }
     if (type.isEmpty) return;
 
-    // Deduplicate identical signals
+    // Ignore our own echoed signals
+    final myUserId = ApiClient.instance.userId;
+    final fromUserId = payload['fromUserId']?.toString() ?? outerFromUserId;
+    if (myUserId != null && myUserId.isNotEmpty && fromUserId == myUserId) {
+      return;
+    }
+
+    // Handle control events (e.g., VIDEO_STATE_CHANGED) with seq/ts deduplication
+    if (type == 'VIDEO_STATE_CHANGED') {
+      final inner = payload['payload'] is Map
+          ? Map<String, dynamic>.from(payload['payload'] as Map)
+          : payload;
+      final sigKey = '$type-${inner['seq'] ?? ''}-${inner['ts'] ?? ''}-${inner['videoEnabled']}';
+      if (_processedSignalKeys.contains(sigKey)) return;
+      _processedSignalKeys.add(sigKey);
+
+      final enabled = inner['videoEnabled'] == true;
+      final upgradeRequest = inner['upgradeRequest'] == true;
+      debugPrint('[WebRTC] Remote VIDEO_STATE_CHANGED: enabled=$enabled, upgradeRequest=$upgradeRequest');
+      _remoteVideoEnabled = enabled;
+      if (enabled) {
+        unawaited(_syncRemoteVideoReceivers());
+      }
+      onRemoteVideoStateChanged?.call(enabled, upgradeRequest);
+      if (_localRenderer != null && _remoteRenderer != null) {
+        onRendererReady?.call(_localRenderer!, _remoteRenderer!);
+      }
+      return;
+    }
+
+    if (type == 'RESTART_ICE') {
+      renegotiate(iceRestart: true);
+      return;
+    }
+
+    // If PeerConnection isn't initialized yet, buffer early WEBRTC_OFFER instead of dropping it!
+    if (type == 'WEBRTC_OFFER' && _peerConnection == null) {
+      final sdp = payload['sdp'];
+      if (sdp != null) {
+        final sdpMap = sdp is Map ? sdp : json.decode(sdp.toString());
+        _pendingRemoteOffer = RTCSessionDescription(sdpMap['sdp'], sdpMap['type']);
+        debugPrint('[WebRTC] Buffered early WEBRTC_OFFER until PeerConnection is ready');
+      }
+      return;
+    }
+
+    // Deduplicate identical SDP / ICE signals
     final sigKey = '$type-${json.encode(payload['sdp'] ?? payload['candidate'] ?? '')}';
     if (_processedSignalKeys.contains(sigKey)) return;
     _processedSignalKeys.add(sigKey);
@@ -275,7 +376,7 @@ class WebRTCCallService {
     switch (type) {
       case 'WEBRTC_OFFER':
         final sdp = payload['sdp'];
-        if (sdp != null && !_isInitiator) {
+        if (sdp != null) {
           final sdpMap = sdp is Map ? sdp : json.decode(sdp.toString());
           _handleRemoteOffer(RTCSessionDescription(sdpMap['sdp'], sdpMap['type']));
         }
@@ -283,7 +384,7 @@ class WebRTCCallService {
 
       case 'WEBRTC_ANSWER':
         final sdp = payload['sdp'];
-        if (sdp != null && _isInitiator) {
+        if (sdp != null) {
           final sdpMap = sdp is Map ? sdp : json.decode(sdp.toString());
           _handleRemoteAnswer(RTCSessionDescription(sdpMap['sdp'], sdpMap['type']));
         }
@@ -321,6 +422,10 @@ class WebRTCCallService {
 
     try {
       _hasRemoteDescription = false;
+      _isNegotiating = false;
+      _renegotiationPending = false;
+      _hasVideoNegotiated = isVideo;
+      _remoteVideoEnabled = isVideo;
       _pendingIceCandidates.clear();
       _processedSignalKeys.clear();
       _offerSent = false;
@@ -388,31 +493,49 @@ class WebRTCCallService {
         }
       }
 
-      // Handle remote track (supports both stream-based and track-based modes)
+      // Handle remote track (supports both stream-based and track-based modes, including mid-call video upgrades)
       _peerConnection!.onTrack = (RTCTrackEvent event) async {
         debugPrint('[WebRTC] Remote track received: ${event.track.kind}, id: ${event.track.id}');
         if (event.streams.isNotEmpty) {
           _remoteStream = event.streams.first;
           if (!_remoteStream!.getTracks().any((t) => t.id == event.track.id)) {
-            _remoteStream!.addTrack(event.track);
+            await _remoteStream!.addTrack(event.track);
           }
         } else {
           _remoteStream ??= await createLocalMediaStream('remote_stream');
-          _remoteStream!.addTrack(event.track);
+          if (!_remoteStream!.getTracks().any((t) => t.id == event.track.id)) {
+            await _remoteStream!.addTrack(event.track);
+          }
         }
-        if (_remoteRenderer!.srcObject != _remoteStream) {
+
+        if (event.track.kind == 'video') {
+          _remoteVideoEnabled = true;
+          // Force renderer re-bind so newly added mid-call video tracks paint immediately
+          _remoteRenderer?.srcObject = null;
+          _remoteRenderer?.srcObject = _remoteStream;
+          onRemoteVideoStateChanged?.call(true, false);
+        } else if (_remoteRenderer != null && _remoteRenderer!.srcObject != _remoteStream) {
           _remoteRenderer!.srcObject = _remoteStream;
         }
+
         onCallConnected?.call();
-        onRendererReady?.call(_localRenderer!, _remoteRenderer!);
+        if (_localRenderer != null && _remoteRenderer != null) {
+          onRendererReady?.call(_localRenderer!, _remoteRenderer!);
+        }
       };
 
       _peerConnection!.onAddStream = (MediaStream stream) {
         debugPrint('[WebRTC] Remote stream added: ${stream.id}');
         _remoteStream = stream;
-        _remoteRenderer!.srcObject = _remoteStream;
+        if (stream.getVideoTracks().isNotEmpty) {
+          _remoteVideoEnabled = true;
+          onRemoteVideoStateChanged?.call(true, false);
+        }
+        _remoteRenderer?.srcObject = _remoteStream;
         onCallConnected?.call();
-        onRendererReady?.call(_localRenderer!, _remoteRenderer!);
+        if (_localRenderer != null && _remoteRenderer != null) {
+          onRendererReady?.call(_localRenderer!, _remoteRenderer!);
+        }
       };
 
       // ICE candidate handling
@@ -451,8 +574,14 @@ class WebRTCCallService {
       // Notify initial renderer readiness
       onRendererReady?.call(_localRenderer!, _remoteRenderer!);
 
-      // If initiator and peerConnection is ready, trigger offer
-      if (_isInitiator) {
+      // Process any early remote offer that arrived while PeerConnection was initializing
+      if (_pendingRemoteOffer != null) {
+        final bufferedOffer = _pendingRemoteOffer!;
+        _pendingRemoteOffer = null;
+        debugPrint('[WebRTC] Processing buffered early WEBRTC_OFFER');
+        await _handleRemoteOffer(bufferedOffer);
+      } else if (_isInitiator) {
+        // If initiator and peerConnection is ready, trigger offer
         Future.delayed(const Duration(milliseconds: 300), () {
           ensureOfferCreatedAndSent();
         });
@@ -465,14 +594,22 @@ class WebRTCCallService {
   }
 
   /// Optimize SDP to enable Opus in-band Forward Error Correction (FEC) & DTX
+  /// without ever duplicating parameters.
   String _optimizeSdp(String sdp) {
     if (sdp.isEmpty) return sdp;
-    return sdp.replaceAll(
-      'minptime=10;useinbandfec=1',
-      'minptime=10;useinbandfec=1;usedtx=1;maxaveragebitrate=32000',
-    ).replaceAll(
-      'useinbandfec=1',
-      'useinbandfec=1;usedtx=1;maxaveragebitrate=32000',
+    return sdp.replaceAllMapped(
+      RegExp(r'(a=fmtp:\d+\s+[^\r\n]*useinbandfec=1)([^\r\n]*)'),
+      (match) {
+        final full = match.group(0)!;
+        var updated = full;
+        if (!updated.contains('usedtx=1')) {
+          updated = '$updated;usedtx=1';
+        }
+        if (!updated.contains('maxaveragebitrate=')) {
+          updated = '$updated;maxaveragebitrate=32000';
+        }
+        return updated;
+      },
     );
   }
 
@@ -481,23 +618,48 @@ class WebRTCCallService {
       debugPrint('[WebRTC] ensureOffer: peerConnection is null, delaying...');
       return;
     }
-    if (_hasRemoteDescription && !iceRestart) {
+    if (iceRestart) {
+      await renegotiate(iceRestart: true);
+      return;
+    }
+    if (_hasRemoteDescription) {
       debugPrint('[WebRTC] ensureOffer: already connected with remote description, skipping');
       return;
     }
-    if (_offerSent && !forceResend && !iceRestart) {
+    if (_offerSent && !forceResend) {
       debugPrint('[WebRTC] ensureOffer: Offer already sent, skipping duplicate');
       return;
     }
     _offerSent = true;
-    await _createAndSendOffer(iceRestart: iceRestart);
+    await _createAndSendOffer(iceRestart: false, forceNewOffer: false);
   }
 
-  Future<void> _createAndSendOffer({bool iceRestart = false}) async {
+  /// Creates and dispatches a fresh SDP Offer for mid-call renegotiation
+  /// (e.g., upgrading an audio call to video call from either side, or ICE restart).
+  Future<void> renegotiate({bool iceRestart = false}) async {
+    if (_peerConnection == null) return;
+    if (_isNegotiating) {
+      _renegotiationPending = true;
+      debugPrint('[WebRTC] Renegotiation already in flight, queued follow-up');
+      return;
+    }
+    _isNegotiating = true;
+    try {
+      await _createAndSendOffer(iceRestart: iceRestart, forceNewOffer: true);
+    } finally {
+      _isNegotiating = false;
+      if (_renegotiationPending) {
+        _renegotiationPending = false;
+        unawaited(renegotiate(iceRestart: false));
+      }
+    }
+  }
+
+  Future<void> _createAndSendOffer({bool iceRestart = false, bool forceNewOffer = false}) async {
     if (_peerConnection == null) return;
     try {
       RTCSessionDescription offer;
-      if (!iceRestart && _localDescription != null && _localDescription!.type == 'offer') {
+      if (!iceRestart && !forceNewOffer && _localDescription != null && _localDescription!.type == 'offer') {
         offer = _localDescription!;
         debugPrint('[WebRTC] Reusing existing local SDP offer for resend');
       } else {
@@ -511,7 +673,7 @@ class WebRTCCallService {
         await _peerConnection!.setLocalDescription(offer);
         _localDescription = offer;
       }
-      debugPrint('[WebRTC] Sending SDP offer for call $_currentCallId');
+      debugPrint('[WebRTC] Sending SDP offer for call $_currentCallId (forceNew=$forceNewOffer, iceRestart=$iceRestart)');
       _sendSignal('webrtc_offer', {
         'callId': _currentCallId,
         'targetUserId': _remoteUserId,
@@ -519,21 +681,65 @@ class WebRTCCallService {
       });
     } catch (e) {
       debugPrint('[WebRTC] createOffer error: $e');
-      _offerSent = false;
+      if (!forceNewOffer) {
+        _offerSent = false;
+      }
     }
   }
 
   Future<void> _handleRemoteOffer(RTCSessionDescription offer) async {
-    if (_peerConnection == null) return;
+    if (_peerConnection == null) {
+      _pendingRemoteOffer = offer;
+      return;
+    }
     if (_lastProcessedOfferSdp == offer.sdp) {
       debugPrint('[WebRTC] Offer SDP already processed, skipping duplicate');
       return;
     }
     _lastProcessedOfferSdp = offer.sdp;
     try {
+      // Polite-peer glare resolution (callee = polite, caller = impolite)
+      final currentSignalingState = _peerConnection!.signalingState;
+      final offerCollision =
+          _isNegotiating || currentSignalingState == RTCSignalingState.RTCSignalingStateHaveLocalOffer;
+      if (offerCollision) {
+        final isPolite = !_isInitiator;
+        if (!isPolite) {
+          debugPrint('[WebRTC] Glare detected as impolite peer (caller) — ignoring colliding remote offer');
+          return;
+        }
+        debugPrint('[WebRTC] Glare detected as polite peer (callee) — rolling back local offer');
+        try {
+          await _peerConnection!.setLocalDescription(RTCSessionDescription('', 'rollback'));
+        } catch (rollbackErr) {
+          debugPrint('[WebRTC] Rollback notice: $rollbackErr');
+        }
+      }
+
       await _peerConnection!.setRemoteDescription(offer);
       _hasRemoteDescription = true;
       await _drainPendingCandidates();
+
+      // Ensure video transceiver accepts incoming video if remote offer offers video
+      final remoteOffersVideo = (offer.sdp ?? '').contains('m=video');
+      if (remoteOffersVideo) {
+        try {
+          final hasLocalVideo = (_localStream?.getVideoTracks().isNotEmpty ?? false);
+          final transceivers = await _peerConnection!.getTransceivers();
+          for (final t in transceivers) {
+            final isVideo =
+                t.receiver.track?.kind == 'video' || t.sender.track?.kind == 'video';
+            if (isVideo) {
+              await t.setDirection(
+                hasLocalVideo ? TransceiverDirection.SendRecv : TransceiverDirection.RecvOnly,
+              );
+              break;
+            }
+          }
+        } catch (dirErr) {
+          debugPrint('[WebRTC] Transceiver direction adjustment notice: $dirErr');
+        }
+      }
 
       final rawAnswer = await _peerConnection!.createAnswer();
       final optimizedSdp = _optimizeSdp(rawAnswer.sdp ?? '');
@@ -546,8 +752,43 @@ class WebRTCCallService {
         'targetUserId': _remoteUserId,
         'sdp': {'type': answer.type, 'sdp': answer.sdp},
       });
+
+      if (remoteOffersVideo) {
+        await _syncRemoteVideoReceivers();
+      }
     } catch (e) {
       debugPrint('[WebRTC] handleOffer error: $e');
+    }
+  }
+
+  /// Ensures remote video receiver tracks are bound to _remoteStream and _remoteRenderer
+  /// even when Unified Plan reuses an existing video transceiver without re-firing onTrack.
+  Future<void> _syncRemoteVideoReceivers() async {
+    if (_peerConnection == null) return;
+    try {
+      final receivers = await _peerConnection!.getReceivers();
+      bool updated = false;
+      for (final r in receivers) {
+        final track = r.track;
+        if (track != null && track.kind == 'video') {
+          _remoteStream ??= await createLocalMediaStream('remote_stream');
+          if (!_remoteStream!.getTracks().any((t) => t.id == track.id)) {
+            await _remoteStream!.addTrack(track);
+            updated = true;
+          }
+        }
+      }
+      if (_remoteStream != null && _remoteStream!.getVideoTracks().isNotEmpty && (_remoteVideoEnabled || updated)) {
+        if (_remoteRenderer != null) {
+          _remoteRenderer!.srcObject = null;
+          _remoteRenderer!.srcObject = _remoteStream;
+        }
+        if (_localRenderer != null && _remoteRenderer != null) {
+          onRendererReady?.call(_localRenderer!, _remoteRenderer!);
+        }
+      }
+    } catch (e) {
+      debugPrint('[WebRTC] _syncRemoteVideoReceivers notice: $e');
     }
   }
 
@@ -557,11 +798,16 @@ class WebRTCCallService {
       debugPrint('[WebRTC] Answer SDP already processed, skipping duplicate');
       return;
     }
+    if (_peerConnection!.signalingState != RTCSignalingState.RTCSignalingStateHaveLocalOffer) {
+      debugPrint('[WebRTC] Ignoring WEBRTC_ANSWER in state ${_peerConnection!.signalingState}');
+      return;
+    }
     _lastProcessedAnswerSdp = answer.sdp;
     try {
       await _peerConnection!.setRemoteDescription(answer);
       _hasRemoteDescription = true;
       await _drainPendingCandidates();
+      await _syncRemoteVideoReceivers();
       debugPrint('[WebRTC] Remote answer set successfully');
     } catch (e) {
       debugPrint('[WebRTC] setRemoteDescription error: $e');
@@ -618,9 +864,153 @@ class WebRTCCallService {
   }
 
   void setCameraEnabled(bool enabled) {
-    _localStream?.getVideoTracks().forEach((track) {
-      track.enabled = enabled;
-    });
+    unawaited(setCameraEnabledAsync(enabled));
+  }
+
+  /// Dynamically enables or disables local camera on an active call.
+  /// If the call started as audio-only (no local video track yet), acquires
+  /// camera media, attaches the track to RTCPeerConnection, triggers bidirectional
+  /// SDP renegotiation, and notifies the remote peer.
+  Future<bool> setCameraEnabledAsync(
+    bool enabled, {
+    bool notifyPeer = true,
+    bool isUpgradeRequest = false,
+  }) async {
+    if (!enabled) {
+      _localStream?.getVideoTracks().forEach((track) {
+        track.enabled = false;
+      });
+      if (notifyPeer) {
+        sendCallEvent('VIDEO_STATE_CHANGED', {
+          'videoEnabled': false,
+          'upgradeRequest': false,
+        });
+      }
+      if (_localRenderer != null && _remoteRenderer != null) {
+        onRendererReady?.call(_localRenderer!, _remoteRenderer!);
+      }
+      return true;
+    }
+
+    // Case 1: Already have an active local video track -> re-enable it
+    final existingVideoTracks = _localStream?.getVideoTracks() ?? const [];
+    if (existingVideoTracks.isNotEmpty) {
+      for (final track in existingVideoTracks) {
+        track.enabled = true;
+      }
+      if (_localRenderer != null && _localRenderer!.srcObject != _localStream) {
+        _localRenderer!.srcObject = _localStream;
+      }
+      if (!_hasVideoNegotiated && _peerConnection != null) {
+        _hasVideoNegotiated = true;
+        await renegotiate();
+      }
+      if (notifyPeer) {
+        sendCallEvent('VIDEO_STATE_CHANGED', {
+          'videoEnabled': true,
+          'upgradeRequest': isUpgradeRequest,
+        });
+      }
+      if (_localRenderer != null && _remoteRenderer != null) {
+        onRendererReady?.call(_localRenderer!, _remoteRenderer!);
+      }
+      return true;
+    }
+
+    // Case 2: Call started as audio-only -> acquire camera dynamically & renegotiate SDP!
+    MediaStream? camStream;
+    try {
+      camStream = await navigator.mediaDevices.getUserMedia({
+        'audio': false,
+        'video': {
+          'facingMode': 'user',
+          'optional': [
+            {'minWidth': '320'},
+            {'minHeight': '240'},
+            {'maxWidth': '1280'},
+            {'maxHeight': '720'},
+            {'maxFrameRate': '30'},
+          ],
+        },
+      });
+    } catch (e) {
+      debugPrint('[WebRTC] Adaptive camera upgrade getUserMedia failed: $e, trying basic constraints...');
+      try {
+        camStream = await navigator.mediaDevices.getUserMedia({
+          'audio': false,
+          'video': {'facingMode': 'user'},
+        });
+      } catch (e2) {
+        debugPrint('[WebRTC] Basic camera upgrade getUserMedia failed: $e2');
+        return false;
+      }
+    }
+
+    final videoTracks = camStream.getVideoTracks();
+    if (videoTracks.isEmpty) {
+      try {
+        await camStream.dispose();
+      } catch (_) {}
+      return false;
+    }
+
+    final videoTrack = videoTracks.first;
+    videoTrack.enabled = true;
+
+    if (_localStream == null) {
+      _localStream = camStream;
+    } else {
+      await _localStream!.addTrack(videoTrack);
+    }
+
+    // Bind local renderer (reset srcObject to ensure Texture updates on Android/iOS)
+    if (_localRenderer != null) {
+      _localRenderer!.srcObject = null;
+      _localRenderer!.srcObject = _localStream;
+    }
+
+    // Attach video track to active PeerConnection & renegotiate SDP
+    if (_peerConnection != null) {
+      bool attachedViaExistingTransceiver = false;
+      try {
+        final transceivers = await _peerConnection!.getTransceivers();
+        for (final t in transceivers) {
+          final isVideoTransceiver =
+              t.sender.track?.kind == 'video' || t.receiver.track?.kind == 'video';
+          if (isVideoTransceiver) {
+            await t.sender.replaceTrack(videoTrack);
+            try {
+              await t.setDirection(TransceiverDirection.SendRecv);
+            } catch (_) {}
+            attachedViaExistingTransceiver = true;
+            break;
+          }
+        }
+      } catch (e) {
+        debugPrint('[WebRTC] Transceiver lookup notice: $e');
+      }
+
+      if (!attachedViaExistingTransceiver) {
+        await _peerConnection!.addTrack(videoTrack, _localStream!);
+      }
+
+      _hasVideoNegotiated = true;
+      await renegotiate();
+    }
+
+    if (notifyPeer) {
+      sendCallEvent('VIDEO_STATE_CHANGED', {
+        'videoEnabled': true,
+        'upgradeRequest': isUpgradeRequest,
+      });
+    }
+
+    if (_localRenderer != null && _remoteRenderer != null) {
+      onRendererReady?.call(_localRenderer!, _remoteRenderer!);
+    }
+
+    debugPrint('[WebRTC] Dynamic camera upgrade succeeded & renegotiation dispatched');
+    return true;
   }
 
   Future<void> switchCamera() async {
@@ -648,9 +1038,15 @@ class WebRTCCallService {
     _processedSignalKeys.clear();
     _offerSent = false;
     _isInitializing = false;
+    _isNegotiating = false;
+    _renegotiationPending = false;
+    _hasVideoNegotiated = false;
+    _remoteVideoEnabled = false;
+    _eventSeq = 0;
     _lastProcessedOfferSdp = null;
     _lastProcessedAnswerSdp = null;
     _localDescription = null;
+    _pendingRemoteOffer = null;
 
     try {
       await _ws?.close();

@@ -385,7 +385,6 @@
   "contactLinkCopied": "Contact link copied to clipboard",
   "qrSavedToGallery": "QR code saved to Gallery",
   "saveGalleryFailed": "Failed to save image to gallery",
-
   "appearanceTitle": "Appearance",
   "theme": "Theme",
   "themeSub": "Light, dark, or system default",
@@ -840,5 +839,13 @@
   "updateBtnPlayStore": "Open Google Play",
   "updateBtnAppStore": "Open App Store",
   "updateBtnStoreGeneric": "Open App Store",
-  "updateOpenStoreBrowser": "Open store link in web browser"
+  "updateOpenStoreBrowser": "Open store link in web browser",
+  "twoFactorAuth": "Two-Factor Authentication",
+  "searchContacts": "Search contacts...",
+  "videoUpgradePromptText": "Peer enabled video. Turn on your camera?",
+  "videoUpgradeAcceptBtn": "Turn On",
+  "videoUpgradeLaterBtn": "Later",
+  "remoteCameraOff": "Peer's camera is off",
+  "cameraPermissionRequired": "Camera permission is required to switch to video call",
+  "cameraStartFailed": "Unable to access camera. Please try again."
 }

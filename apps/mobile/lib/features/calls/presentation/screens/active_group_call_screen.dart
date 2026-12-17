@@ -163,27 +163,8 @@ class _ActiveGroupCallScreenState extends State<ActiveGroupCallScreen>
       duration: const Duration(milliseconds: 600),
     )..repeat(reverse: true);
 
-    WebRTCCallService.instance.onRendererReady = (local, remote) {
-      if (!mounted) return;
-      setState(() {});
-    };
-
-    WebRTCCallService.instance.onCallConnected = () {
-      if (!mounted) return;
-      setState(() {
-        for (final p in _participants) {
-          if (!p.isSelf && p.status == ParticipantCallStatus.ringing) {
-            p.status = ParticipantCallStatus.connected;
-          }
-        }
-      });
-    };
-
-    WebRTCCallService.instance.onCallEnded = () {
-      if (!mounted) return;
-      _exitCall();
-    };
-
+    // Keep CallSessionController as the single owner of global WebRTCCallService callbacks
+    // (onRendererReady, onCallConnected, onCallEnded) so group calls never clobber 1-on-1 call listeners.
     WebRTCCallService.instance.onSignalingEvent = (event) {
       if (!mounted) return;
       final type = ((event['type'] as String?) ?? (event['event'] as String?) ?? '').toUpperCase();
@@ -315,6 +296,8 @@ class _ActiveGroupCallScreenState extends State<ActiveGroupCallScreen>
   void _onSessionUpdated() {
     if (!mounted) return;
     final session = CallSessionController.instance;
+    final webRtcConnected = WebRTCCallService.instance.connectionStateNotifier.value ==
+        RTCPeerConnectionState.RTCPeerConnectionStateConnected;
     setState(() {
       _isSelfMuted = session.isMuted;
       _isSpeakerOn = session.isSpeaker;
@@ -323,6 +306,11 @@ class _ActiveGroupCallScreenState extends State<ActiveGroupCallScreen>
         if (p.isSelf) {
           p.isVideoOn = session.isVideoOn;
           p.isMuted = session.isMuted;
+        } else {
+          if (webRtcConnected && p.status == ParticipantCallStatus.ringing) {
+            p.status = ParticipantCallStatus.connected;
+          }
+          p.isVideoOn = session.isRemoteVideoOn;
         }
       }
     });
@@ -335,9 +323,6 @@ class _ActiveGroupCallScreenState extends State<ActiveGroupCallScreen>
   void dispose() {
     CallSessionController.instance.removeListener(_onSessionUpdated);
     WebRTCCallService.instance.onSignalingEvent = null;
-    WebRTCCallService.instance.onRendererReady = null;
-    WebRTCCallService.instance.onCallConnected = null;
-    WebRTCCallService.instance.onCallEnded = null;
     _tickerTimer?.cancel();
     _pulseController.dispose();
     _equalizerController.dispose();
@@ -960,8 +945,9 @@ class _ActiveGroupCallScreenState extends State<ActiveGroupCallScreen>
               textPrimary: textPrimary,
               textSecondary: textSecondary,
               borderColor: borderColor,
-              onTap: () {
-                CallSessionController.instance.toggleVideo();
+              onTap: () async {
+                await CallSessionController.instance.toggleVideo();
+                if (!mounted) return;
                 setState(() {
                   _isSelfVideoOn = CallSessionController.instance.isVideoOn;
                   for (final p in _participants) {
