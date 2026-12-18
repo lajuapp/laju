@@ -48,6 +48,44 @@ services:
         condition: service_healthy
     networks: [internal, edge]
 
+  ws-gateway:
+    build:
+      context: .
+      dockerfile: apps/ws-gateway/Dockerfile
+    restart: unless-stopped
+    stop_grace_period: 20s
+    logging: *default-logging
+    env_file:
+      - .env
+    environment:
+      WS_HOST: "0.0.0.0"
+      WS_PORT: "3005"
+      API_INTERNAL_URL: "http://api:3000"
+      RUST_LOG: ${WS_GATEWAY_LOG:-laju_ws_gateway=info}
+    expose:
+      - "3005"
+    deploy:
+      replicas: 1
+      resources:
+        limits:
+          memory: 192M
+      update_config:
+        order: start-first
+        failure_action: rollback
+        delay: 5s
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://127.0.0.1:3005/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 15s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks: [internal, edge]
+
   worker:
     build:
       context: .
