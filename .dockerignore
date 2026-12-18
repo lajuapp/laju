@@ -4,3 +4,5 @@ dist
 .turbo
 .next
 *.tsbuildinfo
+apps/ws-gateway/target
+.agents

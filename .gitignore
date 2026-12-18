@@ -34,3 +34,9 @@ apps/mobile/ios/Flutter/flutter_export_environment.sh
 apps/mobile/ios/Pods/
 apps/mobile/ios/.symlinks/
 apps/mobile/assets/laju-icon/
+
+# Rust WS Gateway
+apps/ws-gateway/target/
+
+# Local AI agent skills / tooling
+.agents/
