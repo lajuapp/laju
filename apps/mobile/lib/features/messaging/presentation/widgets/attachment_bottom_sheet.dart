@@ -13,6 +13,10 @@ enum AttachmentType {
   contact,
   sticker,
   schedule,
+  poll,
+  checklist,
+  event,
+  splitBill,
 }
 
 class AttachmentResult {
@@ -32,13 +36,16 @@ class AttachmentResult {
 }
 
 class AttachmentBottomSheet extends StatelessWidget {
-  const AttachmentBottomSheet({super.key});
+  final bool isGroup;
 
-  static Future<AttachmentResult?> show(BuildContext context) {
+  const AttachmentBottomSheet({super.key, this.isGroup = false});
+
+  static Future<AttachmentResult?> show(BuildContext context, {bool isGroup = false}) {
     return showModalBottomSheet<AttachmentResult>(
       context: context,
       backgroundColor: Colors.transparent,
-      builder: (context) => const AttachmentBottomSheet(),
+      isScrollControlled: true,
+      builder: (context) => AttachmentBottomSheet(isGroup: isGroup),
     );
   }
 
@@ -202,6 +209,72 @@ class AttachmentBottomSheet extends StatelessWidget {
                   ),
                 ],
               ),
+              if (isGroup) ...[
+                const SizedBox(height: 16),
+                Divider(height: 1, color: isDark ? Colors.white10 : Colors.black12),
+                const SizedBox(height: 12),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    context.tr('groupPlansTitle'),
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                      color: labelColor,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceAround,
+                  children: [
+                    _buildAttachmentOption(
+                      context: context,
+                      icon: Icons.poll_rounded,
+                      label: context.tr('groupPlanPoll'),
+                      bgColor: const Color(0xFF8B5CF6),
+                      labelColor: labelColor,
+                      onTap: () => Navigator.pop(
+                        context,
+                        AttachmentResult(type: AttachmentType.poll, title: context.tr('groupPlanPoll')),
+                      ),
+                    ),
+                    _buildAttachmentOption(
+                      context: context,
+                      icon: Icons.checklist_rounded,
+                      label: context.tr('groupPlanChecklist'),
+                      bgColor: const Color(0xFF10B981),
+                      labelColor: labelColor,
+                      onTap: () => Navigator.pop(
+                        context,
+                        AttachmentResult(type: AttachmentType.checklist, title: context.tr('groupPlanChecklist')),
+                      ),
+                    ),
+                    _buildAttachmentOption(
+                      context: context,
+                      icon: Icons.event_rounded,
+                      label: context.tr('groupPlanEvent'),
+                      bgColor: const Color(0xFF0EA5E9),
+                      labelColor: labelColor,
+                      onTap: () => Navigator.pop(
+                        context,
+                        AttachmentResult(type: AttachmentType.event, title: context.tr('groupPlanEvent')),
+                      ),
+                    ),
+                    _buildAttachmentOption(
+                      context: context,
+                      icon: Icons.account_balance_wallet_rounded,
+                      label: context.tr('groupPlanSplitBill'),
+                      bgColor: const Color(0xFFF59E0B),
+                      labelColor: labelColor,
+                      onTap: () => Navigator.pop(
+                        context,
+                        AttachmentResult(type: AttachmentType.splitBill, title: context.tr('groupPlanSplitBill')),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
               const SizedBox(height: 6),
             ],
           ),

@@ -5,7 +5,9 @@ import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 import '../../../../core/core.dart';
 import '../../domain/models/message_model.dart';
+import '../../domain/models/group_plan_model.dart';
 import '../../domain/services/sticker_service.dart';
+import 'group_plan_card.dart';
 import '../../../settings/domain/privacy_controller.dart';
 import '../../../conversations/domain/conversation_service.dart';
 import '../../../conversations/presentation/screens/user_profile_screen.dart';
@@ -20,6 +22,9 @@ class ChatBubble extends StatelessWidget {
   final ValueChanged<MessageModel>? onEdit;
   final VoidCallback? onDelete;
   final VoidCallback? onRecall;
+  final VoidCallback? onPin;
+  final ValueChanged<String>? onAddToChecklist;
+  final VoidCallback? onShareLiveLocation;
   final bool isGroup;
   final double topMargin;
   final double bottomMargin;
@@ -32,6 +37,9 @@ class ChatBubble extends StatelessWidget {
     this.onEdit,
     this.onDelete,
     this.onRecall,
+    this.onPin,
+    this.onAddToChecklist,
+    this.onShareLiveLocation,
     this.isGroup = false,
     this.topMargin = 1.0,
     this.bottomMargin = 1.0,
@@ -46,6 +54,20 @@ class ChatBubble extends StatelessWidget {
   static final Map<String, Uint8List> _base64BytesCache = {};
   static final Map<String, ImageProvider> _imageProviderCache = {};
 
+  static bool _isKnownServerMediaPath(String path) {
+    return path.startsWith('http://') ||
+        path.startsWith('https://') ||
+        path.startsWith('/attachments/') ||
+        path.startsWith('attachments/') ||
+        path.startsWith('/status/') ||
+        path.startsWith('status/') ||
+        path.startsWith('/admin/') ||
+        path.startsWith('admin/') ||
+        path.startsWith('/uploads/') ||
+        path.startsWith('uploads/') ||
+        path.startsWith('/api/');
+  }
+
   static ImageProvider? resolveImageProvider(String? rawPath) {
     if (rawPath == null || rawPath.trim().isEmpty) return null;
     final trimmed = rawPath.trim();
@@ -57,7 +79,8 @@ class ChatBubble extends StatelessWidget {
     }
 
     String path = trimmed;
-    if (trimmed.startsWith('file://')) {
+    final isFileUri = trimmed.startsWith('file://');
+    if (isFileUri) {
       try {
         path = Uri.parse(trimmed).toFilePath();
       } catch (_) {
@@ -83,27 +106,28 @@ class ChatBubble extends StatelessWidget {
         }
         provider = MemoryImage(bytes);
       } catch (_) {}
-    } else if (path.startsWith('http://') ||
-        path.startsWith('https://') ||
-        path.startsWith('/') ||
-        path.startsWith('admin/media')) {
-      final resolved = resolveMediaUrl(path);
-      final cached = LajuMediaCacheManager.instance.getCachedFileIfPresentSync(resolved);
-      if (cached != null) {
-        provider = FileImage(cached);
-      } else {
-        provider = NetworkImage(resolved);
-        LajuMediaCacheManager.instance.preload(resolved);
-      }
     } else if (path.startsWith('assets/')) {
       provider = AssetImage(path);
-    } else {
-      try {
-        final file = File(path);
-        if (file.existsSync()) {
-          provider = FileImage(file);
+    } else if (isFileUri ||
+        (!_isKnownServerMediaPath(path) && _localFileExists(path))) {
+      // Check local filesystem paths (e.g. /data/user/0/..., /storage/..., decrypted E2EE media)
+      // BEFORE server-relative `/` URLs so local files are never passed to NetworkImage.
+      provider = FileImage(File(path));
+    } else if (_isKnownServerMediaPath(path) || path.startsWith('/')) {
+      final resolved = resolveMediaUrl(path);
+      if (resolved.startsWith('http://') || resolved.startsWith('https://')) {
+        final cached = LajuMediaCacheManager.instance.getCachedFileIfPresentSync(resolved);
+        if (cached != null) {
+          provider = FileImage(cached);
+        } else {
+          provider = NetworkImage(resolved);
+          LajuMediaCacheManager.instance.preload(resolved);
         }
-      } catch (_) {}
+      } else if (_localFileExists(resolved)) {
+        provider = FileImage(File(resolved));
+      }
+    } else if (_localFileExists(path)) {
+      provider = FileImage(File(path));
     }
 
     if (provider != null) {
@@ -114,6 +138,14 @@ class ChatBubble extends StatelessWidget {
     }
 
     return provider;
+  }
+
+  static bool _localFileExists(String path) {
+    try {
+      return File(path).existsSync();
+    } catch (_) {
+      return false;
+    }
   }
 
   void _confirmRecallMessage(BuildContext context) {
@@ -270,6 +302,43 @@ class ChatBubble extends StatelessWidget {
                             onReply?.call(message);
                           },
                         ),
+                        if (onPin != null) ...[
+                          Divider(height: 1, color: isDark ? Colors.white10 : Colors.black12),
+                          ListTile(
+                            leading: const Icon(Icons.push_pin_rounded, color: AppColors.primary),
+                            title: Text(
+                              context.tr('groupPlanPinMessage'),
+                              style: TextStyle(
+                                color: isDark ? Colors.white : const Color(0xFF111827),
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            onTap: () {
+                              Navigator.pop(sheetContext);
+                              onPin?.call();
+                            },
+                          ),
+                        ],
+                        if (isGroup &&
+                            onAddToChecklist != null &&
+                            copyText.isNotEmpty &&
+                            !copyText.startsWith('{')) ...[
+                          Divider(height: 1, color: isDark ? Colors.white10 : Colors.black12),
+                          ListTile(
+                            leading: const Icon(Icons.playlist_add_check_rounded, color: Color(0xFF10B981)),
+                            title: Text(
+                              context.tr('groupPlanAddToChecklist'),
+                              style: TextStyle(
+                                color: isDark ? Colors.white : const Color(0xFF111827),
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            onTap: () {
+                              Navigator.pop(sheetContext);
+                              onAddToChecklist?.call(copyText);
+                            },
+                          ),
+                        ],
                         if (copyText.isNotEmpty && !copyText.startsWith('{')) ...[
                           Divider(height: 1, color: isDark ? Colors.white10 : Colors.black12),
                           ListTile(
@@ -453,6 +522,7 @@ class ChatBubble extends StatelessWidget {
     }
 
     final isImage = _isImageMessage();
+    final groupPlanRef = GroupPlanMessageRef.tryParse(message.content);
 
     final bubbleWidget = Align(
       alignment: isOut ? Alignment.centerRight : Alignment.centerLeft,
@@ -527,19 +597,55 @@ class ChatBubble extends StatelessWidget {
                       _buildQuotedReplyBox(context, isDark, isOut, isImage),
                     ],
 
+                    // Group Planning Interactive Card (Poll, Checklist, Event, Patungan)
+                    if (groupPlanRef != null) ...[
+                      GroupPlanCard(
+                        conversationId: message.conversationId,
+                        planId: groupPlanRef.planId,
+                        fallbackType: groupPlanRef.planType,
+                        fallbackTitle: groupPlanRef.title,
+                        isOutgoing: isOut,
+                        isDark: isDark,
+                        onShareLiveLocation: onShareLiveLocation,
+                      ),
+                      const SizedBox(height: 4),
+                      Align(
+                        alignment: Alignment.bottomRight,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              timeStr,
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                color: isOut
+                                    ? (isDark ? Colors.white70 : const Color(0xFF667781))
+                                    : (isDark ? const Color(0xFF94A3B8) : const Color(0xFF6B7280)),
+                              ),
+                            ),
+                            if (isOut) ...[
+                              const SizedBox(width: 4),
+                              _buildStatusIcon(message.status, isOut: true, isDark: isDark),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ],
+
                     // Image Message Content
-                    if (isImage)
+                    if (groupPlanRef == null && isImage)
                       _buildImageContent(context, isDark, isOut, timeStr),
 
                     // Location Message Content (OpenStreetMap card)
-                    if (message.contentType == MessageContentType.location)
+                    if (groupPlanRef == null && message.contentType == MessageContentType.location)
                       _buildLocationContent(context, isDark, isOut, timeStr),
 
                     // Contact Card Message Content (LAJU contact card)
-                    if (_isContactMessage())
+                    if (groupPlanRef == null && _isContactMessage())
                       _buildContactCardContent(context, isDark, isOut, timeStr),
 
-                    if (!isImage &&
+                    if (groupPlanRef == null &&
+                        !isImage &&
                         message.contentType != MessageContentType.location &&
                         !_isContactMessage()) ...[
                       // Attachment Preview

@@ -59,6 +59,22 @@ class ApiEndpoints {
   static String conversationLiveLocationStop(String id, String messageId) =>
       '/conversations/$id/live-location/$messageId';
 
+  // Group Planning & Pinned Messages
+  static String conversationPins(String id) => '/conversations/$id/pins';
+  static String conversationPinById(String id, String messageId) => '/conversations/$id/pins/$messageId';
+  static String conversationPlans(String id) => '/conversations/$id/plans';
+  static String conversationPlanById(String id, String planId) => '/conversations/$id/plans/$planId';
+  static String conversationPlanVote(String id, String planId) => '/conversations/$id/plans/$planId/vote';
+  static String conversationPlanItems(String id, String planId) => '/conversations/$id/plans/$planId/items';
+  static String conversationPlanItemById(String id, String planId, String itemId) =>
+      '/conversations/$id/plans/$planId/items/$itemId';
+  static String conversationPlanRsvp(String id, String planId) => '/conversations/$id/plans/$planId/rsvp';
+  static String conversationPlanSplitStatus(String id, String planId) =>
+      '/conversations/$id/plans/$planId/split-status';
+  static String conversationPlanClose(String id, String planId) => '/conversations/$id/plans/$planId/close';
+  static String conversationPlanConvertToEvent(String id, String planId) =>
+      '/conversations/$id/plans/$planId/convert-to-event';
+
   // Messages
   static String messageById(String id) => '/messages/$id';
   static String messageDeleteForMe(String id) => '/messages/$id/delete-for-me';

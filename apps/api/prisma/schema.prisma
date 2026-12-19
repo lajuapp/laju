@@ -159,6 +159,9 @@ model User {
   mutedStatusContacts  StatusMutedContact[] @relation("StatusMuteOwner")
   mutedStatusBy        StatusMutedContact[] @relation("StatusMuteTarget")
   liveLocationSessions LiveLocationSession[]
+  pinnedMessages       PinnedMessage[]
+  createdGroupPlans    GroupPlan[]          @relation("GroupPlanCreator")
+  groupPlanResponses   GroupPlanResponse[]
 
   @@map("users")
 }
@@ -330,6 +333,8 @@ model Conversation {
   scheduledMessages    ScheduledMessage[]
   joinRequests         GroupJoinRequest[]
   liveLocationSessions LiveLocationSession[]
+  pinnedMessages       PinnedMessage[]
+  groupPlans           GroupPlan[]
 
   @@map("conversations")
 }
@@ -379,6 +384,7 @@ model Message {
   attachments     Attachment[]
   reactions       MessageReaction[]
   deletedForUsers DeletedMessageForUser[]
+  pinnedEntries   PinnedMessage[]
 
   @@unique([senderDeviceId, clientMessageId])
   @@index([conversationId, sequence])
@@ -1137,6 +1143,101 @@ model LiveLocationSession {
 
   @@index([conversationId, expiresAt])
   @@map("live_location_sessions")
+}
+
+enum GroupPlanType {
+  POLL
+  CHECKLIST
+  EVENT
+  SPLIT_BILL
+}
+
+enum GroupPlanStatus {
+  ACTIVE
+  CLOSED
+  COMPLETED
+  CANCELLED
+}
+
+model PinnedMessage {
+  id             String       @id @default(uuid())
+  conversationId String       @map("conversation_id")
+  messageId      String       @map("message_id")
+  pinnedByUserId String       @map("pinned_by_user_id")
+  pinnedAt       DateTime     @default(now()) @map("pinned_at")
+
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  message        Message      @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  pinnedBy       User         @relation(fields: [pinnedByUserId], references: [id], onDelete: Cascade)
+
+  @@unique([conversationId, messageId])
+  @@index([conversationId, pinnedAt])
+  @@map("pinned_messages")
+}
+
+model GroupPlan {
+  id             String          @id @default(uuid())
+  conversationId String          @map("conversation_id")
+  messageId      String?         @map("message_id")
+  creatorId      String          @map("creator_id")
+  type           GroupPlanType
+  title          String
+  description    String?
+  metadata       Json?
+  status         GroupPlanStatus @default(ACTIVE)
+  dueAt          DateTime?       @map("due_at")
+  reminderSentAt DateTime?       @map("reminder_sent_at")
+  createdAt      DateTime        @default(now()) @map("created_at")
+  updatedAt      DateTime        @updatedAt @map("updated_at")
+
+  conversation   Conversation       @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  creator        User               @relation("GroupPlanCreator", fields: [creatorId], references: [id], onDelete: Cascade)
+  items          GroupPlanItem[]
+  responses      GroupPlanResponse[]
+
+  @@index([conversationId, status, createdAt])
+  @@index([type, status, dueAt, reminderSentAt])
+  @@map("group_plans")
+}
+
+model GroupPlanItem {
+  id             String    @id @default(uuid())
+  planId         String    @map("plan_id")
+  label          String
+  position       Int       @default(0)
+  isDone         Boolean   @default(false) @map("is_done")
+  doneByUserId   String?   @map("done_by_user_id")
+  doneAt         DateTime? @map("done_at")
+  assigneeUserId String?   @map("assignee_user_id")
+  amount         Int?
+  createdAt      DateTime  @default(now()) @map("created_at")
+
+  plan           GroupPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
+  responses      GroupPlanResponse[]
+
+  @@index([planId, position])
+  @@map("group_plan_items")
+}
+
+model GroupPlanResponse {
+  id        String         @id @default(uuid())
+  planId    String         @map("plan_id")
+  itemId    String?        @map("item_id")
+  userId    String         @map("user_id")
+  status    String         @default("VOTED") // VOTED | GOING | MAYBE | NOT_GOING | UNPAID | PAID | CONFIRMED
+  amount    Int?
+  proofUrl  String?        @map("proof_url")
+  note      String?
+  updatedAt DateTime       @updatedAt @map("updated_at")
+  createdAt DateTime       @default(now()) @map("created_at")
+
+  plan      GroupPlan      @relation(fields: [planId], references: [id], onDelete: Cascade)
+  item      GroupPlanItem? @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  user      User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([planId, userId])
+  @@index([planId, itemId])
+  @@map("group_plan_responses")
 }
 
 

@@ -274,6 +274,108 @@ async function processDueScheduledMessages(): Promise<number> {
   }
 }
 
+async function processDueEventReminders(): Promise<number> {
+  try {
+    const now = new Date();
+    const oneHourAhead = new Date(now.getTime() + 60 * 60 * 1000);
+    const fiveMinutesAgo = new Date(now.getTime() - 5 * 60 * 1000);
+
+    const dueEvents = await (prisma as any).groupPlan?.findMany({
+      where: {
+        type: 'EVENT',
+        status: 'ACTIVE',
+        reminderSentAt: null,
+        dueAt: {
+          gte: fiveMinutesAgo,
+          lte: oneHourAhead,
+        },
+      },
+      take: 15,
+    });
+
+    if (!Array.isArray(dueEvents) || dueEvents.length === 0) return 0;
+
+    let sent = 0;
+    for (const ev of dueEvents) {
+      const claimed = await (prisma as any).groupPlan.updateMany({
+        where: { id: ev.id, reminderSentAt: null },
+        data: { reminderSentAt: now },
+      });
+      if (!claimed || claimed.count === 0) continue;
+
+      try {
+        const device = await prisma.device.findFirst({
+          where: { userId: ev.creatorId },
+          orderBy: { createdAt: 'desc' },
+          select: { id: true },
+        });
+        if (!device) continue;
+
+        const minsLeft = Math.max(1, Math.round((new Date(ev.dueAt).getTime() - now.getTime()) / 60000));
+        const meta = (ev.metadata && typeof ev.metadata === 'object' ? ev.metadata : {}) as Record<string, any>;
+        const locPart = meta.location ? ` di ${meta.location}` : '';
+        const reminderText = `⏰ Pengingat Acara: "${ev.title}" akan dimulai dalam ~${minsLeft} menit${locPart}.`;
+
+        const msg = await prisma.message.create({
+          data: {
+            conversationId: ev.conversationId,
+            senderUserId: ev.creatorId,
+            senderDeviceId: device.id,
+            clientMessageId: `event-rem-${ev.id}`,
+            ciphertext: reminderText,
+            nonce: 'event_reminder_v1',
+            messageType: 'TEXT',
+            state: 'SENT',
+          },
+        });
+
+        const members = await prisma.conversationMember.findMany({
+          where: { conversationId: ev.conversationId, leftAt: null },
+          select: { userId: true },
+        });
+        const creator = await prisma.user.findUnique({
+          where: { id: ev.creatorId },
+          select: { username: true },
+        });
+        const senderName = creator?.username || 'Pengingat Grup';
+
+        const payload = JSON.stringify({
+          type: 'NEW_MESSAGE',
+          conversationId: ev.conversationId,
+          isGroup: true,
+          senderName,
+          preview: reminderText,
+          messageId: msg.id,
+          message: {
+            id: msg.id,
+            conversationId: ev.conversationId,
+            senderUserId: ev.creatorId,
+            senderDeviceId: device.id,
+            ciphertext: msg.ciphertext,
+            nonce: msg.nonce,
+            messageType: msg.messageType,
+            state: msg.state,
+            createdAt: msg.createdAt,
+            sequence: msg.sequence,
+            senderUser: { id: ev.creatorId, username: senderName },
+          },
+        });
+
+        for (const m of members) {
+          await redis.publish(`user:${m.userId}`, payload).catch(() => {});
+        }
+        sent++;
+      } catch (err: any) {
+        logger.warn(`Failed to send event reminder for plan ${ev.id}: ${err?.message || err}`);
+      }
+    }
+    return sent;
+  } catch (err: any) {
+    logger.warn(`Event reminder worker error: ${err?.message || err}`);
+    return 0;
+  }
+}
+
 async function runPeriodicCleanup() {
   const now = Date.now();
   if (now - lastCleanupAt < CLEANUP_INTERVAL_MS) return;
@@ -355,9 +457,10 @@ async function startWorker() {
   while (isRunning) {
     const processedCount = await processOutboxBatch();
     const scheduledCount = await processDueScheduledMessages();
+    const reminderCount = await processDueEventReminders();
     await runPeriodicCleanup();
 
-    if (processedCount > 0 || scheduledCount > 0) {
+    if (processedCount > 0 || scheduledCount > 0 || reminderCount > 0) {
       idleDelayMs = 100;
     } else {
       // Adaptive idle backoff (1s -> 2s -> 5s) to eliminate unnecessary DB polling load

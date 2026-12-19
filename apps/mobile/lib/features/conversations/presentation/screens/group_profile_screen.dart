@@ -4,6 +4,10 @@ import '../../../../core/core.dart';
 import '../../../calls/presentation/screens/active_call_screen.dart';
 import '../../../calls/presentation/screens/active_group_call_screen.dart';
 import '../../../messaging/presentation/screens/disappearing_messages_screen.dart';
+import '../../../messaging/presentation/screens/group_plans_hub_screen.dart';
+import '../../../messaging/presentation/widgets/create_group_plan_sheet.dart';
+import '../../../messaging/domain/models/group_plan_model.dart';
+import '../../../messaging/domain/services/group_plan_service.dart';
 import '../../../messaging/presentation/screens/chat_screen.dart';
 import '../../../messaging/domain/models/message_model.dart';
 import '../../domain/group_controller.dart';
@@ -1580,6 +1584,67 @@ class _GroupProfileScreenState extends State<GroupProfileScreen> {
                   ),
                   const SizedBox(height: 12),
                 ],
+
+                // Group Plans Hub Card (Polling, Checklist, Acara, Patungan)
+                Material(
+                  color: cardColor,
+                  child: ValueListenableBuilder<List<GroupPlanModel>>(
+                    valueListenable: GroupPlanService.instance.plansNotifier(widget.groupId),
+                    builder: (context, plans, _) {
+                      final activeCount =
+                          plans.where((p) => p.status == GroupPlanStatus.active).length;
+                      return ListTile(
+                        leading: Container(
+                          padding: const EdgeInsets.all(8),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF8B5CF6).withValues(alpha: 0.16),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: const Icon(
+                            Icons.event_note_rounded,
+                            color: Color(0xFF8B5CF6),
+                            size: 20,
+                          ),
+                        ),
+                        title: Text(
+                          context.tr('groupPlansTitle'),
+                          style: TextStyle(
+                            fontWeight: FontWeight.w700,
+                            color: textPrimary,
+                            fontSize: 14.5,
+                          ),
+                        ),
+                        subtitle: Text(
+                          activeCount > 0
+                              ? '$activeCount ${context.tr('groupPlansActiveSummary')}'
+                              : context.tr('groupPlansSubtitleEmpty'),
+                          style: TextStyle(color: textSecondary, fontSize: 12),
+                        ),
+                        trailing: const Icon(
+                          Icons.chevron_right_rounded,
+                          color: AppColors.textSecondary,
+                        ),
+                        onTap: () {
+                          final memberOptions = group.members
+                              .where((m) => m.id.isNotEmpty && m.id != 'm-you')
+                              .map((m) => GroupMemberOption(userId: m.id, username: m.name))
+                              .toList();
+                          Navigator.push(
+                            context,
+                            MaterialPageRoute(
+                              builder: (_) => GroupPlansHubScreen(
+                                groupId: widget.groupId,
+                                groupName: group.name,
+                                members: memberOptions,
+                              ),
+                            ),
+                          );
+                        },
+                      );
+                    },
+                  ),
+                ),
+                const SizedBox(height: 12),
 
                 // Encryption & Security Card
                 Material(

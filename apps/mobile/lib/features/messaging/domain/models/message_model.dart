@@ -1,4 +1,5 @@
 import 'dart:convert';
+import '../../../../core/localization/app_localization.dart';
 
 enum MessageDeliveryStatus {
   sending,
@@ -192,6 +193,27 @@ class MessageModel {
   String get displaySnippet {
     if (isRecalled) {
       return isOutgoing ? 'Anda menarik pesan ini' : 'Pesan ini telah ditarik';
+    }
+    if (content.contains('"group_plan"')) {
+      try {
+        final parsed = jsonDecode(content);
+        if (parsed is Map && parsed['type'] == 'group_plan') {
+          final pt = parsed['planType']?.toString() ?? '';
+          final title = parsed['title']?.toString() ?? AppStrings.tr('groupPlansTitle');
+          switch (pt) {
+            case 'POLL':
+              return '📊 ${AppStrings.tr('groupPlanPoll')}: $title';
+            case 'CHECKLIST':
+              return '✅ ${AppStrings.tr('groupPlanChecklist')}: $title';
+            case 'EVENT':
+              return '📅 ${AppStrings.tr('groupPlanEvent')}: $title';
+            case 'SPLIT_BILL':
+              return '💸 ${AppStrings.tr('groupPlanSplitBill')}: $title';
+            default:
+              return '📋 $title';
+          }
+        }
+      } catch (_) {}
     }
     if (contentType == MessageContentType.callLog ||
         content.contains('"type":"call_log"') ||

@@ -361,10 +361,10 @@ class _LajuAnimatedStickerState extends State<LajuAnimatedSticker> {
         final bundle = DefaultAssetBundle.of(context);
         final data = await bundle.load(src);
         bytes = data.buffer.asUint8List();
+      } else if (!src.startsWith('http://') && !src.startsWith('https://') && !src.startsWith('data:') && File(src).existsSync()) {
+        bytes = await File(src).readAsBytes();
       } else if (src.startsWith('http://') || src.startsWith('https://') || src.startsWith('/') || src.startsWith('admin/media')) {
         bytes = await LajuMediaCacheManager.instance.getBytes(src);
-      } else if (File(src).existsSync()) {
-        bytes = await File(src).readAsBytes();
       } else if (src.startsWith('data:image')) {
         final b64 = src.split(',').last;
         bytes = base64Decode(b64);

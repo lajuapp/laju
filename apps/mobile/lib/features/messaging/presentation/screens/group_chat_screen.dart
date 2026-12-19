@@ -7,10 +7,15 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:intl/intl.dart';
 import '../../../../core/core.dart';
 import '../../domain/models/message_model.dart';
+import '../../domain/models/group_plan_model.dart';
 import '../../domain/models/scheduled_message_model.dart';
+import '../../domain/services/group_plan_service.dart';
 import '../widgets/chat_bubble.dart';
 import '../widgets/chat_input_bar.dart';
+import '../widgets/pinned_messages_banner.dart';
+import '../widgets/create_group_plan_sheet.dart';
 import '../widgets/schedule_message_sheet.dart';
+import '../../../location/presentation/screens/share_location_screen.dart';
 import '../../../calls/presentation/screens/active_group_call_screen.dart';
 import '../widgets/attachment_bottom_sheet.dart';
 import '../../../conversations/presentation/screens/group_profile_screen.dart';
@@ -22,6 +27,7 @@ import '../../../../core/services/voice_note_service.dart';
 import 'disappearing_messages_screen.dart';
 import 'image_preview_send_screen.dart';
 import 'document_preview_send_screen.dart';
+import 'group_plans_hub_screen.dart';
 import '../widgets/sticker_picker_sheet.dart';
 import '../../domain/models/sticker_model.dart';
 import 'chat_media_gallery_screen.dart';
@@ -81,6 +87,8 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
     }
     _loadMessages();
     _loadScheduledMessages();
+    GroupPlanService.instance.loadPins(widget.groupId);
+    GroupPlanService.instance.loadPlans(widget.groupId);
     _startPolling();
 
     _rtWsEventSub = ChatWebSocketService.instance.eventStream.listen((ev) {
@@ -578,8 +586,166 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
     }
   }
 
+  List<GroupMemberOption> _getGroupMemberOptions() {
+    final group = GroupController.instance.getGroup(widget.groupId);
+    if (group == null) return const [];
+    return group.members
+        .where((m) => m.id.isNotEmpty && m.id != 'm-you')
+        .map((m) => GroupMemberOption(userId: m.id, username: m.name))
+        .toList();
+  }
+
+  void _jumpToMessage(String messageId) {
+    final idx = _messages.indexWhere((m) => m.id == messageId);
+    if (idx != -1 && _scrollController.hasClients) {
+      final ratio = _messages.length > 1 ? idx / (_messages.length - 1) : 1.0;
+      final target = (_scrollController.position.maxScrollExtent * ratio).clamp(
+        0.0,
+        _scrollController.position.maxScrollExtent,
+      );
+      _scrollController.animateTo(
+        target,
+        duration: const Duration(milliseconds: 300),
+        curve: Curves.easeOut,
+      );
+    }
+  }
+
+  Future<void> _handleAddMessageToChecklist(String itemText) async {
+    final existing = GroupPlanService.instance
+        .plansNotifier(widget.groupId)
+        .value
+        .where((p) => p.type == GroupPlanType.checklist && p.status == GroupPlanStatus.active)
+        .toList();
+
+    if (existing.isEmpty) {
+      await CreateGroupPlanSheet.show(
+        context,
+        conversationId: widget.groupId,
+        type: GroupPlanType.checklist,
+        members: _getGroupMemberOptions(),
+        prefilledItemText: itemText,
+      );
+      return;
+    }
+
+    final isDark = ThemeModeController.instance.isDarkMode(context);
+    final chosenPlanId = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => Container(
+        margin: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: isDark ? const Color(0xFF1E293B) : Colors.white,
+          borderRadius: BorderRadius.circular(20),
+        ),
+        child: SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  ctx.tr('groupPlanAddToChecklist'),
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    color: isDark ? Colors.white : const Color(0xFF111827),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                ...existing.map((p) => ListTile(
+                      leading: const Icon(Icons.checklist_rounded, color: Color(0xFF10B981)),
+                      title: Text(p.title, style: TextStyle(color: isDark ? Colors.white : const Color(0xFF111827))),
+                      subtitle: Text('${p.checklistDoneCount}/${p.checklistTotalCount} ${ctx.tr('groupPlanCompletedCountSuffix')}'),
+                      onTap: () => Navigator.pop(ctx, p.id),
+                    )),
+                const Divider(),
+                ListTile(
+                  leading: const Icon(Icons.add_circle_outline_rounded, color: AppColors.primary),
+                  title: Text(ctx.tr('groupPlanCreateNewChecklist'), style: TextStyle(color: isDark ? Colors.white : const Color(0xFF111827))),
+                  onTap: () => Navigator.pop(ctx, '__NEW__'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+
+    if (!mounted || chosenPlanId == null) return;
+    if (chosenPlanId == '__NEW__') {
+      await CreateGroupPlanSheet.show(
+        context,
+        conversationId: widget.groupId,
+        type: GroupPlanType.checklist,
+        members: _getGroupMemberOptions(),
+        prefilledItemText: itemText,
+      );
+    } else {
+      final updated = await GroupPlanService.instance.addChecklistItem(
+        widget.groupId,
+        chosenPlanId,
+        itemText,
+      );
+      if (mounted && updated != null) {
+        LajuToast.success(context, '${context.tr('groupPlanAddedToChecklist')}: "${updated.title}"');
+      }
+    }
+  }
+
+  Future<void> _openQuickLiveLocationShare() async {
+    final loc = await Navigator.push<LocationData>(
+      context,
+      MaterialPageRoute(builder: (_) => const ShareLocationScreen()),
+    );
+    if (loc == null || !mounted) return;
+    final locId = 'loc-${DateTime.now().millisecondsSinceEpoch}';
+    final locJson = loc.toJson();
+    final locMsg = MessageModel(
+      id: locId,
+      clientMessageId: locId,
+      conversationId: widget.groupId,
+      senderName: 'You',
+      content: locJson,
+      attachmentName: loc.name,
+      attachmentSize: loc.address,
+      timestamp: DateTime.now(),
+      isOutgoing: true,
+      contentType: MessageContentType.location,
+      status: MessageDeliveryStatus.sending,
+    );
+    setState(() => _messages.add(locMsg));
+    await LocalDatabase.instance.insertSentMessage(locMsg);
+    final sent = await ConversationService.instance.sendMessage(
+      conversationId: widget.groupId,
+      text: locJson,
+      clientMessageId: locId,
+      messageType: 'LOCATION',
+      attachmentName: loc.name,
+      attachmentSize: loc.address,
+    );
+    if (mounted && sent != null) {
+      setState(() {
+        final idx = _messages.indexWhere((m) => m.id == locId || m.clientMessageId == locId);
+        if (idx != -1) _messages[idx] = sent;
+      });
+      if (loc.isLive) {
+        LocationService.instance.startLiveLocationSharing(
+          conversationId: widget.groupId,
+          messageId: sent.id,
+          expiresAt: loc.liveExpiresAt ?? DateTime.now().add(Duration(minutes: loc.liveDurationMinutes ?? 60)),
+          initialLocation: loc,
+        );
+      }
+      _syncMessages(incremental: true);
+    }
+  }
+
   void _openAttachmentMenu() async {
-    final result = await AttachmentBottomSheet.show(context);
+    final result = await AttachmentBottomSheet.show(context, isGroup: true);
     if (result != null) {
       final filePath = result.data is String ? result.data as String : null;
       if (result.type == AttachmentType.document) {
@@ -843,6 +1009,26 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
         _openStickerPicker();
       } else if (result.type == AttachmentType.schedule) {
         await _openScheduleMessageComposer();
+      } else if (result.type == AttachmentType.poll ||
+          result.type == AttachmentType.checklist ||
+          result.type == AttachmentType.event ||
+          result.type == AttachmentType.splitBill) {
+        final planType = switch (result.type) {
+          AttachmentType.poll => GroupPlanType.poll,
+          AttachmentType.checklist => GroupPlanType.checklist,
+          AttachmentType.event => GroupPlanType.event,
+          _ => GroupPlanType.splitBill,
+        };
+        final created = await CreateGroupPlanSheet.show(
+          context,
+          conversationId: widget.groupId,
+          type: planType,
+          members: _getGroupMemberOptions(),
+        );
+        if (created != null && mounted) {
+          _syncMessages(incremental: true);
+          Future.delayed(const Duration(milliseconds: 120), _scrollToBottom);
+        }
       }
     }
   }
@@ -1717,6 +1903,18 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
                               ),
                             );
                             break;
+                          case 'plans':
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (context) => GroupPlansHubScreen(
+                                  groupId: widget.groupId,
+                                  groupName: displayName,
+                                  members: _getGroupMemberOptions(),
+                                ),
+                              ),
+                            );
+                            break;
                           case 'search':
                             setState(() => _isSearching = true);
                             break;
@@ -1775,6 +1973,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
 
                         return [
                           _buildMenuItem('info', Icons.info_outline_rounded, context.tr('groupInfo'), isDark),
+                          _buildMenuItem('plans', Icons.event_note_rounded, context.tr('groupPlansTitle'), isDark),
                           _buildMenuItem('media', Icons.perm_media_outlined, context.tr('mediaAndDocs'), isDark),
                           _buildMenuItem('search', Icons.search_rounded, context.tr('searchMessages'), isDark),
                           _buildMenuItem('wallpaper', Icons.wallpaper_rounded, context.tr('chatWallpaper'), isDark),
@@ -1864,6 +2063,10 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
                     ),
                   Column(
                     children: [
+                      PinnedMessagesBanner(
+                        conversationId: widget.groupId,
+                        onJumpToMessage: _jumpToMessage,
+                      ),
                       Expanded(
                         child: _messages.isEmpty
                     ? Center(
@@ -1989,6 +2192,17 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
                                 onReactionSelected: (emoji) => _handleReaction(msg, emoji),
                                 onReply: _handleReply,
                                 onEdit: _handleEditMessage,
+                                onPin: () async {
+                                  final ok = await GroupPlanService.instance.pinMessage(
+                                    widget.groupId,
+                                    msg.id,
+                                  );
+                                  if (mounted && ok) {
+                                    LajuToast.success(context, context.tr('groupPlanMessagePinned'));
+                                  }
+                                },
+                                onAddToChecklist: _handleAddMessageToChecklist,
+                                onShareLiveLocation: _openQuickLiveLocationShare,
                                 onRecall: () async {
                                   final msgToRecall = displayedMsgs[index];
                                   final ok = await ConversationService.instance.recallMessage(
@@ -2086,6 +2300,12 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
                   onScheduleMessage: (text) => _openScheduleMessageComposer(initialText: text),
                   scheduledCount: _scheduledMessages.length,
                   onOpenScheduledMessages: _openScheduledMessagesSheet,
+                  mentionCandidates: group?.members
+                          .where((m) => m.id != 'm-you' && m.name.trim().isNotEmpty)
+                          .map((m) => m.name.trim())
+                          .toList() ??
+                      const [],
+                  allowMentionAll: group?.isCurrentUserAdmin ?? false,
                   onTypingChanged: (isTyping) {
                     ConversationService.instance.sendTypingStatus(widget.groupId, isTyping);
                   },

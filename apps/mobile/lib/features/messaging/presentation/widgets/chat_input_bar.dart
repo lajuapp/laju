@@ -26,6 +26,8 @@ class ChatInputBar extends StatefulWidget {
   final Future<bool> Function(String currentText)? onScheduleMessage;
   final int scheduledCount;
   final VoidCallback? onOpenScheduledMessages;
+  final List<String> mentionCandidates;
+  final bool allowMentionAll;
 
   const ChatInputBar({
     super.key,
@@ -43,6 +45,8 @@ class ChatInputBar extends StatefulWidget {
     this.onScheduleMessage,
     this.scheduledCount = 0,
     this.onOpenScheduledMessages,
+    this.mentionCandidates = const [],
+    this.allowMentionAll = false,
   });
 
   @override
@@ -60,6 +64,72 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
   Timer? _recordTimer;
   late AnimationController _pulseController;
   late Animation<double> _pulseAnimation;
+  List<String> _mentionMatches = const [];
+  int _mentionStartIndex = -1;
+
+  void _updateMentionSuggestions() {
+    if (widget.mentionCandidates.isEmpty && !widget.allowMentionAll) {
+      if (_mentionMatches.isNotEmpty) {
+        setState(() {
+          _mentionMatches = const [];
+          _mentionStartIndex = -1;
+        });
+      }
+      return;
+    }
+
+    final text = _controller.text;
+    final cursor = _controller.selection.baseOffset;
+    final safeCursor = (cursor >= 0 && cursor <= text.length) ? cursor : text.length;
+    final beforeCursor = text.substring(0, safeCursor);
+    final match = RegExp(r'(?:^|\s)@([^\s@]*)$').firstMatch(beforeCursor);
+    if (match == null) {
+      if (_mentionMatches.isNotEmpty) {
+        setState(() {
+          _mentionMatches = const [];
+          _mentionStartIndex = -1;
+        });
+      }
+      return;
+    }
+
+    final query = (match.group(1) ?? '').toLowerCase();
+    final atIndex = beforeCursor.lastIndexOf('@');
+    final allToken = AppStrings.tr('groupPlanMentionAll');
+    final pool = <String>[
+      if (widget.allowMentionAll) allToken,
+      ...widget.mentionCandidates,
+    ];
+    final matches = pool
+        .where((name) => query.isEmpty || name.toLowerCase().contains(query))
+        .take(6)
+        .toList();
+
+    setState(() {
+      _mentionMatches = matches;
+      _mentionStartIndex = atIndex;
+    });
+  }
+
+  void _insertMention(String username) {
+    final text = _controller.text;
+    final cursor = _controller.selection.baseOffset;
+    final safeCursor = (cursor >= 0 && cursor <= text.length) ? cursor : text.length;
+    if (_mentionStartIndex < 0 || _mentionStartIndex > safeCursor) return;
+
+    final replacement = '@$username ';
+    final updated = text.replaceRange(_mentionStartIndex, safeCursor, replacement);
+    final nextCursor = _mentionStartIndex + replacement.length;
+    _controller.value = TextEditingValue(
+      text: updated,
+      selection: TextSelection.collapsed(offset: nextCursor),
+    );
+    setState(() {
+      _mentionMatches = const [];
+      _mentionStartIndex = -1;
+    });
+    _focusNode.requestFocus();
+  }
 
   @override
   void initState() {
@@ -89,6 +159,7 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
         _typingTimer?.cancel();
         widget.onTypingChanged?.call(false);
       }
+      _updateMentionSuggestions();
     });
 
     _pulseController = AnimationController(
@@ -400,6 +471,43 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
                 // Replying To Preview Banner
                 if (widget.replyingTo != null && widget.editingMessage == null && !_isRecording)
                   _buildReplyingBanner(inputBg, hintCol),
+
+                // Smart @Mention Autocomplete Strip (Group chats)
+                if (_mentionMatches.isNotEmpty && !_isRecording)
+                  Container(
+                    height: 44,
+                    margin: const EdgeInsets.fromLTRB(10, 6, 10, 2),
+                    child: ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      itemCount: _mentionMatches.length,
+                      separatorBuilder: (_, __) => const SizedBox(width: 6),
+                      itemBuilder: (context, idx) {
+                        final name = _mentionMatches[idx];
+                        final isAll = name == AppStrings.tr('groupPlanMentionAll');
+                        return ActionChip(
+                          avatar: Icon(
+                            isAll ? Icons.campaign_rounded : Icons.alternate_email_rounded,
+                            size: 15,
+                            color: isAll ? const Color(0xFFF59E0B) : AppColors.primary,
+                          ),
+                          label: Text(
+                            '@$name',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                              color: isDark ? Colors.white : const Color(0xFF0F172A),
+                            ),
+                          ),
+                          backgroundColor: isDark ? const Color(0xFF1E293B) : const Color(0xFFF1F5F9),
+                          side: BorderSide(
+                            color: (isAll ? const Color(0xFFF59E0B) : AppColors.primary)
+                                .withValues(alpha: 0.35),
+                          ),
+                          onPressed: () => _insertMention(name),
+                        );
+                      },
+                    ),
+                  ),
 
                 // Active Recording Bar or Normal Input Bar
                 if (_isRecording)
@@ -810,6 +918,13 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
         );
       } catch (_) {}
     }
+    if (!path.startsWith('http://') && !path.startsWith('https://') && File(path).existsSync()) {
+      return Image.file(
+        File(path),
+        fit: fit,
+        errorBuilder: (_, __, ___) => fallbackIcon,
+      );
+    }
     if (path.startsWith('http://') ||
         path.startsWith('https://') ||
         path.startsWith('/') ||
@@ -820,13 +935,6 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
         cacheWidth: 256,
         cacheHeight: 256,
         errorWidget: fallbackIcon,
-      );
-    }
-    if (File(path).existsSync()) {
-      return Image.file(
-        File(path),
-        fit: fit,
-        errorBuilder: (_, __, ___) => fallbackIcon,
       );
     }
     if (path.startsWith('assets/')) {

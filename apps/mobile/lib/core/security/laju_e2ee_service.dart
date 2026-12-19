@@ -479,6 +479,20 @@ class LajuE2eeService {
     }
 
     try {
+      final ext = (originalFileName != null && originalFileName.contains('.'))
+          ? originalFileName.split('.').last.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '')
+          : 'bin';
+      final dir = Directory('${Directory.systemTemp.path}/laju_decrypted_media');
+      final hash = await _sha512.hash(utf8.encode(cacheKey));
+      final fileName = hash.bytes.take(12).map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+      final outFile = File('${dir.path}/$fileName.$ext');
+
+      // Reuse already-decrypted file on disk across app restarts without re-downloading
+      if (await outFile.exists() && await outFile.length() > 0) {
+        _decryptedMediaPathCache[cacheKey] = outFile.path;
+        return outFile.path;
+      }
+
       final resolvedUrl = resolveMediaUrl(mediaUrl);
       if (resolvedUrl.isEmpty) return null;
       final uri = Uri.parse(resolvedUrl);
@@ -505,16 +519,9 @@ class LajuE2eeService {
           nonceBase64: nonceBase64,
         );
 
-        final ext = (originalFileName != null && originalFileName.contains('.'))
-            ? originalFileName.split('.').last.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '')
-            : 'bin';
-        final dir = Directory('${Directory.systemTemp.path}/laju_decrypted_media');
         if (!await dir.exists()) {
           await dir.create(recursive: true);
         }
-        final hash = await _sha512.hash(utf8.encode(cacheKey));
-        final fileName = hash.bytes.take(12).map((b) => b.toRadixString(16).padLeft(2, '0')).join();
-        final outFile = File('${dir.path}/$fileName.$ext');
         await outFile.writeAsBytes(plainBytes, flush: true);
         _decryptedMediaPathCache[cacheKey] = outFile.path;
         return outFile.path;
