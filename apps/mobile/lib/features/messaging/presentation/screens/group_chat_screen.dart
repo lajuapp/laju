@@ -2305,7 +2305,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
                           .map((m) => m.name.trim())
                           .toList() ??
                       const [],
-                  allowMentionAll: group?.isCurrentUserAdmin ?? false,
+                  allowMentionAll: GroupController.instance.isCurrentUserAdmin(widget.groupId),
                   onTypingChanged: (isTyping) {
                     ConversationService.instance.sendTypingStatus(widget.groupId, isTyping);
                   },

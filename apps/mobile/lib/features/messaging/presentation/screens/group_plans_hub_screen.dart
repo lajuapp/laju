@@ -222,7 +222,7 @@ class _GroupPlansHubScreenState extends State<GroupPlansHubScreen>
     final isDark = ThemeModeController.instance.isDarkMode(context);
 
     return Scaffold(
-      backgroundColor: isDark ? AppColors.darkBg : const Color(0xFFF8FAFC),
+      backgroundColor: isDark ? AppColors.darkBackground : const Color(0xFFF8FAFC),
       appBar: AppBar(
         backgroundColor: isDark ? AppColors.darkSurface : Colors.white,
         elevation: 0.5,
