@@ -23,6 +23,7 @@ class ChatWebSocketService {
   Timer? _reconnectTimer;
   bool _isConnecting = false;
   bool _shouldReconnect = true;
+  bool _isPausedForBackground = false;
   int _reconnectAttempts = 0;
   int _connectGeneration = 0;
   final math.Random _random = math.Random();
@@ -53,6 +54,9 @@ class ChatWebSocketService {
 
   /// Connect to /ws/chat
   Future<void> connect({bool force = false}) async {
+    if (_isPausedForBackground && !force) {
+      return;
+    }
     if (!force && (_isConnecting || (_ws != null && _ws!.readyState == WebSocket.open))) {
       return;
     }
@@ -287,7 +291,8 @@ class ChatWebSocketService {
 
   void _startPing() {
     _pingTimer?.cancel();
-    _pingTimer = Timer.periodic(const Duration(seconds: 12), (t) {
+    // 25s foreground keepalive (under server 30s watchdog & 120s presence TTL) — halves radio wake-ups
+    _pingTimer = Timer.periodic(const Duration(seconds: 25), (t) {
       if (_ws != null && _ws!.readyState == WebSocket.open) {
         try {
           _ws!.add(jsonEncode({'type': 'ping', 'timestamp': DateTime.now().millisecondsSinceEpoch}));
@@ -296,6 +301,36 @@ class ChatWebSocketService {
         t.cancel();
       }
     });
+  }
+
+  /// Pauses the Flutter WebSocket while the app is idle in background so the device does not
+  /// keep two redundant sockets open alongside native LajuPushService SSE (/devices/push-stream).
+  void pauseForBackground() {
+    if (_isPausedForBackground) return;
+    _isPausedForBackground = true;
+    ++_connectGeneration;
+    _isConnecting = false;
+    _pingTimer?.cancel();
+    _reconnectTimer?.cancel();
+    final oldWs = _ws;
+    _ws = null;
+    if (oldWs != null) {
+      try {
+        oldWs.close(1000, 'App backgrounded');
+      } catch (_) {}
+    }
+    isConnectedNotifier.value = false;
+    debugPrint('[ChatWS] Paused for background (native LajuPushService SSE active)');
+  }
+
+  /// Resumes the Flutter WebSocket immediately when the user returns to the app.
+  void resumeFromBackground() {
+    if (!_isPausedForBackground && _ws != null && _ws!.readyState == WebSocket.open) {
+      return;
+    }
+    _isPausedForBackground = false;
+    _reconnectAttempts = 0;
+    connect();
   }
 
   /// Inform backend of typing state via WebSocket
@@ -328,6 +363,7 @@ class ChatWebSocketService {
     ++_connectGeneration;
     _isConnecting = false;
     _shouldReconnect = false;
+    _isPausedForBackground = false;
     _reconnectAttempts = 0;
     _pingTimer?.cancel();
     _reconnectTimer?.cancel();

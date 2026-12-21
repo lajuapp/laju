@@ -102,7 +102,8 @@ class StatusScreenState extends State<StatusScreen> with AutomaticKeepAliveClien
     };
     // WebSocket-first: fallback polling every 30s ONLY while WebSocket is disconnected
     _pollingTimer = Timer.periodic(const Duration(seconds: 30), (_) {
-      if (!ChatWebSocketService.instance.isConnected) {
+      if (!ForegroundSyncService.instance.isInBackground &&
+          !ChatWebSocketService.instance.isConnected) {
         _loadStatuses();
       }
     });

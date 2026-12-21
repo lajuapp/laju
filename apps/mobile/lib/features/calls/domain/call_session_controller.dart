@@ -197,7 +197,8 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
     // WebSocket (/ws/chat & /ws/calls) delivers CALL_INCOMING instantaneously;
     // fallback HTTP polling runs every 15s ONLY while WS is disconnected.
     _incomingCallPoller = Timer.periodic(const Duration(seconds: 15), (_) {
-      if (!ChatWebSocketService.instance.isConnected) {
+      if (!ForegroundSyncService.instance.isInBackground &&
+          !ChatWebSocketService.instance.isConnected) {
         checkForIncomingCalls();
       }
     });

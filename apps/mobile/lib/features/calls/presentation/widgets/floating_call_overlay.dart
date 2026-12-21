@@ -16,6 +16,8 @@ class _FloatingCallOverlayState extends State<FloatingCallOverlay> with SingleTi
   Offset _position = const Offset(16, 90);
   bool _isDragging = false;
   late AnimationController _pulseController;
+  final TextEditingController _popupReplyController = TextEditingController();
+  String? _lastPopupKey;
 
   @override
   void initState() {
@@ -23,12 +25,43 @@ class _FloatingCallOverlayState extends State<FloatingCallOverlay> with SingleTi
     _pulseController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 1200),
-    )..repeat(reverse: true);
+    );
+    CallSessionController.instance.addListener(_syncOverlaySideEffects);
+    AppNotificationService.instance.addListener(_syncOverlaySideEffects);
+    _syncOverlaySideEffects();
+  }
+
+  void _syncOverlaySideEffects() {
+    final call = CallSessionController.instance;
+    final notification = AppNotificationService.instance.currentNotification;
+    final popup = AppNotificationService.instance.currentPopupNotification;
+
+    final showCallOverlay = call.isActive && call.isMinimized;
+    final showIncomingCallBanner = notification != null && notification.isCall && !call.isActive;
+    final shouldPulse = (showCallOverlay && !call.isMuted) || showIncomingCallBanner;
+
+    if (shouldPulse) {
+      if (!_pulseController.isAnimating) {
+        _pulseController.repeat(reverse: true);
+      }
+    } else if (_pulseController.isAnimating || _pulseController.value != 0.0) {
+      _pulseController.stop();
+      _pulseController.value = 0.0;
+    }
+
+    final popupKey = popup?.id;
+    if (popupKey != _lastPopupKey) {
+      _lastPopupKey = popupKey;
+      _popupReplyController.clear();
+    }
   }
 
   @override
   void dispose() {
+    CallSessionController.instance.removeListener(_syncOverlaySideEffects);
+    AppNotificationService.instance.removeListener(_syncOverlaySideEffects);
     _pulseController.dispose();
+    _popupReplyController.dispose();
     super.dispose();
   }
 
@@ -648,7 +681,7 @@ class _FloatingCallOverlayState extends State<FloatingCallOverlay> with SingleTi
   Widget _buildPopupNotificationOverlay(BuildContext context, InAppNotificationItem item, bool isDark) {
     final textPrimary = isDark ? Colors.white : AppColors.textPrimary;
     final textSecondary = isDark ? const Color(0xFF94A3B8) : AppColors.textSecondary;
-    final replyController = TextEditingController();
+    final replyController = _popupReplyController;
 
     return Container(
       color: Colors.black.withValues(alpha: isDark ? 0.65 : 0.45),

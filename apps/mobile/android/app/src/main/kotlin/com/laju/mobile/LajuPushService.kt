@@ -130,15 +130,12 @@ class LajuPushService : Service() {
                     intent,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
-                val intervalMs = 3 * 60 * 1000L // 3 minutes
+                val intervalMs = 15 * 60 * 1000L // 15 minutes (Doze-friendly battery-saving safety watchdog)
                 val triggerAt = System.currentTimeMillis() + intervalMs
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    try {
-                        am.setExactAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerAt, pi)
-                    } catch (_: SecurityException) {
-                        am.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerAt, pi)
-                    }
+                    // Use inexact setAndAllowWhileIdle so Android batches wake-ups with other system alarms
+                    am.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerAt, pi)
                 } else {
                     am.set(android.app.AlarmManager.RTC_WAKEUP, triggerAt, pi)
                 }
@@ -160,12 +157,27 @@ class LajuPushService : Service() {
                 am.cancel(pi)
             } catch (_: Exception) {}
         }
+
+        /**
+         * Returns true if the native SSE push stream is currently alive and recently active,
+         * allowing watchdog broadcasts to skip redundant startForegroundService() wake-ups.
+         */
+        fun isStreamHealthyNow(): Boolean {
+            val svc = activeInstance ?: return false
+            val now = System.currentTimeMillis()
+            return svc.isRunning &&
+                svc.streamThread?.isAlive == true &&
+                (now - svc.lastStreamActivityMs) < svc.currentHealthyThresholdMs
+        }
     }
 
     @Volatile private var isRunning = false
+    @Volatile private var stoppedByUser = false
     @Volatile private var currentToken = ""
     @Volatile private var currentBaseUrl = ""
     @Volatile private var lastStreamActivityMs = 0L
+    @Volatile private var currentHealthyThresholdMs = 150_000L
+    @Volatile private var lastNetworkHandle: Long? = null
     @Volatile private var activeConnection: HttpURLConnection? = null
     private val streamLock = Any()
     private val streamGeneration = java.util.concurrent.atomic.AtomicLong(0L)
@@ -283,6 +295,7 @@ class LajuPushService : Service() {
         }
 
         if (action == ACTION_STOP) {
+            stoppedByUser = true
             currentToken = ""
             try {
                 val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -291,6 +304,7 @@ class LajuPushService : Service() {
             releaseCallWakeLock()
             releaseStreamWakeLock()
             stopStream()
+            cancelWatchdog(applicationContext)
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
@@ -302,6 +316,8 @@ class LajuPushService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+
+        stoppedByUser = false
 
         // Satisfy startForeground contract if started via startForegroundService, then immediately dismiss
         // This ensures zero persistent notifications exist in status bar or drawer while idle
@@ -318,7 +334,7 @@ class LajuPushService : Service() {
             return START_NOT_STICKY
         }
 
-        // Always re-arm the 3-minute watchdog on every authenticated service start/wakeup
+        // Always re-arm the 15-minute watchdog on every authenticated service start/wakeup
         scheduleWatchdog(applicationContext)
 
         val baseUrl = intent?.getStringExtra(KEY_BASE_URL) ?: prefs.getString(KEY_BASE_URL, "") ?: ""
@@ -412,12 +428,26 @@ class LajuPushService : Service() {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
             networkCallback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    // Fast instant network reconnection on handover (Wi-Fi <-> Cellular)
-                    restartStreamImmediately()
+                    val handle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) network.networkHandle else network.hashCode().toLong()
+                    val prev = lastNetworkHandle
+                    lastNetworkHandle = handle
+                    // Skip initial callback fired immediately upon registerDefaultNetworkCallback()
+                    // to avoid tearing down and double-connecting a freshly established SSE stream.
+                    if (prev == null && isRunning && streamThread?.isAlive == true) {
+                        return
+                    }
+                    if (prev != handle) {
+                        // Real network transition (Wi-Fi <-> Cellular or recovery after loss)
+                        restartStreamImmediately()
+                    }
                 }
 
                 override fun onLost(network: Network) {
-                    interruptCurrentConnection()
+                    val handle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) network.networkHandle else network.hashCode().toLong()
+                    if (lastNetworkHandle == handle) {
+                        lastNetworkHandle = null
+                        interruptCurrentConnection()
+                    }
                 }
             }
             try {
@@ -584,7 +614,7 @@ class LajuPushService : Service() {
             val now = System.currentTimeMillis()
             val isStreamHealthy = isRunning &&
                 streamThread?.isAlive == true &&
-                (now - lastStreamActivityMs) < 75_000L &&
+                (now - lastStreamActivityMs) < currentHealthyThresholdMs &&
                 effectiveToken == currentToken &&
                 baseUrl == currentBaseUrl
 
@@ -613,17 +643,22 @@ class LajuPushService : Service() {
 
                         val cleanBase = if (baseUrl.endsWith("/")) baseUrl.substring(0, baseUrl.length - 1) else baseUrl
                         val rawBase = if (cleanBase.endsWith("/api/v1")) cleanBase.substring(0, cleanBase.length - 7) else cleanBase
-                        val streamUrl = "$rawBase/devices/push-stream?since=$sinceTs"
+                        // Adaptive heartbeat: 90s on Wi-Fi (loose router NAT, ~40% fewer packets) vs 55s on cellular
+                        val onWifi = isConnectedToWifi()
+                        val hbSec = if (onWifi) 90 else 55
+                        val readTimeoutMs = if (onWifi) 205_000 else 135_000
+                        currentHealthyThresholdMs = if (onWifi) 220_000L else 150_000L
+
+                        val streamUrl = "$rawBase/devices/push-stream?since=$sinceTs&hb=$hbSec"
                         val url = URL(streamUrl)
 
-                        // Server sends heartbeat every 25s; 65s read timeout detects dead/half-open NAT sockets fast
                         conn = (url.openConnection() as HttpURLConnection).apply {
                             requestMethod = "GET"
                             setRequestProperty("Authorization", "Bearer $currentToken")
                             setRequestProperty("Accept", "text/event-stream")
                             setRequestProperty("Cache-Control", "no-cache")
                             connectTimeout = 15000
-                            readTimeout = 65000
+                            readTimeout = readTimeoutMs
                             doInput = true
                         }
                         if (streamGeneration.get() != myGen) break
@@ -633,6 +668,8 @@ class LajuPushService : Service() {
                         if (code == 200) {
                             retryDelay = 2000L // Reset exponential backoff on healthy stream
                             lastStreamActivityMs = System.currentTimeMillis()
+                            // Release handshake WakeLock immediately; kernel socket wait wakes CPU on incoming bytes
+                            releaseStreamWakeLock()
                             reader = BufferedReader(InputStreamReader(conn.inputStream))
 
                             var line: String? = null
@@ -641,9 +678,13 @@ class LajuPushService : Service() {
                                 lastStreamActivityMs = System.currentTimeMillis()
                                 val l = line?.trim() ?: continue
                                 if (l.startsWith("data:")) {
-                                    acquireStreamWakeLock(10000L)
-                                    val dataStr = l.substring(5).trim()
-                                    handlePushEvent(dataStr)
+                                    acquireStreamWakeLock(6000L)
+                                    try {
+                                        val dataStr = l.substring(5).trim()
+                                        handlePushEvent(dataStr)
+                                    } finally {
+                                        releaseStreamWakeLock()
+                                    }
                                 }
                             }
                         } else if (code == 401) {
@@ -1258,7 +1299,9 @@ class LajuPushService : Service() {
         releaseStreamWakeLock()
         unregisterNetworkCallback()
         stopStream()
-        scheduleImmediateRestart()
+        if (!stoppedByUser) {
+            scheduleImmediateRestart()
+        }
         super.onDestroy()
     }
 }

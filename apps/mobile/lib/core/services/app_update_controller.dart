@@ -69,6 +69,8 @@ class AppUpdateController extends ChangeNotifier {
   AppSystemConfig? _serverConfig;
   AppUpdateStatus _status = AppUpdateStatus.upToDate;
   bool _isChecking = false;
+  DateTime? _lastCheckedAt;
+  static const Duration _resumeCheckCooldown = Duration(minutes: 30);
   String? _dismissedOptionalVersion;
   bool _isOpeningStore = false;
   String? _storeError;
@@ -156,9 +158,19 @@ class AppUpdateController extends ChangeNotifier {
     return 0;
   }
 
-  /// Queries /admin/app-config/public and evaluates update / maintenance status
-  Future<void> checkForUpdates() async {
+  /// Queries /admin/app-config/public and evaluates update / maintenance status.
+  /// Throttled on routine app resumes to avoid unnecessary network wake-ups.
+  Future<void> checkForUpdates({bool force = false}) async {
     if (_isChecking) return;
+    final now = DateTime.now();
+    final isBlockingState = _status == AppUpdateStatus.maintenance ||
+        _status == AppUpdateStatus.forceUpdate;
+    if (!force &&
+        !isBlockingState &&
+        _lastCheckedAt != null &&
+        now.difference(_lastCheckedAt!) < _resumeCheckCooldown) {
+      return;
+    }
     _isChecking = true;
 
     try {
@@ -168,6 +180,7 @@ class AppUpdateController extends ChangeNotifier {
       );
 
       if (response.isSuccess && response.data != null) {
+        _lastCheckedAt = DateTime.now();
         final config = AppSystemConfig.fromJson(response.data!);
         _serverConfig = config;
 

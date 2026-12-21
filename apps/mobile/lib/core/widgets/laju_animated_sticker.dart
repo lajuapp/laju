@@ -234,18 +234,35 @@ class LajuAnimatedSticker extends StatefulWidget {
   State<LajuAnimatedSticker> createState() => _LajuAnimatedStickerState();
 }
 
-class _LajuAnimatedStickerState extends State<LajuAnimatedSticker> {
+class _LajuAnimatedStickerState extends State<LajuAnimatedSticker> with WidgetsBindingObserver {
   ApngAnimation? _apngAnimation;
   int _currentFrameIdx = 0;
   Timer? _frameTimer;
   bool _isLoading = false;
   bool _hasError = false;
+  bool _isAppPaused = false;
   Uint8List? _rawBytes;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _checkSyncCacheAndLoad();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _isAppPaused = true;
+      _stopTimer();
+    } else if (state == AppLifecycleState.resumed) {
+      _isAppPaused = false;
+      if (mounted && _apngAnimation != null && _frameTimer == null) {
+        _startAnimation();
+      }
+    }
   }
 
   @override
@@ -263,6 +280,7 @@ class _LajuAnimatedStickerState extends State<LajuAnimatedSticker> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _stopTimer();
     super.dispose();
   }
@@ -401,7 +419,7 @@ class _LajuAnimatedStickerState extends State<LajuAnimatedSticker> {
 
   void _startAnimation() {
     _stopTimer();
-    if (_apngAnimation == null || _apngAnimation!.frames.isEmpty) return;
+    if (_isAppPaused || _apngAnimation == null || _apngAnimation!.frames.isEmpty) return;
 
     final currentFrame = _apngAnimation!.frames[_currentFrameIdx % _apngAnimation!.frames.length];
     _frameTimer = Timer(currentFrame.duration, () {

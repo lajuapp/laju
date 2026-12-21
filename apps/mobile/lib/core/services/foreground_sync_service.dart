@@ -18,10 +18,13 @@ class ForegroundSyncService with WidgetsBindingObserver {
 
   Timer? _poller;
   Timer? _reconnectSyncTimer;
+  Timer? _backgroundWsPauseTimer;
   bool _isPolling = false;
   bool _isInitialized = false;
   bool _isInBackground = false;
   final math.Random _random = math.Random();
+
+  bool get isInBackground => _isInBackground;
 
   void init() {
     if (_isInitialized) return;
@@ -51,19 +54,26 @@ class ForegroundSyncService with WidgetsBindingObserver {
 
   void _schedulePoller() {
     _poller?.cancel();
+    _poller = null;
+    // In background, zero Dart HTTP polling is needed: native Android LajuPushService SSE
+    // receives all messages, incoming calls, OTPs, and transfer alerts in real time.
+    if (_isInBackground) return;
+
     final wsConnected = ChatWebSocketService.instance.isConnected;
-    // WebSocket-first:
-    // - When WS is connected, only run a lightweight 30s safety-net check (transfer & drift guard).
-    // - When WS is disconnected, fallback poll every 15s (30s in background).
-    final interval = _isInBackground
-        ? const Duration(seconds: 30)
-        : (wsConnected ? const Duration(seconds: 30) : const Duration(seconds: 15));
+    // WebSocket-first in foreground:
+    // - When WS is connected, run a light 60s drift/transfer safety check.
+    // - When WS is disconnected, fallback poll every 15s.
+    final interval = wsConnected ? const Duration(seconds: 60) : const Duration(seconds: 15);
     _poller = Timer.periodic(interval, (_) {
-      tick();
+      if (!_isInBackground) {
+        tick();
+      }
     });
   }
 
   void start() {
+    _backgroundWsPauseTimer?.cancel();
+    _backgroundWsPauseTimer = null;
     _isInBackground = false;
     _schedulePoller();
     // Fire an immediate catch-up tick on startup / resume
@@ -75,18 +85,34 @@ class ForegroundSyncService with WidgetsBindingObserver {
     _poller = null;
     _reconnectSyncTimer?.cancel();
     _reconnectSyncTimer = null;
+    _backgroundWsPauseTimer?.cancel();
+    _backgroundWsPauseTimer = null;
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      _backgroundWsPauseTimer?.cancel();
+      _backgroundWsPauseTimer = null;
       _isInBackground = false;
-      ChatWebSocketService.instance.connect();
+      ChatWebSocketService.instance.resumeFromBackground();
       start();
       CallSessionController.instance.checkLaunchPayload();
     } else if (state == AppLifecycleState.paused || state == AppLifecycleState.detached) {
       _isInBackground = true;
       _schedulePoller();
+      // Grace period (5s) before parking Flutter /ws/chat so brief app switches
+      // (photo picker, permission dialog, copying OTP) never churn the socket.
+      // Never park WS if a voice/video call is currently ringing or active!
+      _backgroundWsPauseTimer?.cancel();
+      _backgroundWsPauseTimer = Timer(const Duration(seconds: 5), () {
+        if (!_isInBackground) return;
+        final callCtrl = CallSessionController.instance;
+        final hasLiveCall = callCtrl.isActive || callCtrl.status != CallStatus.idle;
+        if (!hasLiveCall) {
+          ChatWebSocketService.instance.pauseForBackground();
+        }
+      });
     }
   }
 

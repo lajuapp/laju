@@ -321,12 +321,13 @@ class VoiceNoteService {
             durationMs: effectiveDur,
           );
 
-          if (!isPlaying && (effectiveDur > 0 && pos >= effectiveDur - 200)) {
+          if (!isPlaying) {
             _stopPollTimer();
+            final finished = effectiveDur > 0 && pos >= effectiveDur - 200;
             playbackState.value = PlaybackState(
               filePath: targetPath,
               isPlaying: false,
-              positionMs: 0,
+              positionMs: finished ? 0 : pos,
               durationMs: effectiveDur,
             );
           }

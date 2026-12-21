@@ -29,7 +29,11 @@ class LajuPushReceiver : BroadcastReceiver() {
             val savedToken = prefs.getString(LajuPushService.KEY_TOKEN, "") ?: ""
             val token = if (flutterToken.isNotEmpty()) flutterToken else savedToken
 
-            if (baseUrl.isNotEmpty() && token.isNotEmpty()) {
+            val skipBecauseHealthy = (action == LajuPushService.ACTION_WATCHDOG ||
+                action == Intent.ACTION_USER_PRESENT ||
+                action == Intent.ACTION_POWER_CONNECTED) && LajuPushService.isStreamHealthyNow()
+
+            if (!skipBecauseHealthy && baseUrl.isNotEmpty() && token.isNotEmpty()) {
                 LajuPushService.startService(context, baseUrl, token)
             }
 

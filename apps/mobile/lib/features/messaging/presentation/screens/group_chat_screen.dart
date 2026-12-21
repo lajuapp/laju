@@ -314,7 +314,8 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
       return;
     }
     _pollTimer = Timer.periodic(const Duration(seconds: 15), (_) async {
-      if (!ChatWebSocketService.instance.isConnected) {
+      if (!ForegroundSyncService.instance.isInBackground &&
+          !ChatWebSocketService.instance.isConnected) {
         await _syncMessages(incremental: true);
       }
     });

@@ -521,8 +521,12 @@ class ChatBubble extends StatelessWidget {
       return _buildStatusForwardBubble(context, isDark, isOut, timeStr);
     }
 
-    final isImage = _isImageMessage();
     final groupPlanRef = GroupPlanMessageRef.tryParse(message.content);
+    if (groupPlanRef != null) {
+      return _buildGroupPlanCardMessage(context, groupPlanRef, isDark, isOut, timeStr);
+    }
+
+    final isImage = _isImageMessage();
 
     final bubbleWidget = Align(
       alignment: isOut ? Alignment.centerRight : Alignment.centerLeft,
@@ -597,55 +601,19 @@ class ChatBubble extends StatelessWidget {
                       _buildQuotedReplyBox(context, isDark, isOut, isImage),
                     ],
 
-                    // Group Planning Interactive Card (Poll, Checklist, Event, Patungan)
-                    if (groupPlanRef != null) ...[
-                      GroupPlanCard(
-                        conversationId: message.conversationId,
-                        planId: groupPlanRef.planId,
-                        fallbackType: groupPlanRef.planType,
-                        fallbackTitle: groupPlanRef.title,
-                        isOutgoing: isOut,
-                        isDark: isDark,
-                        onShareLiveLocation: onShareLiveLocation,
-                      ),
-                      const SizedBox(height: 4),
-                      Align(
-                        alignment: Alignment.bottomRight,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(
-                              timeStr,
-                              style: TextStyle(
-                                fontSize: 10.5,
-                                color: isOut
-                                    ? (isDark ? Colors.white70 : const Color(0xFF667781))
-                                    : (isDark ? const Color(0xFF94A3B8) : const Color(0xFF6B7280)),
-                              ),
-                            ),
-                            if (isOut) ...[
-                              const SizedBox(width: 4),
-                              _buildStatusIcon(message.status, isOut: true, isDark: isDark),
-                            ],
-                          ],
-                        ),
-                      ),
-                    ],
-
                     // Image Message Content
-                    if (groupPlanRef == null && isImage)
+                    if (isImage)
                       _buildImageContent(context, isDark, isOut, timeStr),
 
                     // Location Message Content (OpenStreetMap card)
-                    if (groupPlanRef == null && message.contentType == MessageContentType.location)
+                    if (message.contentType == MessageContentType.location)
                       _buildLocationContent(context, isDark, isOut, timeStr),
 
                     // Contact Card Message Content (LAJU contact card)
-                    if (groupPlanRef == null && _isContactMessage())
+                    if (_isContactMessage())
                       _buildContactCardContent(context, isDark, isOut, timeStr),
 
-                    if (groupPlanRef == null &&
-                        !isImage &&
+                    if (!isImage &&
                         message.contentType != MessageContentType.location &&
                         !_isContactMessage()) ...[
                       // Attachment Preview
@@ -770,6 +738,111 @@ class ChatBubble extends StatelessWidget {
       isDark: isDark,
       onReply: onReply != null ? () => onReply!(message) : null,
       child: bubbleWidget,
+    );
+  }
+
+  /// Renders Group Planning items (Voting/Poll, Todo/Checklist, Patungan/Split Bill,
+  /// Event/RSVP) as standalone full-width interactive cards without chat bubble chrome.
+  Widget _buildGroupPlanCardMessage(
+    BuildContext context,
+    GroupPlanMessageRef groupPlanRef,
+    bool isDark,
+    bool isOut,
+    String timeStr,
+  ) {
+    final senderLabel = isGroup && message.senderName.isNotEmpty
+        ? (isOut ? context.tr('groupPlanYouSuffix') : message.senderName)
+        : null;
+
+    final cardWidget = Padding(
+      padding: EdgeInsets.fromLTRB(
+        12,
+        topMargin + 4,
+        12,
+        bottomMargin + (message.reactions.isNotEmpty ? 14 : 4),
+      ),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 440),
+          child: GestureDetector(
+            onLongPress: () => _showMessageOptions(context),
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: [
+                GroupPlanCard(
+                  conversationId: message.conversationId,
+                  planId: groupPlanRef.planId,
+                  fallbackType: groupPlanRef.planType,
+                  fallbackTitle: groupPlanRef.title,
+                  isOutgoing: isOut,
+                  isDark: isDark,
+                  senderName: senderLabel,
+                  timestampText: timeStr,
+                  statusIcon: isOut
+                      ? _buildStatusIcon(message.status, isOut: true, isDark: isDark)
+                      : null,
+                  quotedReply: message.replyTo != null
+                      ? _buildQuotedReplyBox(context, isDark, false, false)
+                      : null,
+                  onShareLiveLocation: onShareLiveLocation,
+                ),
+                if (message.reactions.isNotEmpty)
+                  Positioned(
+                    bottom: -11,
+                    right: 12,
+                    child: GestureDetector(
+                      onTap: () => _showMessageOptions(context),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: isDark ? const Color(0xFF1E293B) : Colors.white,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: AppColors.primary.withValues(alpha: 0.4),
+                            width: 1,
+                          ),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: isDark ? 0.3 : 0.12),
+                              blurRadius: 4,
+                              offset: const Offset(0, 2),
+                            ),
+                          ],
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              message.reactions.join(' '),
+                              style: const TextStyle(fontSize: 13),
+                            ),
+                            if (message.reactions.length > 1) ...[
+                              const SizedBox(width: 4),
+                              Text(
+                                '${message.reactions.length}',
+                                style: const TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.bold,
+                                  color: AppColors.primary,
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+
+    return _SwipeToReplyWrapper(
+      isDark: isDark,
+      onReply: onReply != null ? () => onReply!(message) : null,
+      child: cardWidget,
     );
   }
 
@@ -3003,7 +3076,7 @@ class _SwipeToReplyWrapperState extends State<_SwipeToReplyWrapper>
   bool _hasHapticTriggered = false;
 
   @override
-  bool get wantKeepAlive => true;
+  bool get wantKeepAlive => _dragOffset > 0.0 || _controller.isAnimating;
 
   @override
   void initState() {
@@ -3011,7 +3084,11 @@ class _SwipeToReplyWrapperState extends State<_SwipeToReplyWrapper>
     _controller = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 220),
-    );
+    )..addStatusListener((status) {
+        if (status == AnimationStatus.completed || status == AnimationStatus.dismissed) {
+          updateKeepAlive();
+        }
+      });
     _animation = Tween<double>(begin: 0.0, end: 0.0).animate(
       CurvedAnimation(parent: _controller, curve: Curves.easeOutCubic),
     )..addListener(() {
@@ -3033,6 +3110,7 @@ class _SwipeToReplyWrapperState extends State<_SwipeToReplyWrapper>
     // Allow dragging towards right to trigger reply
     final newOffset = (_dragOffset + delta).clamp(0.0, _maxDragOffset);
     if (newOffset != _dragOffset) {
+      final keepAliveChanged = (_dragOffset == 0.0) != (newOffset == 0.0);
       if (newOffset >= _triggerThreshold && !_hasHapticTriggered) {
         HapticFeedback.lightImpact();
         _hasHapticTriggered = true;
@@ -3042,6 +3120,9 @@ class _SwipeToReplyWrapperState extends State<_SwipeToReplyWrapper>
       setState(() {
         _dragOffset = newOffset;
       });
+      if (keepAliveChanged) {
+        updateKeepAlive();
+      }
     }
   }
 
@@ -3051,10 +3132,15 @@ class _SwipeToReplyWrapperState extends State<_SwipeToReplyWrapper>
       widget.onReply?.call();
     }
     _hasHapticTriggered = false;
+    if (_dragOffset == 0.0) {
+      updateKeepAlive();
+      return;
+    }
     _animation = Tween<double>(begin: _dragOffset, end: 0.0).animate(
       CurvedAnimation(parent: _controller, curve: Curves.easeOutCubic),
     );
     _controller.forward(from: 0.0);
+    updateKeepAlive();
   }
 
   @override

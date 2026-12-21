@@ -45,6 +45,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final TextEditingController _callSearchController = TextEditingController();
 
   List<Map<String, dynamic>> _callLogs = [];
+  CallStatus _lastObservedCallStatus = CallSessionController.instance.status;
+  String? _lastObservedCallId = CallSessionController.instance.callId;
+  bool _lastObservedCallActive = CallSessionController.instance.isActive;
   Timer? _conversationsSyncTimer;
   static const _systemNotifChannel = MethodChannel('com.laju/system_notifications');
   String? _pendingOpenConversationId;
@@ -223,6 +226,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     // WebSocket updates conversationsNotifier in real time; keep only a 30s fallback when WS is offline.
     _conversationsSyncTimer = Timer.periodic(const Duration(seconds: 30), (_) {
       if (mounted &&
+          !ForegroundSyncService.instance.isInBackground &&
           _currentBottomNavIndex == 0 &&
           !_isSearchExpanded &&
           !ChatWebSocketService.instance.isConnected) {
@@ -243,9 +247,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   void _onCallSessionChanged() {
-    if (mounted) {
-      _loadCallLogs();
-    }
+    if (!mounted) return;
+    final ctrl = CallSessionController.instance;
+    final statusChanged = ctrl.status != _lastObservedCallStatus ||
+        ctrl.callId != _lastObservedCallId ||
+        ctrl.isActive != _lastObservedCallActive;
+    if (!statusChanged) return;
+    _lastObservedCallStatus = ctrl.status;
+    _lastObservedCallId = ctrl.callId;
+    _lastObservedCallActive = ctrl.isActive;
+    _loadCallLogs();
   }
 
 

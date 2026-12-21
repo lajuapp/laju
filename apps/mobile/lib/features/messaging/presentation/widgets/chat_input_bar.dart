@@ -162,10 +162,11 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
       _updateMentionSuggestions();
     });
 
+    // Only animate while actively recording a voice note to prevent 60-120 FPS idle GPU drain
     _pulseController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 900),
-    )..repeat(reverse: true);
+    );
 
     _pulseAnimation = Tween<double>(begin: 0.6, end: 1.2).animate(
       CurvedAnimation(parent: _pulseController, curve: Curves.easeInOut),
@@ -258,6 +259,7 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
         _isRecording = true;
         _recordSeconds = 0;
       });
+      _pulseController.repeat(reverse: true);
       _recordTimer?.cancel();
       _recordTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
         if (mounted) {
@@ -276,6 +278,8 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
   Future<void> _cancelRecording() async {
     _recordTimer?.cancel();
     _recordTimer = null;
+    _pulseController.stop();
+    _pulseController.reset();
     await VoiceNoteService.instance.cancelRecording();
     if (mounted) {
       setState(() {
@@ -289,6 +293,8 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
   Future<void> _finishAndSendRecording() async {
     _recordTimer?.cancel();
     _recordTimer = null;
+    _pulseController.stop();
+    _pulseController.reset();
     final result = await VoiceNoteService.instance.stopRecording();
     if (mounted) {
       setState(() {

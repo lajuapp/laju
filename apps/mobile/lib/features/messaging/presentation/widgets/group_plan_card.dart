@@ -6,7 +6,7 @@ import '../../domain/models/group_plan_model.dart';
 import '../../domain/services/group_plan_service.dart';
 
 /// Renders interactive Poll, Shared Checklist, Group Event (RSVP), and Split Bill
-/// cards seamlessly inside chat bubbles and inside the Group Info "Group Plans" hub.
+/// as clean standalone cards in the chat timeline and inside the Group Plans hub.
 class GroupPlanCard extends StatefulWidget {
   final String conversationId;
   final String planId;
@@ -14,6 +14,10 @@ class GroupPlanCard extends StatefulWidget {
   final String? fallbackTitle;
   final bool isOutgoing;
   final bool isDark;
+  final String? senderName;
+  final String? timestampText;
+  final Widget? statusIcon;
+  final Widget? quotedReply;
   final VoidCallback? onShareLiveLocation;
 
   const GroupPlanCard({
@@ -24,6 +28,10 @@ class GroupPlanCard extends StatefulWidget {
     this.fallbackTitle,
     this.isOutgoing = false,
     required this.isDark,
+    this.senderName,
+    this.timestampText,
+    this.statusIcon,
+    this.quotedReply,
     this.onShareLiveLocation,
   });
 
@@ -137,26 +145,83 @@ class _GroupPlanCardState extends State<GroupPlanCard> {
     );
   }
 
+  (Color, IconData, String) _resolveMeta(GroupPlanType type) {
+    switch (type) {
+      case GroupPlanType.poll:
+        return (const Color(0xFF8B5CF6), Icons.poll_rounded, context.tr('groupPlanBadgePoll'));
+      case GroupPlanType.checklist:
+        return (const Color(0xFF10B981), Icons.checklist_rounded, context.tr('groupPlanBadgeChecklist'));
+      case GroupPlanType.event:
+        return (const Color(0xFF0EA5E9), Icons.event_rounded, context.tr('groupPlanBadgeEvent'));
+      case GroupPlanType.splitBill:
+        return (const Color(0xFFF59E0B), Icons.account_balance_wallet_rounded, context.tr('groupPlanBadgeSplitBill'));
+    }
+  }
+
   Widget _buildLoadingSkeleton() {
-    final textColor = widget.isDark ? Colors.white : const Color(0xFF111827);
+    final isDark = widget.isDark;
+    final textColor = isDark ? Colors.white : const Color(0xFF0F172A);
+    final surface = isDark ? const Color(0xFF16202C) : Colors.white;
+    final borderColor = isDark ? Colors.white.withValues(alpha: 0.08) : const Color(0xFFE2E8F0);
+    final (accent, badgeIcon, badgeLabel) =
+        _resolveMeta(widget.fallbackType ?? GroupPlanType.poll);
+
     return Container(
-      width: 268,
-      padding: const EdgeInsets.all(12),
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+      decoration: BoxDecoration(
+        color: surface,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: borderColor, width: 1),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: isDark ? 0.24 : 0.06),
+            blurRadius: 12,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
       child: Row(
         children: [
-          const SizedBox(
-            width: 16,
-            height: 16,
-            child: CircularProgressIndicator(strokeWidth: 2, color: AppColors.primary),
+          Container(
+            width: 30,
+            height: 30,
+            decoration: BoxDecoration(
+              color: accent.withValues(alpha: 0.14),
+              borderRadius: BorderRadius.circular(9),
+            ),
+            child: Icon(badgeIcon, size: 16, color: accent),
           ),
           const SizedBox(width: 10),
           Expanded(
-            child: Text(
-              widget.fallbackTitle ?? context.tr('groupPlanLoading'),
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: textColor),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  badgeLabel,
+                  style: TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w800,
+                    color: accent,
+                    letterSpacing: 0.6,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  widget.fallbackTitle ?? context.tr('groupPlanLoading'),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: textColor),
+                ),
+              ],
             ),
+          ),
+          const SizedBox(width: 10),
+          SizedBox(
+            width: 16,
+            height: 16,
+            child: CircularProgressIndicator(strokeWidth: 2, color: accent),
           ),
         ],
       ),
@@ -165,133 +230,185 @@ class _GroupPlanCardState extends State<GroupPlanCard> {
 
   Widget _buildPlanBody(GroupPlanModel plan) {
     final isDark = widget.isDark;
-    final titleColor = isDark ? Colors.white : const Color(0xFF0F172A);
-    final subColor = isDark ? Colors.white70 : const Color(0xFF475569);
-    final cardSurface = isDark
-        ? Colors.black.withValues(alpha: 0.22)
-        : Colors.white.withValues(alpha: 0.85);
+    final titleColor = isDark ? const Color(0xFFF8FAFC) : const Color(0xFF0F172A);
+    final subColor = isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B);
+    final cardSurface = isDark ? const Color(0xFF16202C) : Colors.white;
+    final cardBorder = isDark ? Colors.white.withValues(alpha: 0.08) : const Color(0xFFE2E8F0);
     final myUserId = ApiClient.instance.userId ?? '';
 
-    late final Color accent;
-    late final IconData badgeIcon;
-    late final String badgeLabel;
-
-    switch (plan.type) {
-      case GroupPlanType.poll:
-        accent = const Color(0xFF8B5CF6);
-        badgeIcon = Icons.poll_rounded;
-        badgeLabel = context.tr('groupPlanBadgePoll');
-        break;
-      case GroupPlanType.checklist:
-        accent = const Color(0xFF10B981);
-        badgeIcon = Icons.checklist_rounded;
-        badgeLabel = context.tr('groupPlanBadgeChecklist');
-        break;
-      case GroupPlanType.event:
-        accent = const Color(0xFF0EA5E9);
-        badgeIcon = Icons.event_rounded;
-        badgeLabel = context.tr('groupPlanBadgeEvent');
-        break;
-      case GroupPlanType.splitBill:
-        accent = const Color(0xFFF59E0B);
-        badgeIcon = Icons.account_balance_wallet_rounded;
-        badgeLabel = context.tr('groupPlanBadgeSplitBill');
-        break;
-    }
+    final (accent, badgeIcon, badgeLabel) = _resolveMeta(plan.type);
 
     return Container(
-      width: 274,
-      padding: const EdgeInsets.all(11),
+      width: double.infinity,
+      clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
         color: cardSurface,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: accent.withValues(alpha: 0.35), width: 1),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: cardBorder, width: 1),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: isDark ? 0.28 : 0.07),
+            blurRadius: 14,
+            offset: const Offset(0, 4),
+          ),
+        ],
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          Row(
-            children: [
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-                decoration: BoxDecoration(
-                  color: accent.withValues(alpha: 0.16),
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(badgeIcon, size: 12, color: accent),
-                    const SizedBox(width: 4),
-                    Text(
-                      badgeLabel,
-                      style: TextStyle(
-                        fontSize: 10,
-                        fontWeight: FontWeight.w800,
-                        color: accent,
-                        letterSpacing: 0.5,
-                      ),
-                    ),
-                  ],
+          // Top Accent Header Strip (replaces cramped chat bubble chrome)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              color: accent.withValues(alpha: isDark ? 0.13 : 0.08),
+              border: Border(
+                bottom: BorderSide(
+                  color: accent.withValues(alpha: isDark ? 0.22 : 0.14),
+                  width: 0.8,
                 ),
               ),
-              const Spacer(),
-              if (plan.status != GroupPlanStatus.active)
+            ),
+            child: Row(
+              children: [
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  width: 26,
+                  height: 26,
                   decoration: BoxDecoration(
-                    color: (plan.status == GroupPlanStatus.completed
-                            ? const Color(0xFF10B981)
-                            : Colors.grey)
-                        .withValues(alpha: 0.2),
-                    borderRadius: BorderRadius.circular(6),
+                    color: accent.withValues(alpha: isDark ? 0.22 : 0.16),
+                    borderRadius: BorderRadius.circular(8),
                   ),
-                  child: Text(
-                    plan.status == GroupPlanStatus.completed
-                        ? context.tr('groupPlanStatusCompleted')
-                        : (plan.status == GroupPlanStatus.cancelled
-                            ? context.tr('groupPlanStatusCancelled')
-                            : context.tr('groupPlanStatusClosed')),
-                    style: TextStyle(
-                      fontSize: 9.5,
-                      fontWeight: FontWeight.w700,
-                      color: plan.status == GroupPlanStatus.completed
-                          ? const Color(0xFF10B981)
-                          : subColor,
-                    ),
+                  child: Icon(badgeIcon, size: 14.5, color: accent),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Row(
+                    children: [
+                      Text(
+                        badgeLabel,
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w800,
+                          color: accent,
+                          letterSpacing: 0.55,
+                        ),
+                      ),
+                      if (widget.senderName != null && widget.senderName!.trim().isNotEmpty) ...[
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 6),
+                          child: Text(
+                            '•',
+                            style: TextStyle(fontSize: 11, color: subColor),
+                          ),
+                        ),
+                        Flexible(
+                          child: Text(
+                            widget.senderName!,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: isDark ? Colors.white70 : const Color(0xFF475569),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
                 ),
-            ],
-          ),
-          const SizedBox(height: 8),
-
-          Text(
-            plan.title,
-            style: TextStyle(
-              fontSize: 14.5,
-              fontWeight: FontWeight.w700,
-              color: titleColor,
-              height: 1.25,
+                if (plan.status != GroupPlanStatus.active) ...[
+                  const SizedBox(width: 6),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                    decoration: BoxDecoration(
+                      color: (plan.status == GroupPlanStatus.completed
+                              ? const Color(0xFF10B981)
+                              : Colors.grey)
+                          .withValues(alpha: 0.2),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      plan.status == GroupPlanStatus.completed
+                          ? context.tr('groupPlanStatusCompleted')
+                          : (plan.status == GroupPlanStatus.cancelled
+                              ? context.tr('groupPlanStatusCancelled')
+                              : context.tr('groupPlanStatusClosed')),
+                      style: TextStyle(
+                        fontSize: 9.5,
+                        fontWeight: FontWeight.w700,
+                        color: plan.status == GroupPlanStatus.completed
+                            ? const Color(0xFF10B981)
+                            : subColor,
+                      ),
+                    ),
+                  ),
+                ],
+                if (widget.timestampText != null) ...[
+                  const SizedBox(width: 8),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        widget.timestampText!,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w500,
+                          color: subColor,
+                        ),
+                      ),
+                      if (widget.statusIcon != null) ...[
+                        const SizedBox(width: 3),
+                        widget.statusIcon!,
+                      ],
+                    ],
+                  ),
+                ],
+              ],
             ),
           ),
-          if (plan.description != null && plan.description!.trim().isNotEmpty) ...[
-            const SizedBox(height: 3),
-            Text(
-              plan.description!,
-              style: TextStyle(fontSize: 12, color: subColor, height: 1.3),
-            ),
-          ],
-          const SizedBox(height: 10),
 
-          if (plan.type == GroupPlanType.poll)
-            _buildPollContent(plan, accent, titleColor, subColor, myUserId)
-          else if (plan.type == GroupPlanType.checklist)
-            _buildChecklistContent(plan, accent, titleColor, subColor)
-          else if (plan.type == GroupPlanType.event)
-            _buildEventContent(plan, accent, titleColor, subColor)
-          else
-            _buildSplitBillContent(plan, accent, titleColor, subColor, myUserId),
+          // Main Card Body
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (widget.quotedReply != null) ...[
+                  widget.quotedReply!,
+                  const SizedBox(height: 8),
+                ],
+                Text(
+                  plan.title,
+                  style: TextStyle(
+                    fontSize: 15.5,
+                    fontWeight: FontWeight.w700,
+                    color: titleColor,
+                    height: 1.28,
+                    letterSpacing: -0.1,
+                  ),
+                ),
+                if (plan.description != null && plan.description!.trim().isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    plan.description!,
+                    style: TextStyle(fontSize: 12.5, color: subColor, height: 1.35),
+                  ),
+                ],
+                const SizedBox(height: 12),
+
+                if (plan.type == GroupPlanType.poll)
+                  _buildPollContent(plan, accent, titleColor, subColor, myUserId)
+                else if (plan.type == GroupPlanType.checklist)
+                  _buildChecklistContent(plan, accent, titleColor, subColor)
+                else if (plan.type == GroupPlanType.event)
+                  _buildEventContent(plan, accent, titleColor, subColor)
+                else
+                  _buildSplitBillContent(plan, accent, titleColor, subColor, myUserId),
+              ],
+            ),
+          ),
         ],
       ),
     );
@@ -307,13 +424,14 @@ class _GroupPlanCardState extends State<GroupPlanCard> {
     final totalVotes = plan.items.fold<int>(0, (sum, i) => sum + i.voteCount);
     final canVote = plan.status == GroupPlanStatus.active &&
         (plan.dueAt == null || plan.dueAt!.isAfter(DateTime.now()));
+    final itemBg = widget.isDark ? Colors.white.withValues(alpha: 0.04) : const Color(0xFFF8FAFC);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         if (plan.isAnonymous || plan.allowMultiple || plan.dueAt != null)
           Padding(
-            padding: const EdgeInsets.only(bottom: 8),
+            padding: const EdgeInsets.only(bottom: 10),
             child: Text(
               [
                 if (plan.allowMultiple) context.tr('groupPlanPollMultiHint'),
@@ -321,7 +439,7 @@ class _GroupPlanCardState extends State<GroupPlanCard> {
                 if (plan.dueAt != null)
                   '${context.tr('groupPlanClosesAt')} ${DateFormat('dd MMM HH:mm').format(plan.dueAt!.toLocal())}',
               ].join(' • '),
-              style: TextStyle(fontSize: 10.5, color: subColor),
+              style: TextStyle(fontSize: 11, color: subColor),
             ),
           ),
         ...plan.items.map((opt) {
@@ -357,13 +475,14 @@ class _GroupPlanCardState extends State<GroupPlanCard> {
                     );
                   },
             child: Container(
-              margin: const EdgeInsets.only(bottom: 6),
+              margin: const EdgeInsets.only(bottom: 7),
               decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(9),
+                color: itemBg,
+                borderRadius: BorderRadius.circular(12),
                 border: Border.all(
                   color: opt.votedByMe
                       ? accent
-                      : (widget.isDark ? Colors.white12 : Colors.black12),
+                      : (widget.isDark ? Colors.white.withValues(alpha: 0.09) : const Color(0xFFE2E8F0)),
                   width: opt.votedByMe ? 1.4 : 1,
                 ),
               ),
@@ -374,11 +493,13 @@ class _GroupPlanCardState extends State<GroupPlanCard> {
                     child: FractionallySizedBox(
                       alignment: Alignment.centerLeft,
                       widthFactor: ratio.clamp(0.0, 1.0),
-                      child: Container(color: accent.withValues(alpha: opt.votedByMe ? 0.25 : 0.13)),
+                      child: Container(
+                        color: accent.withValues(alpha: opt.votedByMe ? 0.22 : 0.11),
+                      ),
                     ),
                   ),
                   Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 10),
                     child: Row(
                       children: [
                         Icon(
@@ -389,27 +510,38 @@ class _GroupPlanCardState extends State<GroupPlanCard> {
                               : (plan.allowMultiple
                                   ? Icons.check_box_outline_blank_rounded
                                   : Icons.radio_button_unchecked_rounded),
-                          size: 16,
+                          size: 18,
                           color: opt.votedByMe ? accent : subColor,
                         ),
-                        const SizedBox(width: 8),
+                        const SizedBox(width: 9),
                         Expanded(
                           child: Text(
                             opt.label,
                             style: TextStyle(
-                              fontSize: 13,
+                              fontSize: 13.5,
                               fontWeight: opt.votedByMe ? FontWeight.w700 : FontWeight.w500,
                               color: titleColor,
                             ),
                           ),
                         ),
-                        const SizedBox(width: 6),
-                        Text(
-                          '${opt.voteCount} ($pct%)',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700,
-                            color: opt.votedByMe ? accent : subColor,
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                          decoration: BoxDecoration(
+                            color: opt.votedByMe
+                                ? accent.withValues(alpha: 0.18)
+                                : (widget.isDark
+                                    ? Colors.white.withValues(alpha: 0.06)
+                                    : Colors.black.withValues(alpha: 0.05)),
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            '${opt.voteCount} • $pct%',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              color: opt.votedByMe ? accent : subColor,
+                            ),
                           ),
                         ),
                       ],
@@ -420,20 +552,29 @@ class _GroupPlanCardState extends State<GroupPlanCard> {
             ),
           );
         }),
-        const SizedBox(height: 4),
+        const SizedBox(height: 6),
+        Divider(
+          height: 1,
+          color: widget.isDark ? Colors.white.withValues(alpha: 0.07) : const Color(0xFFE2E8F0),
+        ),
+        const SizedBox(height: 8),
         Row(
           children: [
+            Icon(Icons.how_to_vote_rounded, size: 13.5, color: subColor),
+            const SizedBox(width: 5),
             Text(
               '${plan.totalVoters} ${context.tr('groupPlanVoters')}',
-              style: TextStyle(fontSize: 11, color: subColor),
+              style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: subColor),
             ),
             const Spacer(),
             if (totalVotes > 0)
               TextButton.icon(
                 style: TextButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                   minimumSize: Size.zero,
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  backgroundColor: accent.withValues(alpha: 0.12),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
                 ),
                 onPressed: _busy ? null : () => _handleConvertPollToEvent(plan),
                 icon: Icon(Icons.event_available_rounded, size: 14, color: accent),
@@ -443,14 +584,15 @@ class _GroupPlanCardState extends State<GroupPlanCard> {
                 ),
               ),
             if (plan.creatorId == myUserId && plan.status == GroupPlanStatus.active) ...[
-              const SizedBox(width: 4),
+              const SizedBox(width: 6),
               InkWell(
                 onTap: () => GroupPlanService.instance.closePlan(plan.conversationId, plan.id),
+                borderRadius: BorderRadius.circular(6),
                 child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
                   child: Text(
                     context.tr('groupPlanCloseAction'),
-                    style: TextStyle(fontSize: 11, color: subColor, fontWeight: FontWeight.w600),
+                    style: TextStyle(fontSize: 11.5, color: subColor, fontWeight: FontWeight.w600),
                   ),
                 ),
               ),
@@ -470,6 +612,8 @@ class _GroupPlanCardState extends State<GroupPlanCard> {
     final total = plan.checklistTotalCount;
     final done = plan.checklistDoneCount;
     final progress = total > 0 ? done / total : 0.0;
+    final rowBg = widget.isDark ? Colors.white.withValues(alpha: 0.04) : const Color(0xFFF8FAFC);
+    final rowBorder = widget.isDark ? Colors.white.withValues(alpha: 0.07) : const Color(0xFFE2E8F0);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -478,86 +622,110 @@ class _GroupPlanCardState extends State<GroupPlanCard> {
           children: [
             Expanded(
               child: ClipRRect(
-                borderRadius: BorderRadius.circular(4),
+                borderRadius: BorderRadius.circular(999),
                 child: LinearProgressIndicator(
                   value: progress,
-                  minHeight: 6,
+                  minHeight: 7,
                   backgroundColor: accent.withValues(alpha: 0.15),
                   valueColor: AlwaysStoppedAnimation<Color>(accent),
                 ),
               ),
             ),
-            const SizedBox(width: 8),
-            Text(
-              '$done/$total',
-              style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: accent),
+            const SizedBox(width: 10),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
+              decoration: BoxDecoration(
+                color: accent.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(999),
+              ),
+              child: Text(
+                '$done/$total',
+                style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800, color: accent),
+              ),
             ),
           ],
         ),
-        const SizedBox(height: 8),
-        ...plan.items.map((item) => InkWell(
-              onTap: () => GroupPlanService.instance.toggleChecklistItem(
-                plan.conversationId,
-                plan.id,
-                item.id,
-                !item.isDone,
+        const SizedBox(height: 10),
+        ...plan.items.map((item) => Container(
+              margin: const EdgeInsets.only(bottom: 6),
+              decoration: BoxDecoration(
+                color: item.isDone ? accent.withValues(alpha: widget.isDark ? 0.08 : 0.06) : rowBg,
+                borderRadius: BorderRadius.circular(11),
+                border: Border.all(
+                  color: item.isDone ? accent.withValues(alpha: 0.28) : rowBorder,
+                  width: 0.9,
+                ),
               ),
-              borderRadius: BorderRadius.circular(8),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 4),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Icon(
-                      item.isDone
-                          ? Icons.check_box_rounded
-                          : Icons.check_box_outline_blank_rounded,
-                      size: 18,
-                      color: item.isDone ? accent : subColor,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            item.label,
-                            style: TextStyle(
-                              fontSize: 13,
-                              color: item.isDone ? subColor : titleColor,
-                              decoration: item.isDone ? TextDecoration.lineThrough : null,
-                            ),
-                          ),
-                          if (item.assigneeUsername != null || item.doneByUsername != null)
-                            Text(
-                              item.isDone && item.doneByUsername != null
-                                  ? '${context.tr('groupPlanDoneBy')} @${item.doneByUsername}'
-                                  : '${context.tr('groupPlanPicLabel')}: @${item.assigneeUsername}',
-                              style: TextStyle(fontSize: 10.5, color: accent),
-                            ),
-                        ],
+              child: InkWell(
+                onTap: () => GroupPlanService.instance.toggleChecklistItem(
+                  plan.conversationId,
+                  plan.id,
+                  item.id,
+                  !item.isDone,
+                ),
+                borderRadius: BorderRadius.circular(11),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(
+                        item.isDone
+                            ? Icons.check_circle_rounded
+                            : Icons.radio_button_unchecked_rounded,
+                        size: 19,
+                        color: item.isDone ? accent : subColor,
                       ),
-                    ),
-                  ],
+                      const SizedBox(width: 9),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              item.label,
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: item.isDone ? FontWeight.w500 : FontWeight.w600,
+                                color: item.isDone ? subColor : titleColor,
+                                decoration: item.isDone ? TextDecoration.lineThrough : null,
+                              ),
+                            ),
+                            if (item.assigneeUsername != null || item.doneByUsername != null) ...[
+                              const SizedBox(height: 2),
+                              Text(
+                                item.isDone && item.doneByUsername != null
+                                    ? '${context.tr('groupPlanDoneBy')} @${item.doneByUsername}'
+                                    : '${context.tr('groupPlanPicLabel')}: @${item.assigneeUsername}',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                  color: accent,
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             )),
-        const SizedBox(height: 6),
-        InkWell(
-          onTap: () => _promptAddChecklistItem(plan),
-          borderRadius: BorderRadius.circular(8),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 4),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(Icons.add_circle_outline_rounded, size: 15, color: accent),
-                const SizedBox(width: 5),
-                Text(
-                  context.tr('groupPlanAddItemBtn'),
-                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: accent),
-                ),
-              ],
+        const SizedBox(height: 4),
+        SizedBox(
+          width: double.infinity,
+          child: OutlinedButton.icon(
+            style: OutlinedButton.styleFrom(
+              side: BorderSide(color: accent.withValues(alpha: 0.35)),
+              backgroundColor: accent.withValues(alpha: 0.06),
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            ),
+            onPressed: () => _promptAddChecklistItem(plan),
+            icon: Icon(Icons.add_rounded, size: 16, color: accent),
+            label: Text(
+              context.tr('groupPlanAddItemBtn'),
+              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: accent),
             ),
           ),
         ),
@@ -575,6 +743,7 @@ class _GroupPlanCardState extends State<GroupPlanCard> {
     final dateStr = plan.dueAt != null
         ? DateFormat('EEE, dd MMM yyyy • HH:mm').format(plan.dueAt!.toLocal())
         : context.tr('groupPlanScheduleTbd');
+    final infoBg = widget.isDark ? Colors.white.withValues(alpha: 0.04) : const Color(0xFFF8FAFC);
 
     Widget rsvpBtn(String code, String label, int count, Color color) {
       final selected = rsvp.myStatus == code;
@@ -583,14 +752,16 @@ class _GroupPlanCardState extends State<GroupPlanCard> {
           onTap: plan.isClosed
               ? null
               : () => GroupPlanService.instance.rsvpEvent(plan.conversationId, plan.id, code),
-          borderRadius: BorderRadius.circular(8),
+          borderRadius: BorderRadius.circular(11),
           child: Container(
-            padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 4),
+            padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
             decoration: BoxDecoration(
-              color: selected ? color.withValues(alpha: 0.2) : Colors.transparent,
-              borderRadius: BorderRadius.circular(8),
+              color: selected ? color.withValues(alpha: 0.18) : infoBg,
+              borderRadius: BorderRadius.circular(11),
               border: Border.all(
-                color: selected ? color : (widget.isDark ? Colors.white12 : Colors.black12),
+                color: selected
+                    ? color
+                    : (widget.isDark ? Colors.white.withValues(alpha: 0.09) : const Color(0xFFE2E8F0)),
                 width: selected ? 1.4 : 1,
               ),
             ),
@@ -599,16 +770,17 @@ class _GroupPlanCardState extends State<GroupPlanCard> {
                 Text(
                   label,
                   style: TextStyle(
-                    fontSize: 11,
+                    fontSize: 11.5,
                     fontWeight: FontWeight.w700,
                     color: selected ? color : titleColor,
                   ),
                 ),
+                const SizedBox(height: 1),
                 Text(
                   '$count',
                   style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w600,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
                     color: selected ? color : subColor,
                   ),
                 ),
@@ -622,66 +794,83 @@ class _GroupPlanCardState extends State<GroupPlanCard> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
-          children: [
-            Icon(Icons.schedule_rounded, size: 14, color: accent),
-            const SizedBox(width: 6),
-            Expanded(
-              child: Text(
-                dateStr,
-                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: titleColor),
-              ),
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+          decoration: BoxDecoration(
+            color: infoBg,
+            borderRadius: BorderRadius.circular(11),
+            border: Border.all(
+              color: widget.isDark ? Colors.white.withValues(alpha: 0.07) : const Color(0xFFE2E8F0),
             ),
-          ],
-        ),
-        if (plan.location != null && plan.location!.isNotEmpty) ...[
-          const SizedBox(height: 5),
-          Row(
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Icon(Icons.location_on_rounded, size: 14, color: accent),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  plan.location!,
-                  style: TextStyle(fontSize: 12, color: subColor),
-                ),
+              Row(
+                children: [
+                  Icon(Icons.schedule_rounded, size: 15, color: accent),
+                  const SizedBox(width: 7),
+                  Expanded(
+                    child: Text(
+                      dateStr,
+                      style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: titleColor),
+                    ),
+                  ),
+                ],
               ),
+              if (plan.location != null && plan.location!.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Icon(Icons.location_on_rounded, size: 15, color: accent),
+                    const SizedBox(width: 7),
+                    Expanded(
+                      child: Text(
+                        plan.location!,
+                        style: TextStyle(fontSize: 12.5, color: subColor),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
             ],
           ),
-        ],
+        ),
         const SizedBox(height: 10),
         Row(
           children: [
             rsvpBtn('GOING', context.tr('groupPlanRsvpGoing'), rsvp.going.length, const Color(0xFF10B981)),
-            const SizedBox(width: 6),
+            const SizedBox(width: 7),
             rsvpBtn('MAYBE', context.tr('groupPlanRsvpMaybe'), rsvp.maybe.length, const Color(0xFFF59E0B)),
-            const SizedBox(width: 6),
+            const SizedBox(width: 7),
             rsvpBtn('NOT_GOING', context.tr('groupPlanRsvpNotGoing'), rsvp.notGoing.length, const Color(0xFFEF4444)),
           ],
         ),
         if (rsvp.going.isNotEmpty) ...[
-          const SizedBox(height: 7),
+          const SizedBox(height: 8),
           Text(
             '${context.tr('groupPlanRsvpGoing')}: ${rsvp.going.take(4).map((u) => u.username).join(', ')}'
             '${rsvp.going.length > 4 ? ' +${rsvp.going.length - 4}' : ''}',
-            style: TextStyle(fontSize: 11, color: subColor),
+            style: TextStyle(fontSize: 11.5, color: subColor),
           ),
         ],
         if (widget.onShareLiveLocation != null && !plan.isClosed) ...[
-          const SizedBox(height: 8),
+          const SizedBox(height: 10),
           SizedBox(
             width: double.infinity,
             child: OutlinedButton.icon(
               style: OutlinedButton.styleFrom(
-                side: BorderSide(color: accent.withValues(alpha: 0.5)),
-                padding: const EdgeInsets.symmetric(vertical: 6),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                side: BorderSide(color: accent.withValues(alpha: 0.45)),
+                backgroundColor: accent.withValues(alpha: 0.08),
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
               ),
               onPressed: widget.onShareLiveLocation,
-              icon: Icon(Icons.my_location_rounded, size: 14, color: accent),
+              icon: Icon(Icons.my_location_rounded, size: 15, color: accent),
               label: Text(
                 context.tr('groupPlanShareLiveLocationOtw'),
-                style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: accent),
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: accent),
               ),
             ),
           ),
@@ -703,31 +892,62 @@ class _GroupPlanCardState extends State<GroupPlanCard> {
     final confirmed = summary?.confirmedCount ?? 0;
     final progress = totalParts > 0 ? confirmed / totalParts : 0.0;
     final isCreator = plan.creatorId == myUserId;
+    final rowBg = widget.isDark ? Colors.white.withValues(alpha: 0.04) : const Color(0xFFF8FAFC);
+    final rowBorder = widget.isDark ? Colors.white.withValues(alpha: 0.07) : const Color(0xFFE2E8F0);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text(
-              _formatRupiah(total),
-              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800, color: accent),
-            ),
-            Text(
-              '$confirmed/$totalParts ${context.tr('groupPlanPaidProgress')}',
-              style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: subColor),
-            ),
-          ],
-        ),
-        const SizedBox(height: 6),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(4),
-          child: LinearProgressIndicator(
-            value: progress,
-            minHeight: 6,
-            backgroundColor: accent.withValues(alpha: 0.16),
-            valueColor: AlwaysStoppedAnimation<Color>(accent),
+        // Highlighted Total & Progress Summary Box
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: accent.withValues(alpha: widget.isDark ? 0.11 : 0.08),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: accent.withValues(alpha: 0.24)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    _formatRupiah(total),
+                    style: TextStyle(
+                      fontSize: 19,
+                      fontWeight: FontWeight.w800,
+                      color: accent,
+                      letterSpacing: -0.3,
+                    ),
+                  ),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: widget.isDark
+                          ? Colors.black.withValues(alpha: 0.28)
+                          : Colors.white.withValues(alpha: 0.85),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      '$confirmed/$totalParts ${context.tr('groupPlanPaidProgress')}',
+                      style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: titleColor),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(999),
+                child: LinearProgressIndicator(
+                  value: progress,
+                  minHeight: 7,
+                  backgroundColor: accent.withValues(alpha: 0.18),
+                  valueColor: AlwaysStoppedAnimation<Color>(accent),
+                ),
+              ),
+            ],
           ),
         ),
         if (plan.paymentInfo != null && plan.paymentInfo!.isNotEmpty) ...[
@@ -737,31 +957,32 @@ class _GroupPlanCardState extends State<GroupPlanCard> {
               Clipboard.setData(ClipboardData(text: plan.paymentInfo!));
               LajuToast.success(context, context.tr('groupPlanPaymentInfoCopied'));
             },
-            borderRadius: BorderRadius.circular(8),
+            borderRadius: BorderRadius.circular(10),
             child: Container(
               width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
               decoration: BoxDecoration(
-                color: accent.withValues(alpha: 0.1),
-                borderRadius: BorderRadius.circular(8),
+                color: rowBg,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: rowBorder),
               ),
               child: Row(
                 children: [
-                  Icon(Icons.credit_card_rounded, size: 13, color: accent),
-                  const SizedBox(width: 6),
+                  Icon(Icons.credit_card_rounded, size: 15, color: accent),
+                  const SizedBox(width: 8),
                   Expanded(
                     child: Text(
                       plan.paymentInfo!,
-                      style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: titleColor),
+                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: titleColor),
                     ),
                   ),
-                  Icon(Icons.copy_rounded, size: 13, color: subColor),
+                  Icon(Icons.copy_rounded, size: 14, color: subColor),
                 ],
               ),
             ),
           ),
         ],
-        const SizedBox(height: 8),
+        const SizedBox(height: 10),
         ...plan.splitParticipants.map((p) {
           final isMe = p.userId == myUserId;
           final isConfirmed = p.status == 'CONFIRMED';
@@ -777,8 +998,17 @@ class _GroupPlanCardState extends State<GroupPlanCard> {
             stLabel = context.tr('groupPlanStatusWaiting');
           }
 
-          return Padding(
-            padding: const EdgeInsets.symmetric(vertical: 3.5),
+          return Container(
+            margin: const EdgeInsets.only(bottom: 6),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: rowBg,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: isConfirmed ? const Color(0xFF10B981).withValues(alpha: 0.3) : rowBorder,
+                width: 0.9,
+              ),
+            ),
             child: Row(
               children: [
                 Expanded(
@@ -788,14 +1018,15 @@ class _GroupPlanCardState extends State<GroupPlanCard> {
                       Text(
                         isMe ? '${p.username} (${context.tr('groupPlanYouSuffix')})' : p.username,
                         style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: isMe ? FontWeight.w700 : FontWeight.w500,
+                          fontSize: 13,
+                          fontWeight: isMe ? FontWeight.w700 : FontWeight.w600,
                           color: titleColor,
                         ),
                       ),
+                      const SizedBox(height: 1),
                       Text(
                         _formatRupiah(p.amount),
-                        style: TextStyle(fontSize: 11, color: subColor),
+                        style: TextStyle(fontSize: 11.5, color: subColor, fontWeight: FontWeight.w500),
                       ),
                     ],
                   ),
@@ -808,16 +1039,17 @@ class _GroupPlanCardState extends State<GroupPlanCard> {
                       targetUserId: p.userId,
                       status: 'CONFIRMED',
                     ),
+                    borderRadius: BorderRadius.circular(8),
                     child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                       decoration: BoxDecoration(
                         color: const Color(0xFF10B981).withValues(alpha: 0.16),
-                        borderRadius: BorderRadius.circular(6),
+                        borderRadius: BorderRadius.circular(8),
                       ),
                       child: Text(
                         context.tr('groupPlanConfirmPaid'),
                         style: const TextStyle(
-                          fontSize: 10.5,
+                          fontSize: 11,
                           fontWeight: FontWeight.w700,
                           color: Color(0xFF10B981),
                         ),
@@ -831,16 +1063,17 @@ class _GroupPlanCardState extends State<GroupPlanCard> {
                       plan.id,
                       status: 'PAID',
                     ),
+                    borderRadius: BorderRadius.circular(8),
                     child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                       decoration: BoxDecoration(
                         color: accent.withValues(alpha: 0.18),
-                        borderRadius: BorderRadius.circular(6),
+                        borderRadius: BorderRadius.circular(8),
                       ),
                       child: Text(
                         context.tr('groupPlanMarkPaid'),
                         style: TextStyle(
-                          fontSize: 10.5,
+                          fontSize: 11,
                           fontWeight: FontWeight.w700,
                           color: accent,
                         ),
@@ -848,9 +1081,16 @@ class _GroupPlanCardState extends State<GroupPlanCard> {
                     ),
                   )
                 else
-                  Text(
-                    stLabel,
-                    style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: stColor),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
+                    decoration: BoxDecoration(
+                      color: stColor.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      stLabel,
+                      style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: stColor),
+                    ),
                   ),
               ],
             ),

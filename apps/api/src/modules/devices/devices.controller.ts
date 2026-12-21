@@ -201,9 +201,17 @@ export class DevicesController implements OnModuleDestroy {
       })
       .catch(() => {});
 
+    // Backward-compatible SSE heartbeat interval:
+    // Older mobile builds default to 25s (65s readTimeout); battery-optimized builds pass ?hb=55 (clamped 25..90s).
+    const requestedHbSec = req.query?.hb ? Number(req.query.hb) : 25;
+    const heartbeatMs =
+      Number.isFinite(requestedHbSec)
+        ? Math.min(90, Math.max(25, Math.round(requestedHbSec))) * 1000
+        : 25_000;
+
     heartbeat = setInterval(() => {
       safeWrite(`: heartbeat ${Date.now()}\n\n`);
-    }, 25000);
+    }, heartbeatMs);
     if (typeof (heartbeat as any).unref === 'function') {
       (heartbeat as any).unref();
     }
