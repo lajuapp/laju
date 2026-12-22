@@ -746,7 +746,7 @@ export class AdminController {
 
     const forceUpdate = body?.forceUpdate === true || body?.forceUpdate === 'true';
 
-    // 3. Update database AppSystemConfig
+    // 3. Update database AppSystemConfig (keep Store releaseNotes decoupled from APK uploads)
     const updatedConfig = await this.adminService.updateAppConfig({
       latestAndroidVersion: version,
       minAndroidVersion: body?.minVersion || undefined,
@@ -755,7 +755,6 @@ export class AdminController {
       apkFilename: versionedFilename,
       apkSize: buffer.length,
       apkSha256: sha256,
-      releaseNotes: body?.releaseNotes || undefined,
     });
 
     return {
@@ -884,7 +883,7 @@ export class AdminController {
 
     const forceUpdate = body?.forceUpdate === true || body?.forceUpdate === 'true';
 
-    // Update database AppSystemConfig
+    // Update database AppSystemConfig (keep Store releaseNotes decoupled from APK uploads)
     const updatedConfig = await this.adminService.updateAppConfig({
       latestAndroidVersion: version,
       minAndroidVersion: body?.minVersion || undefined,
@@ -893,7 +892,6 @@ export class AdminController {
       apkFilename: versionedFilename,
       apkSize: totalSize,
       apkSha256: sha256,
-      releaseNotes: body?.releaseNotes || undefined,
     });
 
     return {

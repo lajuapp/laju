@@ -342,7 +342,7 @@ class _AppUpdateOverlay extends StatelessWidget {
                               const SizedBox(height: 14),
                               Container(
                                 width: double.infinity,
-                                constraints: const BoxConstraints(maxHeight: 110),
+                                constraints: const BoxConstraints(maxHeight: 156),
                                 padding: const EdgeInsets.all(12),
                                 decoration: BoxDecoration(
                                   color: releaseNotesBg,

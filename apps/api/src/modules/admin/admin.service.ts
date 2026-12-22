@@ -1781,9 +1781,14 @@ export class AdminService {
 
   async updateAppConfig(dto: UpdateAppConfigDto) {
     await this.getAppConfig(); // ensure exists
+    const data: Record<string, any> = { ...dto };
+    if (dto.releaseNotes !== undefined) {
+      const trimmed = dto.releaseNotes.trim();
+      data.releaseNotes = trimmed.length > 0 ? trimmed : null;
+    }
     return this.prisma.appSystemConfig.update({
       where: { id: 'global' },
-      data: dto
+      data
     });
   }
 

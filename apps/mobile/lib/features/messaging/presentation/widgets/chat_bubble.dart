@@ -3068,7 +3068,7 @@ class _SwipeToReplyWrapper extends StatefulWidget {
 
 class _SwipeToReplyWrapperState extends State<_SwipeToReplyWrapper>
     with SingleTickerProviderStateMixin, AutomaticKeepAliveClientMixin<_SwipeToReplyWrapper> {
-  late AnimationController _controller;
+  AnimationController? _controller;
   late Animation<double> _animation;
   double _dragOffset = 0.0;
   static const double _triggerThreshold = 55.0;
@@ -3076,31 +3076,35 @@ class _SwipeToReplyWrapperState extends State<_SwipeToReplyWrapper>
   bool _hasHapticTriggered = false;
 
   @override
-  bool get wantKeepAlive => _dragOffset > 0.0 || _controller.isAnimating;
+  bool get wantKeepAlive => _dragOffset > 0.0 || (_controller?.isAnimating ?? false);
 
   @override
   void initState() {
     super.initState();
-    _controller = AnimationController(
+    final controller = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 220),
     )..addStatusListener((status) {
-        if (status == AnimationStatus.completed || status == AnimationStatus.dismissed) {
+        if (mounted &&
+            (status == AnimationStatus.completed || status == AnimationStatus.dismissed)) {
           updateKeepAlive();
         }
       });
+    _controller = controller;
     _animation = Tween<double>(begin: 0.0, end: 0.0).animate(
-      CurvedAnimation(parent: _controller, curve: Curves.easeOutCubic),
+      CurvedAnimation(parent: controller, curve: Curves.easeOutCubic),
     )..addListener(() {
-        setState(() {
-          _dragOffset = _animation.value;
-        });
+        if (mounted) {
+          setState(() {
+            _dragOffset = _animation.value;
+          });
+        }
       });
   }
 
   @override
   void dispose() {
-    _controller.dispose();
+    _controller?.dispose();
     super.dispose();
   }
 
@@ -3132,14 +3136,15 @@ class _SwipeToReplyWrapperState extends State<_SwipeToReplyWrapper>
       widget.onReply?.call();
     }
     _hasHapticTriggered = false;
-    if (_dragOffset == 0.0) {
+    final controller = _controller;
+    if (_dragOffset == 0.0 || controller == null) {
       updateKeepAlive();
       return;
     }
     _animation = Tween<double>(begin: _dragOffset, end: 0.0).animate(
-      CurvedAnimation(parent: _controller, curve: Curves.easeOutCubic),
+      CurvedAnimation(parent: controller, curve: Curves.easeOutCubic),
     );
-    _controller.forward(from: 0.0);
+    controller.forward(from: 0.0);
     updateKeepAlive();
   }
 

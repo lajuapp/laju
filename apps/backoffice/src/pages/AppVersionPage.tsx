@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect } from 'react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
@@ -8,15 +8,10 @@ import {
   Smartphone,
   ShieldAlert,
   Save,
-  UploadCloud,
-  FileArchive,
-  Download,
-  Hash,
-  FileCheck,
-  ExternalLink,
   Globe,
+  FileText,
 } from 'lucide-react';
-import { useAppConfig, useUpdateAppConfig, useUploadApk } from '../hooks/useAppConfig';
+import { useAppConfig, useUpdateAppConfig } from '../hooks/useAppConfig';
 import { Button } from '../components/ui/Button';
 import { Input } from '../components/ui/Input';
 import { Badge } from '../components/ui/Badge';
@@ -28,6 +23,7 @@ const appConfigSchema = z.object({
   latestIosVersion: z.string().optional(),
   playStoreUrl: z.string().optional(),
   appStoreUrl: z.string().optional(),
+  releaseNotes: z.string().optional(),
   forceUpdate: z.boolean().default(false),
   maintenanceMode: z.boolean().default(false),
   maintenanceMessage: z.string().optional(),
@@ -38,21 +34,9 @@ type AppConfigFormValues = z.infer<typeof appConfigSchema>;
 export function AppVersionPage() {
   const { data: config, isLoading } = useAppConfig();
   const updateConfig = useUpdateAppConfig();
-  const uploadApkMutation = useUploadApk();
 
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-
-  // APK Upload States (for internal sideloading & testing)
-  const [selectedApkFile, setSelectedApkFile] = useState<File | null>(null);
-  const [apkVersionInput, setApkVersionInput] = useState<string>('');
-  const [apkMinVersionInput, setApkMinVersionInput] = useState<string>('');
-  const [apkReleaseNotes, setApkReleaseNotes] = useState<string>('');
-  const [apkForceUpdate, setApkForceUpdate] = useState<boolean>(false);
-  const [apkUploadSuccess, setApkUploadSuccess] = useState<string | null>(null);
-  const [apkUploadError, setApkUploadError] = useState<string | null>(null);
-  const [isUploadingApk, setIsUploadingApk] = useState<boolean>(false);
-  const [uploadProgress, setUploadProgress] = useState<number>(0);
 
   const {
     register,
@@ -68,6 +52,7 @@ export function AppVersionPage() {
       latestIosVersion: '1.0.0',
       playStoreUrl: '',
       appStoreUrl: '',
+      releaseNotes: '',
       forceUpdate: false,
       maintenanceMode: false,
       maintenanceMessage: '',
@@ -83,20 +68,11 @@ export function AppVersionPage() {
         latestIosVersion: config.latestIosVersion || config.latestAndroidVersion || '1.0.0',
         playStoreUrl: config.playStoreUrl || '',
         appStoreUrl: config.appStoreUrl || '',
+        releaseNotes: config.releaseNotes || '',
         forceUpdate: config.forceUpdate || false,
         maintenanceMode: config.maintenanceMode || false,
         maintenanceMessage: config.maintenanceMessage || '',
       });
-
-      if (!apkVersionInput) {
-        setApkVersionInput(config.latestAndroidVersion || '1.0.0');
-      }
-      if (!apkMinVersionInput) {
-        setApkMinVersionInput(config.minAndroidVersion || '1.0.0');
-      }
-      if (config.forceUpdate !== undefined) {
-        setApkForceUpdate(config.forceUpdate);
-      }
     }
   }, [config, reset]);
 
@@ -105,7 +81,7 @@ export function AppVersionPage() {
       setErrorMessage(null);
       setSuccessMessage(null);
       await updateConfig.mutateAsync(data);
-      setSuccessMessage('Store links and version policies saved successfully');
+      setSuccessMessage('Store settings, release notes, and version policies saved successfully');
       setTimeout(() => setSuccessMessage(null), 4000);
     } catch (err: any) {
       setErrorMessage(
@@ -113,68 +89,6 @@ export function AppVersionPage() {
       );
     }
   };
-
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      if (!file.name.toLowerCase().endsWith('.apk')) {
-        setApkUploadError('File must have an .apk extension');
-        setSelectedApkFile(null);
-        return;
-      }
-      setApkUploadError(null);
-      setSelectedApkFile(file);
-    }
-  };
-
-  const handleUploadApkSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedApkFile) {
-      setApkUploadError('Please select an APK file first');
-      return;
-    }
-
-    try {
-      setIsUploadingApk(true);
-      setUploadProgress(0);
-      setApkUploadError(null);
-      setApkUploadSuccess(null);
-
-      const res = await uploadApkMutation.mutateAsync({
-        file: selectedApkFile,
-        version: apkVersionInput || '1.0.0',
-        minVersion: apkMinVersionInput || undefined,
-        forceUpdate: apkForceUpdate,
-        releaseNotes: apkReleaseNotes || undefined,
-        onProgress: (percent) => {
-          setUploadProgress(percent);
-        },
-      });
-
-      setApkUploadSuccess(res.message || 'APK file successfully uploaded and recorded for test sideloading!');
-      setSelectedApkFile(null);
-      setUploadProgress(0);
-      setTimeout(() => setApkUploadSuccess(null), 6000);
-    } catch (err: any) {
-      setApkUploadError(
-        err.response?.data?.message || err.message || 'Failed to upload APK file'
-      );
-      setUploadProgress(0);
-    } finally {
-      setIsUploadingApk(false);
-    }
-  };
-
-  const formatFileSize = (bytes?: number | null) => {
-    if (!bytes) return '0 B';
-    const mb = bytes / (1024 * 1024);
-    if (mb >= 1) return `${mb.toFixed(1)} MB`;
-    const kb = bytes / 1024;
-    return `${kb.toFixed(0)} KB`;
-  };
-
-  const apiBase = import.meta.env.VITE_API_URL || '';
-  const downloadApkUrl = `${apiBase}/admin/app-config/download-apk`;
 
   return (
     <div className="space-y-6 max-w-4xl">
@@ -349,6 +263,31 @@ export function AppVersionPage() {
             </div>
           </div>
 
+          {/* Card: Store Release Notes */}
+          <div className="bg-white rounded-2xl border border-neutral-200/80 shadow-xs p-6 space-y-4">
+            <div className="flex items-center gap-2.5 border-b border-neutral-100 pb-3">
+              <FileText className="w-4 h-4 text-brand-600" />
+              <h2 className="text-xs font-bold text-neutral-900 uppercase tracking-wider">
+                Store Release Notes (Update Popup)
+              </h2>
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-bold text-neutral-700 mb-1.5 uppercase tracking-wider">
+                What&apos;s New / Release Notes
+              </label>
+              <textarea
+                {...register('releaseNotes')}
+                rows={5}
+                placeholder={"e.g. Laju v1.0.16:\n• Lebih hemat baterai & kuota\n• Tampilan baru kartu grup (Patungan, Voting, Todo, Acara)\n• Perbaikan performa & stabilitas"}
+                className="w-full text-xs rounded-xl border border-neutral-200 px-3 py-2.5 text-neutral-900 placeholder:text-neutral-400 focus:outline-none focus:ring-2 focus:ring-neutral-900/10 focus:border-neutral-900 transition-all resize-y"
+              />
+              <p className="text-[10px] text-neutral-400 mt-1.5">
+                Displayed directly inside the mobile Google Play / App Store update prompt. Leave empty to hide the release notes box.
+              </p>
+            </div>
+          </div>
+
           {/* Card: Maintenance Mode */}
           <div className="bg-white rounded-2xl border border-neutral-200/80 shadow-xs p-6 space-y-5">
             <div className="flex items-center gap-2.5 border-b border-neutral-100 pb-3">
@@ -398,197 +337,12 @@ export function AppVersionPage() {
                 icon={<Save className="w-4 h-4" />}
                 isLoading={updateConfig.isPending}
               >
-                Save Store Settings & Policies
+                Save Store Settings &amp; Release Notes
               </Button>
             </div>
           </div>
         </form>
       )}
-
-      {/* SECTION 2: INTERNAL TESTING & DIRECT APK SIDELOADING (OPTIONAL / DEV) */}
-      <div className="bg-white rounded-2xl border border-neutral-200/80 shadow-xs p-6 space-y-6">
-        <div className="flex items-center justify-between border-b border-neutral-100 pb-3">
-          <div className="flex items-center gap-2.5">
-            <UploadCloud className="w-5 h-5 text-neutral-600" />
-            <div>
-              <h2 className="text-xs font-bold text-neutral-900 uppercase tracking-wider">
-                Internal Testing & Direct APK Sideloading (Dev / QA)
-              </h2>
-              <p className="text-[11px] text-neutral-400">
-                Optional tool for uploading test APK builds to object storage for development sideloading.
-              </p>
-            </div>
-          </div>
-          {config?.apkFilename && (
-            <Badge variant="neutral">Test APK Active</Badge>
-          )}
-        </div>
-
-        {/* Current Active APK Info Card */}
-        {config?.apkFilename ? (
-          <div className="p-4 rounded-xl bg-neutral-50/80 border border-neutral-200/70 space-y-3">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex items-center gap-3">
-                <div className="p-2.5 rounded-xl bg-neutral-200 text-neutral-700">
-                  <FileArchive className="w-6 h-6" />
-                </div>
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-bold text-neutral-900">
-                      {config.apkFilename}
-                    </span>
-                    <Badge variant="brand">v{config.latestAndroidVersion}</Badge>
-                  </div>
-                  <div className="text-[11px] text-neutral-500 mt-0.5 flex flex-wrap gap-2">
-                    <span>Size: {formatFileSize(config.apkSize)}</span>
-                    <span>•</span>
-                    <span>Updated: {new Date(config.updatedAt).toLocaleDateString('en-US')}</span>
-                  </div>
-                </div>
-              </div>
-
-              <a
-                href={downloadApkUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-neutral-200 text-xs font-semibold text-neutral-700 hover:bg-neutral-50 shadow-xs transition-colors"
-              >
-                <Download className="w-3.5 h-3.5 text-neutral-600" />
-                <span>Download Test File</span>
-              </a>
-            </div>
-
-            {config.apkSha256 && (
-              <div className="text-[10px] font-mono text-neutral-400 bg-white/80 p-2 rounded-lg border border-neutral-200/50 flex items-center gap-1.5 overflow-hidden">
-                <Hash className="w-3 h-3 text-neutral-400 shrink-0" />
-                <span className="text-neutral-500 font-semibold shrink-0">SHA-256:</span>
-                <span className="truncate">{config.apkSha256}</span>
-              </div>
-            )}
-
-            {config.releaseNotes && (
-              <div className="text-xs text-neutral-600 bg-white/80 p-2.5 rounded-lg border border-neutral-200/50">
-                <span className="font-semibold text-neutral-700 block mb-0.5">Release Notes:</span>
-                <p className="whitespace-pre-wrap">{config.releaseNotes}</p>
-              </div>
-            )}
-          </div>
-        ) : (
-          <div className="p-4 rounded-xl bg-neutral-50 border border-neutral-200 text-neutral-600 text-xs flex items-center gap-2">
-            <AlertCircle className="w-4 h-4 text-neutral-400 shrink-0" />
-            <span>No test APK uploaded yet. If needed for testing, you can upload a direct binary below.</span>
-          </div>
-        )}
-
-        {/* Upload Form */}
-        <form onSubmit={handleUploadApkSubmit} className="space-y-4 pt-2">
-          {apkUploadSuccess && (
-            <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs flex items-center gap-2.5">
-              <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0" />
-              <span className="font-semibold">{apkUploadSuccess}</span>
-            </div>
-          )}
-
-          {apkUploadError && (
-            <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-center gap-2.5">
-              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
-              <span className="font-semibold">{apkUploadError}</span>
-            </div>
-          )}
-
-          <div className="border-2 border-dashed border-neutral-200 hover:border-neutral-400 rounded-2xl p-6 text-center transition-colors bg-neutral-50/50">
-            <input
-              type="file"
-              id="apk-file-input"
-              accept=".apk"
-              onChange={handleFileChange}
-              className="hidden"
-            />
-            <label htmlFor="apk-file-input" className="cursor-pointer block">
-              <div className="flex justify-center mb-2">
-                <div className="p-3 rounded-2xl bg-neutral-100 text-neutral-600">
-                  <FileCheck className="w-8 h-8" />
-                </div>
-              </div>
-              {selectedApkFile ? (
-                <div>
-                  <p className="text-xs font-bold text-neutral-900">{selectedApkFile.name}</p>
-                  <p className="text-[11px] text-neutral-600 font-semibold mt-0.5">
-                    {formatFileSize(selectedApkFile.size)} • Ready to upload
-                  </p>
-                  <p className="text-[10px] text-neutral-400 mt-1">Click to change file</p>
-                </div>
-              ) : (
-                <div>
-                  <p className="text-xs font-bold text-neutral-900">
-                    Select Android APK (.apk) file for internal testing
-                  </p>
-                  <p className="text-[11px] text-neutral-400 mt-1">
-                    Maximum file size up to 500 MB (Streaming multipart)
-                  </p>
-                </div>
-              )}
-            </label>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-[11px] font-bold text-neutral-700 mb-1 uppercase tracking-wider">
-                Test Release Version
-              </label>
-              <Input
-                placeholder="e.g. 1.0.12"
-                value={apkVersionInput}
-                onChange={(e) => setApkVersionInput(e.target.value)}
-              />
-            </div>
-
-            <div>
-              <label className="block text-[11px] font-bold text-neutral-700 mb-1 uppercase tracking-wider">
-                Release Notes
-              </label>
-              <Input
-                placeholder="e.g. Internal QA test build"
-                value={apkReleaseNotes}
-                onChange={(e) => setApkReleaseNotes(e.target.value)}
-              />
-            </div>
-          </div>
-
-          {/* Upload Progress Indicator */}
-          {isUploadingApk && (
-            <div className="space-y-1.5 p-3.5 rounded-2xl bg-neutral-100 border border-neutral-200 shadow-xs">
-              <div className="flex justify-between items-center text-xs font-bold text-neutral-900">
-                <span className="flex items-center gap-1.5">
-                  <UploadCloud className="w-4 h-4 text-neutral-600 animate-pulse" />
-                  Uploading test APK binary to server...
-                </span>
-                <span className="font-mono text-xs bg-white px-2 py-0.5 rounded-full border border-neutral-200 text-neutral-800">
-                  {uploadProgress}%
-                </span>
-              </div>
-              <div className="w-full bg-neutral-200 rounded-full h-2.5 overflow-hidden">
-                <div
-                  className="bg-neutral-800 h-2.5 rounded-full transition-all duration-200 ease-out"
-                  style={{ width: `${Math.max(uploadProgress, 2)}%` }}
-                />
-              </div>
-            </div>
-          )}
-
-          <div className="flex justify-end pt-2">
-            <Button
-              type="submit"
-              variant="secondary"
-              icon={<UploadCloud className="w-4 h-4" />}
-              isLoading={isUploadingApk}
-              disabled={!selectedApkFile || isUploadingApk}
-            >
-              {isUploadingApk ? `Uploading (${uploadProgress}%)...` : 'Upload Test APK'}
-            </Button>
-          </div>
-        </form>
-      </div>
     </div>
   );
 }

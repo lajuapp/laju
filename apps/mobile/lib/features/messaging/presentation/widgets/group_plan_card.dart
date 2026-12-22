@@ -284,13 +284,17 @@ class _GroupPlanCardState extends State<GroupPlanCard> {
                 Expanded(
                   child: Row(
                     children: [
-                      Text(
-                        badgeLabel,
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w800,
-                          color: accent,
-                          letterSpacing: 0.55,
+                      Flexible(
+                        child: Text(
+                          badgeLabel,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w800,
+                            color: accent,
+                            letterSpacing: 0.55,
+                          ),
                         ),
                       ),
                       if (widget.senderName != null && widget.senderName!.trim().isNotEmpty) ...[
@@ -558,46 +562,57 @@ class _GroupPlanCardState extends State<GroupPlanCard> {
           color: widget.isDark ? Colors.white.withValues(alpha: 0.07) : const Color(0xFFE2E8F0),
         ),
         const SizedBox(height: 8),
-        Row(
-          children: [
-            Icon(Icons.how_to_vote_rounded, size: 13.5, color: subColor),
-            const SizedBox(width: 5),
-            Text(
-              '${plan.totalVoters} ${context.tr('groupPlanVoters')}',
-              style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: subColor),
-            ),
-            const Spacer(),
-            if (totalVotes > 0)
-              TextButton.icon(
-                style: TextButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                  minimumSize: Size.zero,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  backgroundColor: accent.withValues(alpha: 0.12),
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                ),
-                onPressed: _busy ? null : () => _handleConvertPollToEvent(plan),
-                icon: Icon(Icons.event_available_rounded, size: 14, color: accent),
-                label: Text(
-                  context.tr('groupPlanConvertToEvent'),
-                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: accent),
-                ),
+        SizedBox(
+          width: double.infinity,
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.how_to_vote_rounded, size: 13.5, color: subColor),
+                  const SizedBox(width: 5),
+                  Text(
+                    '${plan.totalVoters} ${context.tr('groupPlanVoters')}',
+                    style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: subColor),
+                  ),
+                ],
               ),
-            if (plan.creatorId == myUserId && plan.status == GroupPlanStatus.active) ...[
-              const SizedBox(width: 6),
-              InkWell(
-                onTap: () => GroupPlanService.instance.closePlan(plan.conversationId, plan.id),
-                borderRadius: BorderRadius.circular(6),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                  child: Text(
-                    context.tr('groupPlanCloseAction'),
-                    style: TextStyle(fontSize: 11.5, color: subColor, fontWeight: FontWeight.w600),
+              if (totalVotes > 0)
+                TextButton.icon(
+                  style: TextButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    backgroundColor: accent.withValues(alpha: 0.12),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                  ),
+                  onPressed: _busy ? null : () => _handleConvertPollToEvent(plan),
+                  icon: Icon(Icons.event_available_rounded, size: 14, color: accent),
+                  label: Text(
+                    context.tr('groupPlanConvertToEvent'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: accent),
                   ),
                 ),
-              ),
+              if (plan.creatorId == myUserId && plan.status == GroupPlanStatus.active)
+                InkWell(
+                  onTap: () => GroupPlanService.instance.closePlan(plan.conversationId, plan.id),
+                  borderRadius: BorderRadius.circular(6),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                    child: Text(
+                      context.tr('groupPlanCloseAction'),
+                      style: TextStyle(fontSize: 11.5, color: subColor, fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                ),
             ],
-          ],
+          ),
         ),
       ],
     );
@@ -769,6 +784,8 @@ class _GroupPlanCardState extends State<GroupPlanCard> {
               children: [
                 Text(
                   label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 11.5,
                     fontWeight: FontWeight.w700,
@@ -910,32 +927,38 @@ class _GroupPlanCardState extends State<GroupPlanCard> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(
-                    _formatRupiah(total),
-                    style: TextStyle(
-                      fontSize: 19,
-                      fontWeight: FontWeight.w800,
-                      color: accent,
-                      letterSpacing: -0.3,
+              SizedBox(
+                width: double.infinity,
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      _formatRupiah(total),
+                      style: TextStyle(
+                        fontSize: 19,
+                        fontWeight: FontWeight.w800,
+                        color: accent,
+                        letterSpacing: -0.3,
+                      ),
                     ),
-                  ),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                    decoration: BoxDecoration(
-                      color: widget.isDark
-                          ? Colors.black.withValues(alpha: 0.28)
-                          : Colors.white.withValues(alpha: 0.85),
-                      borderRadius: BorderRadius.circular(999),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: widget.isDark
+                            ? Colors.black.withValues(alpha: 0.28)
+                            : Colors.white.withValues(alpha: 0.85),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        '$confirmed/$totalParts ${context.tr('groupPlanPaidProgress')}',
+                        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: titleColor),
+                      ),
                     ),
-                    child: Text(
-                      '$confirmed/$totalParts ${context.tr('groupPlanPaidProgress')}',
-                      style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: titleColor),
-                    ),
-                  ),
-                ],
+                  ],
+                ),
               ),
               const SizedBox(height: 8),
               ClipRRect(
