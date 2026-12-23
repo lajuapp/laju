@@ -198,10 +198,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   void _checkBatteryOptimization() {
-    if (!Platform.isAndroid) return;
+    if (!Platform.isAndroid && !Platform.isIOS) return;
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       try {
-        // Request Android 13+ POST_NOTIFICATIONS permission first so message/call banners show reliably
+        // Request notification permission on Android 13+ and iOS (APNs registration)
         final hasNotifPerm = await PushNotificationService.instance.hasNotificationPermission();
         if (!hasNotifPerm && mounted) {
           await PushNotificationService.instance.requestNotificationPermission();
@@ -210,6 +210,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         debugPrint('[HomeScreen] _checkNotificationPermission error: $e');
       }
 
+      if (!Platform.isAndroid) return;
       try {
         final isIgnored = await PushNotificationService.instance.isIgnoringBatteryOptimizations();
         if (!isIgnored && mounted) {

@@ -90,11 +90,13 @@ class AddStatusSheet extends StatefulWidget {
           _showVideoDurationExceededDialog(context, (media.durationMs / 1000).round());
           return;
         }
+        final resolvedVideoPath = await DeviceMediaService.resolveRecentMediaPath(media);
+        if (!context.mounted) return;
         final result = await Navigator.push<StatusStoryItem>(
           context,
           MaterialPageRoute(
             builder: (_) => VideoStatusComposerScreen(
-              videoPath: media.path,
+              videoPath: resolvedVideoPath,
               durationMs: media.durationMs,
             ),
           ),
@@ -107,10 +109,12 @@ class AddStatusSheet extends StatefulWidget {
           }
         }
       } else {
+        final resolvedPhotoPath = await DeviceMediaService.resolveRecentMediaPath(media);
+        if (!context.mounted) return;
         final result = await Navigator.push<StatusStoryItem>(
           context,
           MaterialPageRoute(
-            builder: (_) => CameraStatusScreen(initialPhotoPath: media.path),
+            builder: (_) => CameraStatusScreen(initialPhotoPath: resolvedPhotoPath),
           ),
         );
         if (result != null && context.mounted) {
@@ -119,7 +123,7 @@ class AddStatusSheet extends StatefulWidget {
           } else {
             final posted = await StatusService.instance.postStatus(
               type: 'IMAGE',
-              content: result.imageAsset ?? media.path,
+              content: result.imageAsset ?? resolvedPhotoPath,
               caption: result.text.isNotEmpty ? result.text : null,
               backgroundColor: result.backgroundColor,
             );

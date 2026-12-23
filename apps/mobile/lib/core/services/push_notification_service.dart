@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -20,6 +21,8 @@ class PushNotificationService {
 
   String _pushToken = '';
   String _pushEndpoint = 'gotify';
+  String _iosApnsToken = '';
+  String _iosVoipToken = '';
   String _gotifyServerUrl = '';
   String _gotifyAppToken = '';
   bool _isPushEnabled = true;
@@ -89,14 +92,70 @@ class PushNotificationService {
     }
   }
 
+  /// Called by native iOS bridge when Apple APNs alert or PushKit VoIP tokens are issued/refreshed.
+  Future<void> handleNativeIosPushTokens({String? apnsToken, String? voipToken}) async {
+    if (kIsWeb || !Platform.isIOS) return;
+    bool changed = false;
+    final cleanApns = (apnsToken ?? '').trim();
+    final cleanVoip = (voipToken ?? '').trim();
+    if (cleanApns.isNotEmpty && cleanApns != _iosApnsToken) {
+      _iosApnsToken = cleanApns;
+      changed = true;
+    }
+    if (cleanVoip.isNotEmpty && cleanVoip != _iosVoipToken) {
+      _iosVoipToken = cleanVoip;
+      changed = true;
+    }
+    if (changed && ApiClient.instance.authToken != null) {
+      await syncPushTokenToBackend();
+    }
+  }
+
   Future<bool> syncPushTokenToBackend() async {
     try {
       final deviceUuid = await AuthController.instance.getOrCreateLocalDeviceUuid();
+      final authToken = ApiClient.instance.authToken;
+
+      if (!kIsWeb && Platform.isIOS) {
+        // Fetch latest Apple APNs & PushKit VoIP tokens from native iOS bridge
+        try {
+          final tokens = await _systemNotifChannel.invokeMapMethod<String, dynamic>('getApnsTokens');
+          final apns = (tokens?['apnsToken'] as String?)?.trim() ?? '';
+          final voip = (tokens?['voipToken'] as String?)?.trim() ?? '';
+          if (apns.isNotEmpty) _iosApnsToken = apns;
+          if (voip.isNotEmpty) _iosVoipToken = voip;
+        } catch (_) {}
+
+        bool anySuccess = false;
+        if (_iosApnsToken.isNotEmpty) {
+          final resp = await ApiClient.instance.post(
+            ApiEndpoints.devicePushToken,
+            body: {
+              'deviceUuid': deviceUuid,
+              'pushToken': 'apns_$_iosApnsToken',
+              'endpoint': 'apns',
+            },
+          );
+          anySuccess = anySuccess || resp.isSuccess;
+        }
+        if (_iosVoipToken.isNotEmpty) {
+          final resp = await ApiClient.instance.post(
+            ApiEndpoints.devicePushToken,
+            body: {
+              'deviceUuid': deviceUuid,
+              'pushToken': 'apns_voip_$_iosVoipToken',
+              'endpoint': 'apns_voip',
+            },
+          );
+          anySuccess = anySuccess || resp.isSuccess;
+        }
+        if (anySuccess) return true;
+      }
+
       final tokenToRegister = _gotifyAppToken.isNotEmpty ? _gotifyAppToken : _pushToken;
 
-      // Start Android native background push service
-      final authToken = ApiClient.instance.authToken;
-      if (authToken != null) {
+      // Start Android native background push service (iOS uses APNs + PushKit natively)
+      if (authToken != null && !kIsWeb && Platform.isAndroid) {
         _systemNotifChannel.invokeMethod('startBackgroundService', {
           'baseUrl': EnvConfig.instance.apiBaseUrl,
           'token': authToken,

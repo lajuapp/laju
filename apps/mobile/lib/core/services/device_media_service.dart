@@ -161,6 +161,20 @@ class DeviceMediaService {
     }
   }
 
+  /// Resolves a full-resolution file path for a recent media asset (on iOS, exports the
+  /// original photo/video from PHAsset on demand; on Android returns [media.path] directly).
+  static Future<String> resolveRecentMediaPath(DeviceRecentMedia media) async {
+    if (Platform.isIOS && media.id.isNotEmpty) {
+      try {
+        final resolved = await _channel.invokeMethod<String>('resolveMediaAsset', {'id': media.id});
+        if (resolved != null && resolved.isNotEmpty && File(resolved).existsSync()) {
+          return resolved;
+        }
+      } catch (_) {}
+    }
+    return media.path;
+  }
+
   /// Copies an image file into the application's permanent internal storage directory.
   /// This ensures profile pictures survive app restart and cache cleanups.
   static Future<String> savePermanentAvatar(String sourcePath) async {

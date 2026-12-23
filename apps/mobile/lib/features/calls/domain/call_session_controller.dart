@@ -1165,6 +1165,14 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
           return true;
         }
         return false;
+      } else if (call.method == 'onPushTokenUpdated') {
+        final args = call.arguments as Map?;
+        if (args != null) {
+          PushNotificationService.instance.handleNativeIosPushTokens(
+            apnsToken: args['apnsToken']?.toString(),
+            voipToken: args['voipToken']?.toString(),
+          );
+        }
       }
     });
   }
@@ -1557,6 +1565,18 @@ class CallSessionController extends ChangeNotifier with WidgetsBindingObserver {
           return;
         }
         _cancelRingingTimeoutTimer();
+        if (payload['isGroup'] == true) {
+          await answerIncomingGroupCall(
+            callId,
+            groupName: (payload['groupName'] as String?)?.isNotEmpty == true
+                ? payload['groupName'] as String
+                : callerName,
+            conversationId: payload['conversationId'] as String?,
+            isVideo: isVideo,
+            callerName: callerName,
+          );
+          return;
+        }
         await answerIncomingCall(
           callId,
           callerName: callerName,

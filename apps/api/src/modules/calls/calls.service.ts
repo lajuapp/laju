@@ -327,7 +327,14 @@ export class CallsService implements OnModuleInit, OnModuleDestroy {
             title: `Panggilan Masuk dari ${caller?.username || 'Kontak'}`,
             message: isVideo ? 'Panggilan Video Masuk' : 'Panggilan Suara Masuk',
             conversationId: conv.id,
-            priority: 8
+            priority: 8,
+            callData: {
+              callId: call.id,
+              callerName: caller?.username || 'Kontak',
+              isVideo: !!isVideo,
+              isGroup: false,
+              conversationId: conv.id,
+            }
           }).catch(() => {});
         }
       }
@@ -378,7 +385,8 @@ export class CallsService implements OnModuleInit, OnModuleDestroy {
                 include: {
                   devices: {
                     where: { status: 'ACTIVE' },
-                    orderBy: { lastSeenAt: 'desc' }
+                    orderBy: { lastSeenAt: 'desc' },
+                    include: { pushDevices: true }
                   }
                 }
               }
@@ -415,7 +423,8 @@ export class CallsService implements OnModuleInit, OnModuleDestroy {
         include: {
           devices: {
             where: { status: 'ACTIVE' },
-            orderBy: { lastSeenAt: 'desc' }
+            orderBy: { lastSeenAt: 'desc' },
+            include: { pushDevices: true }
           }
         }
       });
@@ -513,14 +522,33 @@ export class CallsService implements OnModuleInit, OnModuleDestroy {
         ]);
 
         if (this.gotifyService) {
-          const pushToken = member.user.devices[0]?.pushToken;
-          this.gotifyService.sendPushNotification({
-            targetToken: pushToken || undefined,
-            title: `${groupName}: Panggilan Masuk dari ${caller?.username || 'Kontak'}`,
-            message: isVideo ? 'Panggilan Video Grup Masuk' : 'Panggilan Suara Grup Masuk',
-            conversationId: call.id,
-            priority: 8
-          }).catch(() => {});
+          const memberTokens = new Set<string>();
+          for (const d of (member.user.devices || []) as any[]) {
+            if (d.pushToken) memberTokens.add(d.pushToken);
+            if (Array.isArray(d.pushDevices)) {
+              for (const pd of d.pushDevices) {
+                if (pd.clientToken) memberTokens.add(pd.clientToken);
+              }
+            }
+          }
+          const tokensToSend = memberTokens.size > 0 ? Array.from(memberTokens) : [undefined];
+          for (const tok of tokensToSend) {
+            this.gotifyService.sendPushNotification({
+              targetToken: tok,
+              title: `${groupName}: Panggilan Masuk dari ${caller?.username || 'Kontak'}`,
+              message: isVideo ? 'Panggilan Video Grup Masuk' : 'Panggilan Suara Grup Masuk',
+              conversationId: call.id,
+              priority: 8,
+              callData: {
+                callId: call.id,
+                callerName: `${groupName} (${caller?.username || 'Kontak'})`,
+                isVideo: !!isVideo,
+                isGroup: true,
+                groupName,
+                conversationId: effectiveConvId || call.id,
+              }
+            }).catch(() => {});
+          }
         }
       }
 
@@ -557,7 +585,7 @@ export class CallsService implements OnModuleInit, OnModuleDestroy {
         ]
       },
       include: {
-        devices: { where: { status: 'ACTIVE' }, orderBy: { lastSeenAt: 'desc' } }
+        devices: { where: { status: 'ACTIVE' }, orderBy: { lastSeenAt: 'desc' }, include: { pushDevices: true } }
       }
     });
     if (!target) {
@@ -611,14 +639,33 @@ export class CallsService implements OnModuleInit, OnModuleDestroy {
     ]);
 
     if (this.gotifyService) {
-      const pushToken = target.devices[0]?.pushToken;
-      this.gotifyService.sendPushNotification({
-        targetToken: pushToken || undefined,
-        title: `${meta.groupName || 'Panggilan Grup'}: Undangan dari ${inviter?.username || 'Kontak'}`,
-        message: meta.isVideo ? 'Panggilan Video Grup Masuk' : 'Panggilan Suara Grup Masuk',
-        conversationId: callId,
-        priority: 8
-      }).catch(() => {});
+      const targetTokens = new Set<string>();
+      for (const d of (target.devices || []) as any[]) {
+        if (d.pushToken) targetTokens.add(d.pushToken);
+        if (Array.isArray(d.pushDevices)) {
+          for (const pd of d.pushDevices) {
+            if (pd.clientToken) targetTokens.add(pd.clientToken);
+          }
+        }
+      }
+      const tokensToSend = targetTokens.size > 0 ? Array.from(targetTokens) : [undefined];
+      for (const tok of tokensToSend) {
+        this.gotifyService.sendPushNotification({
+          targetToken: tok,
+          title: `${meta.groupName || 'Panggilan Grup'}: Undangan dari ${inviter?.username || 'Kontak'}`,
+          message: meta.isVideo ? 'Panggilan Video Grup Masuk' : 'Panggilan Suara Grup Masuk',
+          conversationId: callId,
+          priority: 8,
+          callData: {
+            callId,
+            callerName: `${meta.groupName || 'Panggilan Grup'} (${inviter?.username || 'Kontak'})`,
+            isVideo: !!meta.isVideo,
+            isGroup: true,
+            groupName: meta.groupName || 'Panggilan Grup',
+            conversationId: meta.conversationId || callId,
+          }
+        }).catch(() => {});
+      }
     }
 
     return {

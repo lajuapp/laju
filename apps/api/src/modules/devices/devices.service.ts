@@ -632,10 +632,13 @@ export class DevicesService {
 
     const endpoint = dto.endpoint || 'fcm';
 
-    await this.prisma.device.update({
-      where: { id: device.id },
-      data: { pushToken: dto.pushToken }
-    });
+    // Preserve primary alert token on Device.pushToken when registering secondary apns_voip token
+    if (endpoint !== 'apns_voip') {
+      await this.prisma.device.update({
+        where: { id: device.id },
+        data: { pushToken: dto.pushToken }
+      });
+    }
 
     await this.prisma.pushDevice.upsert({
       where: {

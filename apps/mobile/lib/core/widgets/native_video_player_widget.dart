@@ -312,26 +312,37 @@ class _NativeVideoPlayerWidgetState extends State<NativeVideoPlayerWidget> {
 
   @override
   Widget build(BuildContext context) {
-    if (!kIsWeb && Platform.isAndroid) {
+    if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
+      final creationParams = {
+        'url': _resolvedSourcePath,
+        'autoPlay': widget.autoPlay,
+        'loop': widget.loop,
+        'muted': widget.muted,
+        'token': ApiClient.instance.authToken,
+      };
       return Stack(
         fit: StackFit.expand,
         children: [
           if (_resolvedSourcePath != null)
-            AndroidView(
-              key: ValueKey('android_video_${_resolvedSourcePath!}'),
-              viewType: 'com.laju/native_video_view',
-              layoutDirection: TextDirection.ltr,
-              creationParams: {
-                'url': _resolvedSourcePath,
-                'autoPlay': widget.autoPlay,
-                'loop': widget.loop,
-                'muted': widget.muted,
-                'token': ApiClient.instance.authToken,
-              },
-              creationParamsCodec: const StandardMessageCodec(),
-              onPlatformViewCreated: _onPlatformViewCreated,
-              gestureRecognizers: const <Factory<OneSequenceGestureRecognizer>>{},
-            ),
+            Platform.isIOS
+                ? UiKitView(
+                    key: ValueKey('ios_video_${_resolvedSourcePath!}'),
+                    viewType: 'com.laju/native_video_view',
+                    layoutDirection: TextDirection.ltr,
+                    creationParams: creationParams,
+                    creationParamsCodec: const StandardMessageCodec(),
+                    onPlatformViewCreated: _onPlatformViewCreated,
+                    gestureRecognizers: const <Factory<OneSequenceGestureRecognizer>>{},
+                  )
+                : AndroidView(
+                    key: ValueKey('android_video_${_resolvedSourcePath!}'),
+                    viewType: 'com.laju/native_video_view',
+                    layoutDirection: TextDirection.ltr,
+                    creationParams: creationParams,
+                    creationParamsCodec: const StandardMessageCodec(),
+                    onPlatformViewCreated: _onPlatformViewCreated,
+                    gestureRecognizers: const <Factory<OneSequenceGestureRecognizer>>{},
+                  ),
           if ((!_isPrepared || _isResolving) && !_hasError)
             Container(
               color: Colors.black,

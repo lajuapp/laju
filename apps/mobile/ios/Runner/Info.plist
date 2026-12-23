@@ -4,6 +4,8 @@
 <dict>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
+	<key>CFBundleAllowMixedLocalizations</key>
+	<true/>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
@@ -24,6 +26,30 @@
 	<string>????</string>
 	<key>CFBundleVersion</key>
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>com.laju.mobile</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>laju</string>
+			</array>
+		</dict>
+	</array>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>https</string>
+		<string>http</string>
+		<string>tel</string>
+		<string>mailto</string>
+		<string>maps</string>
+		<string>comgooglemaps</string>
+	</array>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>
@@ -49,6 +75,13 @@
 	</dict>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+		<string>voip</string>
+		<string>remote-notification</string>
+		<string>fetch</string>
+	</array>
 	<key>UILaunchStoryboardName</key>
 	<string>LaunchScreen</string>
 	<key>UIMainStoryboardFile</key>
@@ -71,8 +104,16 @@
 	<key>NSMicrophoneUsageDescription</key>
 	<string>LAJU memerlukan izin mikrofon untuk panggilan suara dan video serta pengiriman rekaman suara.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>LAJU memerlukan akses galeri foto untuk mengirim gambar dan dokumen dalam percakapan.</string>
+	<string>LAJU memerlukan akses galeri foto untuk mengirim gambar dan video dalam percakapan.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>LAJU memerlukan izin menyimpan foto dan kode QR ke galeri foto Anda.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>LAJU memerlukan izin lokasi hanya saat Anda secara sukarela membagikan lokasi dalam percakapan.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>LAJU menggunakan Face ID untuk membuka kunci aplikasi dan melindungi percakapan pribadi Anda.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>LAJU memerlukan akses kontak hanya saat Anda memilih kontak secara manual untuk dibagikan di chat.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>LAJU menggunakan jaringan lokal untuk mempercepat koneksi panggilan suara dan video peer-to-peer (WebRTC) saat berada di Wi-Fi yang sama.</string>
 </dict>
 </plist>

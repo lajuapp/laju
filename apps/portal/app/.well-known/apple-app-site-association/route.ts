@@ -1,8 +1,8 @@
 import { NextResponse } from 'next/server';
 
 export async function GET() {
-  const teamId = process.env.APPLE_TEAM_ID || 'ABCDE12345';
-  const bundleId = process.env.APPLE_BUNDLE_ID || 'com.laju.lajuMobile';
+  const teamId = process.env.APPLE_TEAM_ID || process.env.APNS_TEAM_ID || 'ABCDE12345';
+  const bundleId = process.env.APPLE_BUNDLE_ID || process.env.APNS_BUNDLE_ID || 'com.laju.mobile';
 
   const data = {
     applinks: {
@@ -10,7 +10,15 @@ export async function GET() {
       details: [
         {
           appID: `${teamId}.${bundleId}`,
-          paths: ['/join/*', '/u/*', '/call/*'],
+          appIDs: [`${teamId}.${bundleId}`],
+          paths: ['/join/*', '/u/*', '/contact', '/contact/*', '/call/*'],
+          components: [
+            { '/': '/join/*' },
+            { '/': '/u/*' },
+            { '/': '/contact' },
+            { '/': '/contact/*' },
+            { '/': '/call/*' },
+          ],
         },
       ],
     },

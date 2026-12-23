@@ -507,9 +507,9 @@ class AuthController extends ChangeNotifier {
         return stored;
       }
 
-      // First time: try to derive UUID from hardware device ID (Android)
+      // First time: try to derive UUID from hardware/vendor device ID (Android & iOS)
       String uuid = '';
-      if (Platform.isAndroid) {
+      if (Platform.isAndroid || Platform.isIOS) {
         try {
           final res = await _deviceChannel.invokeMethod<String>('getHardwareDeviceId');
           if (res != null && res.trim().isNotEmpty) {
@@ -1073,15 +1073,16 @@ class AuthController extends ChangeNotifier {
         return _cachedDeviceModel;
       }
 
-      if (Platform.isAndroid) {
+      if (Platform.isAndroid || Platform.isIOS) {
         final String? model = await _deviceChannel.invokeMethod<String>('getDeviceModelName');
         if (model != null && model.trim().isNotEmpty && model.trim() != 'Android Device') {
           _cachedDeviceModel = model.trim();
           return _cachedDeviceModel;
         }
-      } else if (Platform.isIOS) {
-        _cachedDeviceModel = 'Apple iPhone';
-        return _cachedDeviceModel;
+        if (Platform.isIOS) {
+          _cachedDeviceModel = 'Apple iPhone';
+          return _cachedDeviceModel;
+        }
       } else if (Platform.isMacOS) {
         _cachedDeviceModel = 'Apple Mac';
         return _cachedDeviceModel;
