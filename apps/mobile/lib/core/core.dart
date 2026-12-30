@@ -2,6 +2,7 @@ export 'theme/app_colors.dart';
 export 'theme/app_typography.dart';
 export 'theme/app_dimensions.dart';
 export 'theme/app_theme.dart';
+export 'theme/laju_page_transitions.dart';
 export 'theme/theme_controller.dart';
 export 'theme/chat_appearance_controller.dart';
 

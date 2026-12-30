@@ -1,4 +1,3 @@
-import 'dart:ui' as ui;
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
@@ -34,8 +33,13 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   int _currentBottomNavIndex = 0;
+  final Set<int> _mountedTabs = {};
+  late final AnimationController _tabAnimController;
+  int _tabSlideDirection = 1;
+  static final DateFormat _callTimeFmt = DateFormat('HH:mm');
+  static final DateFormat _callDateTimeFmt = DateFormat('d MMM, HH:mm');
   String _selectedFilter = 'All';
   bool _isSearchExpanded = false;
   final TextEditingController _searchController = TextEditingController();
@@ -60,11 +64,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     AppLockController.instance.addListener(_onAppLockStateChanged);
     _initNotificationChannelListener();
     _currentBottomNavIndex = HomeScreen.activeTabNotifier.value;
+    _mountedTabs.add(_currentBottomNavIndex);
+    _tabAnimController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 160),
+      value: 1.0,
+    );
     HomeScreen.activeTabNotifier.addListener(_onTabChanged);
     ConversationService.instance.conversationsNotifier.addListener(_onConversationsSync);
     CallSessionController.instance.addListener(_onCallSessionChanged);
     _loadConversations();
-    _loadCallLogs();
+    if (_currentBottomNavIndex == 2) {
+      _loadCallLogs();
+    }
     _startConversationsSyncTimer();
     _checkBatteryOptimization();
     _checkDeepLinkPayload();
@@ -413,14 +425,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   void _onTabChanged() {
-    if (mounted && _currentBottomNavIndex != HomeScreen.activeTabNotifier.value) {
+    final nextIdx = HomeScreen.activeTabNotifier.value;
+    if (mounted && _currentBottomNavIndex != nextIdx) {
+      final prevIdx = _currentBottomNavIndex;
       setState(() {
-        _currentBottomNavIndex = HomeScreen.activeTabNotifier.value;
+        _tabSlideDirection = nextIdx >= prevIdx ? 1 : -1;
+        _currentBottomNavIndex = nextIdx;
+        _mountedTabs.add(nextIdx);
         if (_currentBottomNavIndex != 2 && _isSearchingCalls) {
           _isSearchingCalls = false;
           _callSearchController.clear();
         }
       });
+      _tabAnimController.forward(from: 0.0);
       if (_currentBottomNavIndex == 2) {
         _loadCallLogs();
       }
@@ -438,6 +455,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
     CallSessionController.instance.removeListener(_onCallSessionChanged);
     HomeScreen.activeTabNotifier.removeListener(_onTabChanged);
+    _tabAnimController.dispose();
     _searchController.dispose();
     _callSearchController.dispose();
     super.dispose();
@@ -1008,8 +1026,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       );
     }
     ConversationService.instance.markConversationAsRead(conv.id);
-    _loadConversations();
-    _loadCallLogs();
+    // Sync from local cache immediately; remote WS already keeps conversationsNotifier fresh
+    final cached = await ConversationService.instance.getConversationsFromCache();
+    if (mounted && cached.isNotEmpty && !ConversationModel.areListsEqual(_conversations, cached)) {
+      setState(() {
+        _conversations = cached;
+      });
+    }
   }
 
   @override
@@ -1200,115 +1223,137 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 ),
               ],
             ),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(32),
-              child: BackdropFilter(
-                filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: isDark
-                        ? [
-                            const Color(0xFF1E293B).withValues(alpha: 0.78),
-                            const Color(0xFF0F172A).withValues(alpha: 0.88),
-                          ]
-                        : [
-                            Colors.white.withValues(alpha: 0.90),
-                            Colors.white.withValues(alpha: 0.75),
-                          ],
-                  ),
-                  borderRadius: BorderRadius.circular(32),
-                  border: Border.all(
-                    color: isDark
-                        ? Colors.white.withValues(alpha: 0.12)
-                        : Colors.white.withValues(alpha: 0.55),
-                    width: 1.2,
-                  ),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: isDark
+                      ? [
+                          const Color(0xFF1E293B).withValues(alpha: 0.96),
+                          const Color(0xFF0F172A).withValues(alpha: 0.98),
+                        ]
+                      : [
+                          Colors.white.withValues(alpha: 0.98),
+                          const Color(0xFFF8FAFC).withValues(alpha: 0.96),
+                        ],
                 ),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceAround,
-                  children: List.generate(navItems.length, (idx) {
-                    final item = navItems[idx];
-                    final isSelected = _currentBottomNavIndex == idx;
-                    return GestureDetector(
-                      onTap: () {
-                        HapticFeedback.selectionClick();
-                        HomeScreen.activeTabNotifier.value = idx;
-                        if (idx == 2) {
-                          _loadCallLogs();
-                        }
-                      },
-                      behavior: HitTestBehavior.opaque,
-                      child: AnimatedContainer(
-                        duration: const Duration(milliseconds: 250),
-                        curve: Curves.easeOutCubic,
-                        padding: EdgeInsets.symmetric(
-                          horizontal: isSelected ? 16 : 12,
-                          vertical: 8,
-                        ),
-                        decoration: BoxDecoration(
-                          color: isSelected
-                              ? AppColors.primary.withValues(alpha: isDark ? 0.22 : 0.15)
-                              : Colors.transparent,
-                          borderRadius: BorderRadius.circular(20),
-                          border: isSelected
-                              ? Border.all(
-                                  color: AppColors.primary.withValues(alpha: 0.4),
-                                  width: 1,
-                                )
-                              : null,
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              isSelected
-                                  ? (item['activeIcon'] as IconData)
-                                  : (item['icon'] as IconData),
-                              size: 21,
-                              color: isSelected
-                                  ? AppColors.primary
-                                  : (isDark ? Colors.white60 : const Color(0xFF64748B)),
-                            ),
-                            if (isSelected) ...[
-                              const SizedBox(width: 8),
-                              Text(
-                                item['label'] as String,
-                                style: const TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w700,
-                                  color: AppColors.primary,
-                                  letterSpacing: 0.2,
-                                ),
-                              ),
-                            ],
-                          ],
-                        ),
+                borderRadius: BorderRadius.circular(32),
+                border: Border.all(
+                  color: isDark
+                      ? Colors.white.withValues(alpha: 0.12)
+                      : const Color(0xFFE2E8F0).withValues(alpha: 0.9),
+                  width: 1.0,
+                ),
+              ),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceAround,
+                children: List.generate(navItems.length, (idx) {
+                  final item = navItems[idx];
+                  final isSelected = _currentBottomNavIndex == idx;
+                  return GestureDetector(
+                    onTap: () {
+                      HapticFeedback.selectionClick();
+                      HomeScreen.activeTabNotifier.value = idx;
+                    },
+                    behavior: HitTestBehavior.opaque,
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 180),
+                      curve: Curves.easeOutCubic,
+                      padding: EdgeInsets.symmetric(
+                        horizontal: isSelected ? 16 : 12,
+                        vertical: 8,
                       ),
-                    );
-                  }),
-                ),
+                      decoration: BoxDecoration(
+                        color: isSelected
+                            ? AppColors.primary.withValues(alpha: isDark ? 0.22 : 0.15)
+                            : Colors.transparent,
+                        borderRadius: BorderRadius.circular(20),
+                        border: isSelected
+                            ? Border.all(
+                                color: AppColors.primary.withValues(alpha: 0.4),
+                                width: 1,
+                              )
+                            : null,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            isSelected
+                                ? (item['activeIcon'] as IconData)
+                                : (item['icon'] as IconData),
+                            size: 21,
+                            color: isSelected
+                                ? AppColors.primary
+                                : (isDark ? Colors.white60 : const Color(0xFF64748B)),
+                          ),
+                          if (isSelected) ...[
+                            const SizedBox(width: 8),
+                            Text(
+                              item['label'] as String,
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w700,
+                                color: AppColors.primary,
+                                letterSpacing: 0.2,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  );
+                }),
               ),
             ),
           ),
         ),
       ),
-    ),
     );
   }
 
   Widget _buildBody() {
-    return IndexedStack(
+    final stack = IndexedStack(
       index: _currentBottomNavIndex,
       children: [
-        _buildChatsTab(),
-        StatusScreen(key: StatusScreen.statusKey),
-        _buildCallsTab(),
-        const SettingsScreen(),
+        TickerMode(
+          enabled: _currentBottomNavIndex == 0,
+          child: _mountedTabs.contains(0) ? _buildChatsTab() : const SizedBox.shrink(),
+        ),
+        TickerMode(
+          enabled: _currentBottomNavIndex == 1,
+          child: _mountedTabs.contains(1) ? StatusScreen(key: StatusScreen.statusKey) : const SizedBox.shrink(),
+        ),
+        TickerMode(
+          enabled: _currentBottomNavIndex == 2,
+          child: _mountedTabs.contains(2) ? _buildCallsTab() : const SizedBox.shrink(),
+        ),
+        TickerMode(
+          enabled: _currentBottomNavIndex == 3,
+          child: _mountedTabs.contains(3) ? const SettingsScreen() : const SizedBox.shrink(),
+        ),
       ],
+    );
+
+    return AnimatedBuilder(
+      animation: _tabAnimController,
+      child: stack,
+      builder: (context, child) {
+        if (!_tabAnimController.isAnimating || _tabAnimController.value >= 0.999) {
+          return child!;
+        }
+        final t = Curves.easeOutCubic.transform(_tabAnimController.value);
+        final dx = (1.0 - t) * 14.0 * _tabSlideDirection;
+        return Transform.translate(
+          offset: Offset(dx, 0),
+          child: Opacity(
+            opacity: (0.75 + 0.25 * t).clamp(0.0, 1.0),
+            child: child,
+          ),
+        );
+      },
     );
   }
 
@@ -1421,7 +1466,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       }
     }
 
-    if (_filteredConversations.isEmpty) {
+    final filteredConversations = _filteredConversations;
+
+    if (filteredConversations.isEmpty) {
       return ListView(
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.only(bottom: 96),
@@ -1475,11 +1522,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       );
     }
 
-    final totalItemCount = headers.length + _filteredConversations.length;
+    final totalItemCount = headers.length + filteredConversations.length;
 
     return ListView.separated(
       physics: const AlwaysScrollableScrollPhysics(),
-      cacheExtent: 1000.0,
+      cacheExtent: 450.0,
       padding: const EdgeInsets.only(bottom: 96),
       itemCount: totalItemCount,
       separatorBuilder: (context, index) {
@@ -1498,7 +1545,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         if (index < headers.length) {
           return headers[index];
         }
-        final conv = _filteredConversations[index - headers.length];
+        final conv = filteredConversations[index - headers.length];
         return ConversationTile(
           key: ValueKey(conv.id),
           conversation: conv,
@@ -1669,11 +1716,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final callDate = DateTime(dt.year, dt.month, dt.day);
 
     if (callDate == today) {
-      return DateFormat('HH:mm').format(dt);
+      return _callTimeFmt.format(dt);
     } else if (callDate == today.subtract(const Duration(days: 1))) {
-      return 'Kemarin, ${DateFormat('HH:mm').format(dt)}';
+      return 'Kemarin, ${_callTimeFmt.format(dt)}';
     } else {
-      return DateFormat('d MMM, HH:mm').format(dt);
+      return _callDateTimeFmt.format(dt);
     }
   }
 
@@ -1953,7 +2000,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     ),
                   ),
                 )
-              else if (_isSearchingCalls && _callSearchController.text.trim().isNotEmpty && _filteredCallLogs.isEmpty)
+              else if (_isSearchingCalls && _callSearchController.text.trim().isNotEmpty && displayCalls.isEmpty)
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 48, horizontal: 24),
                   child: Center(
@@ -2004,7 +2051,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     children: [
                       Text(
                         _isSearchingCalls && _callSearchController.text.trim().isNotEmpty
-                            ? 'Hasil Pencarian (${_filteredCallLogs.length})'
+                            ? 'Hasil Pencarian (${displayCalls.length})'
                             : context.tr('recentCalls'),
                         style: TextStyle(
                           fontSize: 13,

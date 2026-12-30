@@ -47,7 +47,8 @@ class _AppUpdateGateState extends State<AppUpdateGate> with WidgetsBindingObserv
         ThemeModeController.instance,
         LocaleController.instance,
       ]),
-      builder: (context, _) {
+      child: widget.child,
+      builder: (context, appChild) {
         final shouldShow = _updateCtrl.shouldShowGate;
         final status = _updateCtrl.status;
         final isOptional = status == AppUpdateStatus.optionalUpdate;
@@ -55,7 +56,7 @@ class _AppUpdateGateState extends State<AppUpdateGate> with WidgetsBindingObserv
         return Stack(
           fit: StackFit.expand,
           children: [
-            widget.child,
+            appChild!,
             if (shouldShow)
               Positioned.fill(
                 child: PopScope(

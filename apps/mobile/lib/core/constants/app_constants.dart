@@ -1,7 +1,7 @@
 class AppConstants {
   static const String appName = 'LAJU';
-  static const String appVersion = '1.0.17';
-  static const int appBuildNumber = 19;
+  static const String appVersion = '1.0.18';
+  static const int appBuildNumber = 20;
   static const String appTagline = 'High-Assurance Secure Communications';
   static const String e2eeActiveText = 'E2EE ACTIVE';
   static const String encryptedPlaceholder = 'LAJU encrypted message...';

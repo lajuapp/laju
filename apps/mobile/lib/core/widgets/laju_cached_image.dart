@@ -51,52 +51,43 @@ class _LajuCachedImageState extends State<LajuCachedImage> with SingleTickerProv
   Uint8List? _memoryBytes;
   bool _isLoading = true;
   bool _hasError = false;
-  late AnimationController _fadeController;
-  late Animation<double> _fadeAnimation;
+  // Lazily allocated ONLY when an image finishes loading asynchronously (avoids
+  // allocating a Ticker + FadeTransition opacity layer for already-cached images)
+  AnimationController? _fadeController;
+  Animation<double>? _fadeAnimation;
+
+  void _triggerFadeIn() {
+    if (!mounted) return;
+    _fadeController ??= AnimationController(
+      vsync: this,
+      duration: widget.fadeDuration,
+    );
+    _fadeAnimation ??= CurvedAnimation(
+      parent: _fadeController!,
+      curve: Curves.easeOut,
+    );
+    _fadeController!.forward(from: 0);
+  }
 
   @override
   void initState() {
     super.initState();
-    _fadeController = AnimationController(
-      vsync: this,
-      duration: widget.fadeDuration,
-    );
-    _fadeAnimation = CurvedAnimation(
-      parent: _fadeController,
-      curve: Curves.easeOut,
-    );
 
     // Instant synchronous cache resolution before first frame render
     final raw = widget.imageUrlOrPath?.trim();
-    if (raw != null && raw.isNotEmpty && !raw.startsWith('data:image') && !raw.startsWith('assets/')) {
-      // Check local filesystem file first for zero-frame render
-      String checkPath = raw;
-      if (raw.startsWith('file://')) {
-        try {
-          checkPath = Uri.parse(raw).toFilePath();
-        } catch (_) {
-          checkPath = raw.replaceFirst('file://', '');
-        }
-      }
-      if (!raw.startsWith('http://') && !raw.startsWith('https://')) {
-        try {
-          final localSync = File(checkPath);
-          if (localSync.existsSync()) {
-            _cachedFile = localSync;
-            _isLoading = false;
-            _fadeController.value = 1.0;
-            return;
-          }
-        } catch (_) {}
-      }
-
-      final resolved = resolveMediaUrl(raw);
-      final syncFile = LajuMediaCacheManager.instance.getCachedFileIfPresentSync(resolved);
-      if (syncFile != null) {
-        _cachedFile = syncFile;
+    if (raw != null && raw.isNotEmpty) {
+      if (raw.startsWith('assets/')) {
         _isLoading = false;
-        _fadeController.value = 1.0;
         return;
+      }
+      if (!raw.startsWith('data:image')) {
+        final resolved = resolveMediaUrl(raw);
+        final syncFile = LajuMediaCacheManager.instance.getCachedFileIfPresentSync(resolved);
+        if (syncFile != null) {
+          _cachedFile = syncFile;
+          _isLoading = false;
+          return;
+        }
       }
     }
 
@@ -113,7 +104,7 @@ class _LajuCachedImageState extends State<LajuCachedImage> with SingleTickerProv
 
   @override
   void dispose() {
-    _fadeController.dispose();
+    _fadeController?.dispose();
     super.dispose();
   }
 
@@ -147,7 +138,6 @@ class _LajuCachedImageState extends State<LajuCachedImage> with SingleTickerProv
             _isLoading = false;
             _hasError = false;
           });
-          _fadeController.forward(from: 0);
         }
         return;
       } catch (_) {
@@ -163,12 +153,11 @@ class _LajuCachedImageState extends State<LajuCachedImage> with SingleTickerProv
           _isLoading = false;
           _hasError = false;
         });
-        _fadeController.forward(from: 0);
       }
       return;
     }
 
-    // 3. Local File System
+    // 3. Local File System (async exists() so UI thread is never blocked)
     String filePath = raw;
     if (raw.startsWith('file://')) {
       try {
@@ -181,14 +170,13 @@ class _LajuCachedImageState extends State<LajuCachedImage> with SingleTickerProv
     if (!raw.startsWith('http://') && !raw.startsWith('https://')) {
       try {
         final localFile = File(filePath);
-        if (localFile.existsSync()) {
+        if (await localFile.exists()) {
           if (mounted) {
             setState(() {
               _cachedFile = localFile;
               _isLoading = false;
               _hasError = false;
             });
-            _fadeController.forward(from: 0);
           }
           return;
         }
@@ -202,7 +190,7 @@ class _LajuCachedImageState extends State<LajuCachedImage> with SingleTickerProv
       return;
     }
 
-    // Check synchronous cache hit for zero-frame delay
+    // Check cache hit for instant display without animation overhead
     final existingFile = await LajuMediaCacheManager.instance.getCachedFileIfPresent(resolvedUrl);
     if (existingFile != null && mounted) {
       setState(() {
@@ -210,7 +198,6 @@ class _LajuCachedImageState extends State<LajuCachedImage> with SingleTickerProv
         _isLoading = false;
         _hasError = false;
       });
-      _fadeController.value = 1.0; // Instant display on cache hit
       return;
     }
 
@@ -229,13 +216,13 @@ class _LajuCachedImageState extends State<LajuCachedImage> with SingleTickerProv
 
     if (!mounted) return;
 
-    if (file != null && file.existsSync()) {
+    if (file != null && await file.exists()) {
       setState(() {
         _cachedFile = file;
         _isLoading = false;
         _hasError = false;
       });
-      _fadeController.forward(from: 0);
+      _triggerFadeIn();
     } else {
       setState(() {
         _isLoading = false;
@@ -298,15 +285,20 @@ class _LajuCachedImageState extends State<LajuCachedImage> with SingleTickerProv
       }
     }
 
+    Widget wrapFade(Widget image) {
+      final anim = _fadeAnimation;
+      if (anim == null) return image;
+      return FadeTransition(opacity: anim, child: image);
+    }
+
     Widget content;
     if (_hasError || raw.isEmpty) {
       content = _buildError(context);
     } else if (_isLoading) {
       content = _buildPlaceholder(context);
     } else if (_memoryBytes != null) {
-      content = FadeTransition(
-        opacity: _fadeAnimation,
-        child: Image.memory(
+      content = wrapFade(
+        Image.memory(
           _memoryBytes!,
           width: widget.width,
           height: widget.height,
@@ -314,13 +306,13 @@ class _LajuCachedImageState extends State<LajuCachedImage> with SingleTickerProv
           alignment: widget.alignment,
           cacheWidth: effCacheWidth,
           cacheHeight: effCacheHeight,
+          gaplessPlayback: true,
           errorBuilder: (_, __, ___) => _buildError(context),
         ),
       );
     } else if (raw.startsWith('assets/')) {
-      content = FadeTransition(
-        opacity: _fadeAnimation,
-        child: Image.asset(
+      content = wrapFade(
+        Image.asset(
           raw,
           width: widget.width,
           height: widget.height,
@@ -328,13 +320,13 @@ class _LajuCachedImageState extends State<LajuCachedImage> with SingleTickerProv
           alignment: widget.alignment,
           cacheWidth: effCacheWidth,
           cacheHeight: effCacheHeight,
+          gaplessPlayback: true,
           errorBuilder: (_, __, ___) => _buildError(context),
         ),
       );
     } else if (_cachedFile != null) {
-      content = FadeTransition(
-        opacity: _fadeAnimation,
-        child: Image.file(
+      content = wrapFade(
+        Image.file(
           _cachedFile!,
           width: widget.width,
           height: widget.height,
@@ -342,6 +334,7 @@ class _LajuCachedImageState extends State<LajuCachedImage> with SingleTickerProv
           alignment: widget.alignment,
           cacheWidth: effCacheWidth,
           cacheHeight: effCacheHeight,
+          gaplessPlayback: true,
           errorBuilder: (_, __, ___) => _buildError(context),
         ),
       );

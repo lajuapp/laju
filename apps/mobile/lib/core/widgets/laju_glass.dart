@@ -171,32 +171,14 @@ class LajuGlassCard extends StatelessWidget {
     final effectiveShadow = customShadow ??
         [
           BoxShadow(
-            color: Colors.black.withValues(alpha: isDark ? 0.20 : 0.04),
-            blurRadius: 16,
+            color: Colors.black.withValues(alpha: isDark ? 0.16 : 0.04),
+            blurRadius: 10,
             spreadRadius: 0,
-            offset: const Offset(0, 4),
+            offset: const Offset(0, 3),
           ),
         ];
 
     final innerRadius = borderRadius > borderWidth ? borderRadius - borderWidth : borderRadius;
-    final innerCard = Container(
-      decoration: BoxDecoration(
-        gradient: effectiveGradient,
-        borderRadius: BorderRadius.circular(borderRadius),
-        border: Border.all(
-          color: effectiveBorderColor,
-          width: borderWidth,
-        ),
-      ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(innerRadius),
-        clipBehavior: Clip.antiAlias,
-        child: Padding(
-          padding: padding ?? EdgeInsets.zero,
-          child: child,
-        ),
-      ),
-    );
 
     Widget content;
     if (enableBackdropBlur && blurSigma > 0) {
@@ -210,7 +192,20 @@ class LajuGlassCard extends StatelessWidget {
           borderRadius: BorderRadius.circular(borderRadius),
           child: BackdropFilter(
             filter: ui.ImageFilter.blur(sigmaX: blurSigma, sigmaY: blurSigma),
-            child: innerCard,
+            child: Container(
+              decoration: BoxDecoration(
+                gradient: effectiveGradient,
+                borderRadius: BorderRadius.circular(borderRadius),
+                border: Border.all(
+                  color: effectiveBorderColor,
+                  width: borderWidth,
+                ),
+              ),
+              child: Padding(
+                padding: padding ?? EdgeInsets.zero,
+                child: child,
+              ),
+            ),
           ),
         ),
       );
@@ -218,12 +213,20 @@ class LajuGlassCard extends StatelessWidget {
       content = Container(
         margin: margin,
         decoration: BoxDecoration(
+          gradient: effectiveGradient,
           borderRadius: BorderRadius.circular(borderRadius),
+          border: Border.all(
+            color: effectiveBorderColor,
+            width: borderWidth,
+          ),
           boxShadow: effectiveShadow,
         ),
         child: ClipRRect(
-          borderRadius: BorderRadius.circular(borderRadius),
-          child: innerCard,
+          borderRadius: BorderRadius.circular(innerRadius),
+          child: Padding(
+            padding: padding ?? EdgeInsets.zero,
+            child: child,
+          ),
         ),
       );
     }
@@ -272,37 +275,42 @@ class LajuGlassAppBar extends StatelessWidget implements PreferredSizeWidget {
     final isDark = ThemeModeController.instance.isDarkMode(context);
 
     return RepaintBoundary(
-      child: ClipRect(
-        child: BackdropFilter(
-          filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-          child: Container(
-            decoration: BoxDecoration(
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: isDark
+                ? [
+                    const Color(0xFF0F172A).withValues(alpha: 0.96),
+                    const Color(0xFF0F172A).withValues(alpha: 0.91),
+                  ]
+                : [
+                    Colors.white.withValues(alpha: 0.97),
+                    const Color(0xFFF8FAFC).withValues(alpha: 0.93),
+                  ],
+          ),
+          border: Border(
+            bottom: BorderSide(
               color: isDark
-                  ? const Color(0xFF0F172A).withValues(alpha: 0.75)
-                  : Colors.white.withValues(alpha: 0.82),
-              border: Border(
-                bottom: BorderSide(
-                  color: isDark
-                      ? Colors.white.withValues(alpha: 0.08)
-                      : const Color(0xFFE2E8F0).withValues(alpha: 0.8),
-                  width: 1,
-                ),
-              ),
+                  ? Colors.white.withValues(alpha: 0.08)
+                  : const Color(0xFFE2E8F0).withValues(alpha: 0.85),
+              width: 0.8,
             ),
-            child: AppBar(
-              title: title,
-              leading: leading,
-              actions: actions,
-              bottom: bottom,
-              centerTitle: centerTitle,
-              titleSpacing: titleSpacing,
-              backgroundColor: Colors.transparent,
-              elevation: 0,
-              surfaceTintColor: Colors.transparent,
-              iconTheme: IconThemeData(
-                color: isDark ? Colors.white : const Color(0xFF111827),
-              ),
-            ),
+          ),
+        ),
+        child: AppBar(
+          title: title,
+          leading: leading,
+          actions: actions,
+          bottom: bottom,
+          centerTitle: centerTitle,
+          titleSpacing: titleSpacing,
+          backgroundColor: Colors.transparent,
+          elevation: 0,
+          surfaceTintColor: Colors.transparent,
+          iconTheme: IconThemeData(
+            color: isDark ? Colors.white : const Color(0xFF111827),
           ),
         ),
       ),

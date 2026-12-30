@@ -46,6 +46,8 @@ class ChatBubble extends StatelessWidget {
   });
 
   static const List<String> kQuickReactions = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
+  static final DateFormat _timeFmt = DateFormat('HH:mm');
+  static final DateFormat _fullDateTimeFmt = DateFormat('dd MMMM yyyy, HH:mm');
 
   // Bounded LRU in-memory caches to prevent base64 re-decoding while capping Dart heap RAM
   static const int _maxBase64CacheEntries = 48;
@@ -501,7 +503,7 @@ class ChatBubble extends StatelessWidget {
 
     final isOut = message.isOutgoing;
     final isDark = ThemeModeController.instance.isDarkMode(context);
-    final timeStr = DateFormat('HH:mm').format(message.timestamp.toLocal());
+    final timeStr = _timeFmt.format(message.timestamp.toLocal());
 
     if (message.contentType == MessageContentType.callLog ||
         message.content.contains('"type":"call_log"') ||
@@ -1779,7 +1781,7 @@ class ChatBubble extends StatelessWidget {
                   title: isOut
                       ? 'Anda'
                       : (message.senderName.isNotEmpty ? message.senderName : 'Foto'),
-                  subtitle: DateFormat('dd MMMM yyyy, HH:mm').format(message.timestamp.toLocal()),
+                  subtitle: _fullDateTimeFmt.format(message.timestamp.toLocal()),
                 );
               }
             },
@@ -2893,7 +2895,7 @@ class ChatBubble extends StatelessWidget {
               title: message.isOutgoing
                   ? 'Anda'
                   : (message.senderName.isNotEmpty ? message.senderName : 'Foto'),
-              subtitle: DateFormat('dd MMMM yyyy, HH:mm').format(message.timestamp.toLocal()),
+              subtitle: _fullDateTimeFmt.format(message.timestamp.toLocal()),
             );
           },
           child: Container(
@@ -2919,7 +2921,7 @@ class ChatBubble extends StatelessWidget {
             title: message.isOutgoing
                 ? 'Anda'
                 : (message.senderName.isNotEmpty ? message.senderName : 'Foto'),
-            subtitle: DateFormat('dd MMMM yyyy, HH:mm').format(message.timestamp.toLocal()),
+            subtitle: _fullDateTimeFmt.format(message.timestamp.toLocal()),
           );
         } else if (isVideo && message.attachmentPath != null) {
           LajuVideoViewer.show(
@@ -2928,7 +2930,7 @@ class ChatBubble extends StatelessWidget {
             title: message.isOutgoing
                 ? 'Anda'
                 : (message.senderName.isNotEmpty ? message.senderName : 'Video'),
-            subtitle: DateFormat('dd MMMM yyyy, HH:mm').format(message.timestamp.toLocal()),
+            subtitle: _fullDateTimeFmt.format(message.timestamp.toLocal()),
           );
         } else if (message.attachmentPath != null &&
             (message.attachmentPath!.startsWith('http://') ||

@@ -1,11 +1,25 @@
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'app_colors.dart';
+import 'laju_page_transitions.dart';
 
 class AppTheme {
+  static const PageTransitionsTheme _pageTransitionsTheme = PageTransitionsTheme(
+    builders: {
+      TargetPlatform.android: LajuSlidePageTransitionsBuilder(),
+      TargetPlatform.iOS: CupertinoPageTransitionsBuilder(),
+      TargetPlatform.macOS: CupertinoPageTransitionsBuilder(),
+      TargetPlatform.linux: LajuSlidePageTransitionsBuilder(),
+      TargetPlatform.windows: LajuSlidePageTransitionsBuilder(),
+      TargetPlatform.fuchsia: LajuSlidePageTransitionsBuilder(),
+    },
+  );
+
   static ThemeData get lightTheme {
     return ThemeData(
       brightness: Brightness.light,
+      pageTransitionsTheme: _pageTransitionsTheme,
       scaffoldBackgroundColor: AppColors.lightBackground,
       primaryColor: AppColors.primary,
       colorScheme: const ColorScheme.light(
@@ -127,6 +141,7 @@ class AppTheme {
   static ThemeData get darkTheme {
     return ThemeData(
       brightness: Brightness.dark,
+      pageTransitionsTheme: _pageTransitionsTheme,
       scaffoldBackgroundColor: AppColors.darkBackground,
       primaryColor: AppColors.primary,
       colorScheme: const ColorScheme.dark(

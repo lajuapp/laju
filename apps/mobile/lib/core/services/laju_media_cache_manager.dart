@@ -23,6 +23,8 @@ class LajuMediaCacheManager {
   Directory? _cacheDir;
   final Map<String, Future<File?>> _inFlightDownloads = {};
   final Set<String> _cachedFileKeys = {};
+  final Map<String, File> _resolvedFileMemo = {};
+  static const int _maxMemoEntries = 400;
   bool _isInitialized = false;
   bool _isPruning = false;
   DateTime? _lastPrunedAt;
@@ -101,14 +103,24 @@ class LajuMediaCacheManager {
     return _cachedFileKeys.contains(key);
   }
 
-  /// Synchronous retrieval of cached File if available
+  /// Synchronous retrieval of cached File if available (O(1) memoized to avoid
+  /// repeated MD5 + stat syscalls on the UI thread during scrolling/transitions)
   File? getCachedFileIfPresentSync(String urlOrPath) {
     if (_cacheDir == null) return null;
+    final memoHit = _resolvedFileMemo.remove(urlOrPath);
+    if (memoHit != null) {
+      _resolvedFileMemo[urlOrPath] = memoHit;
+      return memoHit;
+    }
     final key = getCacheKey(urlOrPath);
     if (!_cachedFileKeys.contains(key)) return null;
     final ext = _extractExtension(urlOrPath);
     final file = File(p.join(_cacheDir!.path, '$key$ext'));
     if (file.existsSync() && file.lengthSync() > 0) {
+      if (_resolvedFileMemo.length >= _maxMemoEntries) {
+        _resolvedFileMemo.remove(_resolvedFileMemo.keys.first);
+      }
+      _resolvedFileMemo[urlOrPath] = file;
       return file;
     }
     return null;
@@ -375,6 +387,7 @@ class LajuMediaCacheManager {
         try {
           await entry.file.delete();
           _cachedFileKeys.remove(p.basenameWithoutExtension(entry.file.path));
+          _resolvedFileMemo.removeWhere((_, f) => f.path == entry.file.path);
           totalBytes -= entry.size;
         } catch (_) {}
       }
@@ -398,6 +411,7 @@ class LajuMediaCacheManager {
         }
       }
       _cachedFileKeys.clear();
+      _resolvedFileMemo.clear();
       _inFlightDownloads.clear();
     } catch (e) {
       debugPrint('[LajuMediaCacheManager] clearCache error: $e');

@@ -76,20 +76,11 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
   void initState() {
     super.initState();
     _scrollController.addListener(_onScroll);
-    ChatWebSocketService.instance.connect();
     ConversationService.instance.currentActiveConversationId = widget.groupId;
-    PushNotificationService.setActiveConversation(widget.groupId);
-    PushNotificationService.cancelMessageNotification(widget.groupId);
-    ConversationService.instance.markConversationAsRead(widget.groupId);
     final mem = ConversationService.instance.getMemoryMessages(widget.groupId);
     if (mem != null) {
       _messages = List<MessageModel>.from(mem);
     }
-    _loadMessages();
-    _loadScheduledMessages();
-    GroupPlanService.instance.loadPins(widget.groupId);
-    GroupPlanService.instance.loadPlans(widget.groupId);
-    _startPolling();
 
     _rtWsEventSub = ChatWebSocketService.instance.eventStream.listen((ev) {
       if (!mounted) return;
@@ -163,11 +154,24 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
 
     ChatWebSocketService.instance.isConnectedNotifier.addListener(_onWsConnectionChanged);
 
-    GroupController.instance.fetchGroupFromBackend(widget.groupId);
-
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _scrollToBottom(immediate: true);
+      if (!mounted) return;
+      runAfterRouteTransition(context, _onRouteTransitionCompleted);
     });
+  }
+
+  void _onRouteTransitionCompleted() {
+    if (!mounted) return;
+    ChatWebSocketService.instance.connect();
+    PushNotificationService.setActiveConversation(widget.groupId);
+    PushNotificationService.cancelMessageNotification(widget.groupId);
+    ConversationService.instance.markConversationAsRead(widget.groupId);
+    _loadMessages();
+    _loadScheduledMessages();
+    GroupPlanService.instance.loadPins(widget.groupId);
+    GroupPlanService.instance.loadPlans(widget.groupId);
+    GroupController.instance.fetchGroupFromBackend(widget.groupId);
+    _startPolling();
   }
 
   void _onWsConnectionChanged() {
@@ -180,9 +184,8 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
 
   void _onScroll() {
     if (!_scrollController.hasClients) return;
-    final maxScroll = _scrollController.position.maxScrollExtent;
-    final currentScroll = _scrollController.offset;
-    final show = (maxScroll - currentScroll) > 280;
+    // ListView is reversed: offset 0.0 is the bottom (newest messages)
+    final show = _scrollController.offset > 280;
     if (show != _showScrollToBottom) {
       setState(() {
         _showScrollToBottom = show;
@@ -191,26 +194,16 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
   }
 
   void _scrollToBottom({bool immediate = false}) {
-    void doScroll() {
-      if (!_scrollController.hasClients) return;
-      final maxScroll = _scrollController.position.maxScrollExtent;
-      if (immediate) {
-        _scrollController.jumpTo(maxScroll);
-      } else {
-        _scrollController.animateTo(
-          maxScroll,
-          duration: const Duration(milliseconds: 200),
-          curve: Curves.easeOut,
-        );
-      }
-    }
-
+    if (!_scrollController.hasClients) return;
+    if (_scrollController.offset <= 1.0) return;
     if (immediate) {
-      doScroll();
-      Future.delayed(const Duration(milliseconds: 50), doScroll);
-      Future.delayed(const Duration(milliseconds: 150), doScroll);
+      _scrollController.jumpTo(0.0);
     } else {
-      doScroll();
+      _scrollController.animateTo(
+        0.0,
+        duration: const Duration(milliseconds: 180),
+        curve: Curves.easeOutCubic,
+      );
     }
   }
 
@@ -599,15 +592,16 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
   void _jumpToMessage(String messageId) {
     final idx = _messages.indexWhere((m) => m.id == messageId);
     if (idx != -1 && _scrollController.hasClients) {
-      final ratio = _messages.length > 1 ? idx / (_messages.length - 1) : 1.0;
+      // ListView is reversed: oldest (idx=0) is at maxScrollExtent, newest is at 0.0
+      final ratio = _messages.length > 1 ? 1.0 - (idx / (_messages.length - 1)) : 0.0;
       final target = (_scrollController.position.maxScrollExtent * ratio).clamp(
         0.0,
         _scrollController.position.maxScrollExtent,
       );
       _scrollController.animateTo(
         target,
-        duration: const Duration(milliseconds: 300),
-        curve: Curves.easeOut,
+        duration: const Duration(milliseconds: 260),
+        curve: Curves.easeOutCubic,
       );
     }
   }
@@ -2158,31 +2152,34 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
                             );
                           }
 
-                          final idToIndex = <String, int>{
-                            for (int i = 0; i < displayedMsgs.length; i++) displayedMsgs[i].id: i,
+                          final total = displayedMsgs.length;
+                          final idToReversedIndex = <String, int>{
+                            for (int i = 0; i < total; i++) displayedMsgs[i].id: total - 1 - i,
                           };
 
                           return ListView.builder(
                             key: const PageStorageKey('group_chat_messages_list'),
                             controller: _scrollController,
-                            cacheExtent: 700.0,
+                            reverse: true,
+                            cacheExtent: 450.0,
                             padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
-                            itemCount: displayedMsgs.length,
+                            itemCount: total,
                             findChildIndexCallback: (Key key) {
                               if (key is ValueKey<String>) {
-                                return idToIndex[key.value];
+                                return idToReversedIndex[key.value];
                               }
                               return null;
                             },
                             itemBuilder: (context, index) {
-                              final msg = displayedMsgs[index];
-                              final isFirstOrDiffDay = index == 0 ||
-                                  !DateHelper.isSameDay(msg.timestamp, displayedMsgs[index - 1].timestamp);
+                              final msgIndex = total - 1 - index;
+                              final msg = displayedMsgs[msgIndex];
+                              final isFirstOrDiffDay = msgIndex == 0 ||
+                                  !DateHelper.isSameDay(msg.timestamp, displayedMsgs[msgIndex - 1].timestamp);
 
-                              final isSameSenderAsPrev = index > 0 &&
+                              final isSameSenderAsPrev = msgIndex > 0 &&
                                   !isFirstOrDiffDay &&
-                                  displayedMsgs[index - 1].isOutgoing == msg.isOutgoing &&
-                                  displayedMsgs[index - 1].senderName == msg.senderName;
+                                  displayedMsgs[msgIndex - 1].isOutgoing == msg.isOutgoing &&
+                                  displayedMsgs[msgIndex - 1].senderName == msg.senderName;
                               final topMargin = isSameSenderAsPrev ? 1.0 : 4.0;
 
                               final bubble = ChatBubble(
@@ -2205,7 +2202,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
                                 onAddToChecklist: _handleAddMessageToChecklist,
                                 onShareLiveLocation: _openQuickLiveLocationShare,
                                 onRecall: () async {
-                                  final msgToRecall = displayedMsgs[index];
+                                  final msgToRecall = msg;
                                   final ok = await ConversationService.instance.recallMessage(
                                     msgToRecall.id,
                                     widget.groupId,
@@ -2224,7 +2221,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
                                   }
                                 },
                                 onDelete: () async {
-                                  final msgToDelete = displayedMsgs[index];
+                                  final msgToDelete = msg;
                                   setState(() => _messages.removeWhere((m) => m.id == msgToDelete.id));
                                   await ConversationService.instance.deleteMessageForMe(
                                     msgToDelete.id,

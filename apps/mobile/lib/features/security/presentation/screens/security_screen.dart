@@ -1,4 +1,3 @@
-import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import '../../../../core/core.dart';
 import '../../../conversations/domain/conversation_service.dart';
@@ -502,28 +501,24 @@ class _SecurityScreenState extends State<SecurityScreen> {
                         (c.displayName != null && c.displayName!.toLowerCase().contains(q));
                   }).toList();
 
-            return ClipRRect(
-              borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
-              child: BackdropFilter(
-                filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-                child: Container(
-                  height: MediaQuery.of(context).size.height * 0.72,
-                  decoration: BoxDecoration(
+            return Container(
+              height: MediaQuery.sizeOf(context).height * 0.72,
+              decoration: BoxDecoration(
+                color: isDark
+                    ? const Color(0xFF0F172A).withValues(alpha: 0.96)
+                    : Colors.white.withValues(alpha: 0.98),
+                borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+                border: Border(
+                  top: BorderSide(
                     color: isDark
-                        ? const Color(0xFF0F172A).withValues(alpha: 0.88)
-                        : Colors.white.withValues(alpha: 0.92),
-                    borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
-                    border: Border(
-                      top: BorderSide(
-                        color: isDark
-                            ? Colors.white.withValues(alpha: 0.15)
-                            : Colors.white.withValues(alpha: 0.6),
-                        width: 1.2,
-                      ),
-                    ),
+                        ? Colors.white.withValues(alpha: 0.15)
+                        : const Color(0xFFE2E8F0),
+                    width: 1.0,
                   ),
-                  padding: const EdgeInsets.fromLTRB(20, 14, 20, 24),
-                  child: Column(
+                ),
+              ),
+              padding: const EdgeInsets.fromLTRB(20, 14, 20, 24),
+              child: Column(
                     children: [
                       Center(
                         child: Container(
@@ -692,8 +687,6 @@ class _SecurityScreenState extends State<SecurityScreen> {
                       ),
                     ],
                   ),
-                ),
-              ),
             );
           },
         );

@@ -1,5 +1,4 @@
 import 'dart:math' as math;
-import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -265,38 +264,45 @@ class _KeyVerificationScreenState extends State<KeyVerificationScreen>
   PreferredSizeWidget _buildGlassAppBar(BuildContext context, bool isDark, Color textPrimary) {
     return PreferredSize(
       preferredSize: const Size.fromHeight(kToolbarHeight),
-      child: ClipRRect(
-        child: BackdropFilter(
-          filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-          child: Container(
-            color: isDark ? const Color(0xFF060B0F).withValues(alpha: 0.75) : Colors.white.withValues(alpha: 0.75),
-            child: AppBar(
-              backgroundColor: Colors.transparent,
-              elevation: 0,
-              leading: IconButton(
-                icon: Icon(Icons.arrow_back_rounded, color: textPrimary),
-                onPressed: () => Navigator.pop(context),
-              ),
-              title: Text(
-                context.tr('securityKeyVerification'),
-                style: TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.w800,
-                  color: textPrimary,
-                  letterSpacing: -0.3,
-                ),
-              ),
-              actions: [
-                IconButton(
-                  icon: const Icon(Icons.share_outlined, size: 22),
-                  color: textPrimary,
-                  tooltip: context.tr('shareSecurityKey'),
-                  onPressed: _copySafetyNumber,
-                ),
-                const SizedBox(width: 4),
-              ],
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: isDark
+              ? const Color(0xFF060B0F).withValues(alpha: 0.95)
+              : Colors.white.withValues(alpha: 0.96),
+          border: Border(
+            bottom: BorderSide(
+              color: isDark
+                  ? Colors.white.withValues(alpha: 0.08)
+                  : const Color(0xFFE2E8F0).withValues(alpha: 0.85),
+              width: 0.8,
             ),
           ),
+        ),
+        child: AppBar(
+          backgroundColor: Colors.transparent,
+          elevation: 0,
+          leading: IconButton(
+            icon: Icon(Icons.arrow_back_rounded, color: textPrimary),
+            onPressed: () => Navigator.pop(context),
+          ),
+          title: Text(
+            context.tr('securityKeyVerification'),
+            style: TextStyle(
+              fontSize: 18,
+              fontWeight: FontWeight.w800,
+              color: textPrimary,
+              letterSpacing: -0.3,
+            ),
+          ),
+          actions: [
+            IconButton(
+              icon: const Icon(Icons.share_outlined, size: 22),
+              color: textPrimary,
+              tooltip: context.tr('shareSecurityKey'),
+              onPressed: _copySafetyNumber,
+            ),
+            const SizedBox(width: 4),
+          ],
         ),
       ),
     );

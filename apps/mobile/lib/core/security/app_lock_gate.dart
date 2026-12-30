@@ -43,14 +43,15 @@ class _AppLockGateState extends State<AppLockGate> with WidgetsBindingObserver {
         _lockCtrl,
         CallSessionController.instance,
       ]),
-      builder: (context, _) {
+      child: widget.child,
+      builder: (context, appChild) {
         final session = CallSessionController.instance;
         final isCallActiveOrIncoming = session.isActive || session.lastRingingCallId != null;
 
         return Stack(
           fit: StackFit.expand,
           children: [
-            widget.child,
+            appChild!,
             if (_lockCtrl.isCurrentlyLocked && !isCallActiveOrIncoming)
               Positioned.fill(
                 child: AppLockScreen(

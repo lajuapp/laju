@@ -76,7 +76,7 @@ class _FloatingCallOverlayState extends State<FloatingCallOverlay> with SingleTi
 
   @override
   Widget build(BuildContext context) {
-    final screenSize = MediaQuery.of(context).size;
+    final screenSize = MediaQuery.sizeOf(context);
     final isDark = ThemeModeController.instance.isDarkMode(context);
 
     return ListenableBuilder(
@@ -84,7 +84,8 @@ class _FloatingCallOverlayState extends State<FloatingCallOverlay> with SingleTi
         CallSessionController.instance,
         AppNotificationService.instance,
       ]),
-      builder: (context, _) {
+      child: widget.child,
+      builder: (context, appChild) {
         final call = CallSessionController.instance;
         final notification = AppNotificationService.instance.currentNotification;
         final popupNotification = AppNotificationService.instance.currentPopupNotification;
@@ -93,12 +94,12 @@ class _FloatingCallOverlayState extends State<FloatingCallOverlay> with SingleTi
         return Stack(
           children: [
             // App Main Content
-            widget.child,
+            appChild!,
 
             // Global In-App Notification Banner
             if (notification != null && !(call.isActive && notification.isCall))
               Positioned(
-                top: MediaQuery.of(context).padding.top + 8,
+                top: MediaQuery.paddingOf(context).top + 8,
                 left: 14,
                 right: 14,
                 child: Material(

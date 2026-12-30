@@ -99,17 +99,9 @@ class _ChatScreenState extends State<ChatScreen> {
       _replyingTo = widget.initialReplyTo;
     }
     _scrollController.addListener(_onScroll);
-    ChatWebSocketService.instance.connect();
     ConversationService.instance.currentActiveConversationId = _conversationId;
-    PushNotificationService.setActiveConversation(_conversationId);
-    PushNotificationService.cancelMessageNotification(_conversationId);
-    ConversationService.instance.markConversationAsRead(_conversationId);
     final mem = ConversationService.instance.getMemoryMessages(_conversationId);
     _messages = mem != null ? List<MessageModel>.from(mem) : [];
-    _resolveBackendConversation();
-    _loadMessagesFromApi();
-    _loadScheduledMessages();
-    _startPolling();
 
     _rtWsEventSub = ChatWebSocketService.instance.eventStream.listen((ev) {
       if (!mounted) return;
@@ -201,7 +193,8 @@ class _ChatScreenState extends State<ChatScreen> {
     }
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _scrollToBottom(immediate: true);
+      if (!mounted) return;
+      runAfterRouteTransition(context, _onRouteTransitionCompleted);
     });
 
     _derivedSafetyNumber = (widget.safetyNumber != null && widget.safetyNumber != '4812 ••• 9901')
@@ -210,6 +203,18 @@ class _ChatScreenState extends State<ChatScreen> {
             _conversationId,
             widget.contactUserId ?? widget.title,
           );
+  }
+
+  void _onRouteTransitionCompleted() {
+    if (!mounted) return;
+    ChatWebSocketService.instance.connect();
+    PushNotificationService.setActiveConversation(_conversationId);
+    PushNotificationService.cancelMessageNotification(_conversationId);
+    ConversationService.instance.markConversationAsRead(_conversationId);
+    _resolveBackendConversation();
+    _loadMessagesFromApi();
+    _loadScheduledMessages();
+    _startPolling();
   }
 
   void _onWsConnectionChanged() {
@@ -239,9 +244,8 @@ class _ChatScreenState extends State<ChatScreen> {
 
   void _onScroll() {
     if (!_scrollController.hasClients) return;
-    final maxScroll = _scrollController.position.maxScrollExtent;
-    final currentScroll = _scrollController.offset;
-    final show = (maxScroll - currentScroll) > 280;
+    // ListView is reversed: offset 0.0 is the bottom (newest messages)
+    final show = _scrollController.offset > 280;
     if (show != _showScrollToBottom) {
       setState(() {
         _showScrollToBottom = show;
@@ -592,26 +596,16 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   void _scrollToBottom({bool immediate = false}) {
-    void doScroll() {
-      if (!_scrollController.hasClients) return;
-      final maxScroll = _scrollController.position.maxScrollExtent;
-      if (immediate) {
-        _scrollController.jumpTo(maxScroll);
-      } else {
-        _scrollController.animateTo(
-          maxScroll,
-          duration: const Duration(milliseconds: 200),
-          curve: Curves.easeOut,
-        );
-      }
-    }
-
+    if (!_scrollController.hasClients) return;
+    if (_scrollController.offset <= 1.0) return;
     if (immediate) {
-      doScroll();
-      Future.delayed(const Duration(milliseconds: 50), doScroll);
-      Future.delayed(const Duration(milliseconds: 150), doScroll);
+      _scrollController.jumpTo(0.0);
     } else {
-      doScroll();
+      _scrollController.animateTo(
+        0.0,
+        duration: const Duration(milliseconds: 180),
+        curve: Curves.easeOutCubic,
+      );
     }
   }
 
@@ -1732,30 +1726,33 @@ class _ChatScreenState extends State<ChatScreen> {
                                 );
                               }
 
-                              final idToIndex = <String, int>{
-                                for (int i = 0; i < displayedMsgs.length; i++) displayedMsgs[i].id: i,
+                              final total = displayedMsgs.length;
+                              final idToReversedIndex = <String, int>{
+                                for (int i = 0; i < total; i++) displayedMsgs[i].id: total - 1 - i,
                               };
 
                               return ListView.builder(
                                 key: const PageStorageKey('chat_messages_list'),
                                 controller: _scrollController,
-                                cacheExtent: 700.0,
+                                reverse: true,
+                                cacheExtent: 450.0,
                                 padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
-                                itemCount: displayedMsgs.length,
+                                itemCount: total,
                                 findChildIndexCallback: (Key key) {
                                   if (key is ValueKey<String>) {
-                                    return idToIndex[key.value];
+                                    return idToReversedIndex[key.value];
                                   }
                                   return null;
                                 },
                                 itemBuilder: (context, index) {
-                                  final msg = displayedMsgs[index];
-                                  final isFirstOrDiffDay = index == 0 ||
-                                      !DateHelper.isSameDay(msg.timestamp, displayedMsgs[index - 1].timestamp);
+                                  final msgIndex = total - 1 - index;
+                                  final msg = displayedMsgs[msgIndex];
+                                  final isFirstOrDiffDay = msgIndex == 0 ||
+                                      !DateHelper.isSameDay(msg.timestamp, displayedMsgs[msgIndex - 1].timestamp);
 
-                                  final isSameSenderAsPrev = index > 0 &&
+                                  final isSameSenderAsPrev = msgIndex > 0 &&
                                       !isFirstOrDiffDay &&
-                                      displayedMsgs[index - 1].isOutgoing == msg.isOutgoing;
+                                      displayedMsgs[msgIndex - 1].isOutgoing == msg.isOutgoing;
                                   final topMargin = isSameSenderAsPrev ? 1.0 : 4.0;
 
                                   final bubble = ChatBubble(
@@ -1767,7 +1764,7 @@ class _ChatScreenState extends State<ChatScreen> {
                                     onReply: _handleReply,
                                     onEdit: _handleEditMessage,
                                     onRecall: () async {
-                                      final msgToRecall = displayedMsgs[index];
+                                      final msgToRecall = msg;
                                       final ok = await ConversationService.instance.recallMessage(
                                         msgToRecall.id,
                                         _conversationId,
@@ -1786,7 +1783,7 @@ class _ChatScreenState extends State<ChatScreen> {
                                       }
                                     },
                                     onDelete: () async {
-                                      final msgToDelete = displayedMsgs[index];
+                                      final msgToDelete = msg;
                                       setState(() => _messages.removeWhere((m) => m.id == msgToDelete.id));
                                       await ConversationService.instance.deleteMessageForMe(
                                         msgToDelete.id,

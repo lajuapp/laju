@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import '../../../../core/network/media_url_resolver.dart';
 import '../../../../core/services/voice_note_service.dart';
@@ -340,34 +339,32 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
     final textCol = isDark ? Colors.white : AppColors.textPrimary;
     final hintCol = isDark ? AppColors.darkTextSecondary : AppColors.textSecondary;
 
-    return ClipRect(
-      child: BackdropFilter(
-        filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-        child: Container(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: isDark
-                  ? [
-                      const Color(0xFF0F172A).withValues(alpha: 0.85),
-                      const Color(0xFF0F172A).withValues(alpha: 0.95),
-                    ]
-                  : [
-                      Colors.white.withValues(alpha: 0.90),
-                      Colors.white.withValues(alpha: 0.82),
-                    ],
-            ),
-            border: Border(
-              top: BorderSide(
-                color: isDark
-                    ? Colors.white.withValues(alpha: 0.10)
-                    : const Color(0xFFE2E8F0).withValues(alpha: 0.8),
-                width: 1,
-              ),
+    return RepaintBoundary(
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: isDark
+                ? [
+                    const Color(0xFF0F172A).withValues(alpha: 0.96),
+                    const Color(0xFF0F172A).withValues(alpha: 0.99),
+                  ]
+                : [
+                    Colors.white.withValues(alpha: 0.97),
+                    const Color(0xFFF8FAFC).withValues(alpha: 0.95),
+                  ],
+          ),
+          border: Border(
+            top: BorderSide(
+              color: isDark
+                  ? Colors.white.withValues(alpha: 0.10)
+                  : const Color(0xFFE2E8F0).withValues(alpha: 0.85),
+              width: 0.8,
             ),
           ),
-          child: SafeArea(
+        ),
+        child: SafeArea(
             top: false,
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -795,8 +792,7 @@ class _ChatInputBarState extends State<ChatInputBar> with SingleTickerProviderSt
             ),
           ),
         ),
-      ),
-    );
+      );
   }
 
   Widget _buildReplyingBanner(Color inputBg, Color hintCol) {

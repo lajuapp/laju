@@ -83,8 +83,14 @@ class _UserProfileScreenState extends State<UserProfileScreen> {
           '$myId:$otherId',
         );
 
-    _loadConversationMedia();
-    _fetchLiveUserProfile();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      runAfterRouteTransition(context, () {
+        if (!mounted) return;
+        _loadConversationMedia();
+        _fetchLiveUserProfile();
+      });
+    });
   }
 
   Future<void> _loadConversationMedia() async {

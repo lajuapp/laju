@@ -17,6 +17,9 @@ class ConversationTile extends StatelessWidget {
     this.trailing,
   });
 
+  static final DateFormat _timeFmt = DateFormat('HH:mm');
+  static final DateFormat _dateFmt = DateFormat('dd/MM');
+
   String _formatTime(DateTime time) {
     final local = time.toLocal();
     final now = DateTime.now();
@@ -25,11 +28,11 @@ class ConversationTile extends StatelessWidget {
     final isYesterday = yesterday.year == local.year && yesterday.month == local.month && yesterday.day == local.day;
 
     if (isToday) {
-      return DateFormat('HH:mm').format(local);
+      return _timeFmt.format(local);
     } else if (isYesterday) {
       return LocaleController.instance.value.languageCode == 'id' ? 'Kemarin' : 'Yesterday';
     } else {
-      return DateFormat('dd/MM').format(local);
+      return _dateFmt.format(local);
     }
   }
 
