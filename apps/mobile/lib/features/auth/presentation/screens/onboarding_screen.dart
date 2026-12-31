@@ -1158,7 +1158,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
           Expanded(
             child: Center(
               child: Image.asset(
-                'assets/images/onboarding/security_phone.png',
+                'assets/images/onboarding/security_phone.webp',
                 fit: BoxFit.contain,
               ),
             ),
@@ -1262,7 +1262,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
           Expanded(
             child: Center(
               child: Image.asset(
-                'assets/images/onboarding/security_signal.png',
+                'assets/images/onboarding/security_signal.webp',
                 fit: BoxFit.contain,
               ),
             ),
@@ -1366,7 +1366,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
           Expanded(
             child: Center(
               child: Image.asset(
-                'assets/images/onboarding/security_hardware.png',
+                'assets/images/onboarding/security_hardware.webp',
                 fit: BoxFit.contain,
               ),
             ),
